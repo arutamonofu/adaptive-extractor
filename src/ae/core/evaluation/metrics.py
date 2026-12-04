@@ -34,6 +34,8 @@ class TaskMetric:
         enable_semantic_judge: bool = True,
         field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
         field_validators: Optional[Dict[str, List[Any]]] = None,
+        max_judge_batch_size: int = 15,
+        min_alignment_score: float = 0.25,
     ) -> None:
         """Initialize the task metric.
 
@@ -45,7 +47,9 @@ class TaskMetric:
             field_descriptions: Dictionary of field descriptions (optional).
             enable_semantic_judge: Flag to enable/disable semantic judge.
             field_constraints: Optional schema constraints per field (choices, pattern, min/max).
-            field_validators: Optional declarative validators per field (used for canonical equivalence).
+            field_validators: Optional declarative validators per field (for canonical equivalence).
+            max_judge_batch_size: Max aligned pairs to evaluate in a single batched LLM call.
+            min_alignment_score: Minimum similarity score in [0.0, 1.0] to keep a Hungarian pair.
         """
 
         self.matcher = RecordMatcher(
@@ -56,6 +60,8 @@ class TaskMetric:
             enable_semantic_judge=enable_semantic_judge,
             field_constraints=field_constraints or task_config.get("field_constraints"),
             field_validators=field_validators or task_config.get("field_validators"),
+            max_judge_batch_size=max_judge_batch_size,
+            min_alignment_score=min_alignment_score,
         )
         self.fields_to_compare = task_config["compare_fields"]
         self.task_name = task_config.get("name", "unknown")
@@ -144,12 +150,18 @@ class TaskMetric:
 
     def _log_metrics(self, report: Dict[str, Any]) -> None:
         """Log evaluation metrics as formatted tables."""
+        strict_f1 = report.get("strict_f1", report["f1"])
+        judge_parse_failures = report.get("judge_parse_failures", 0)
+        judge_api_errors = report.get("judge_api_errors", 0)
 
         summary = [
             ["F1", f"{report['f1']:.3f}"],
+            ["Strict F1", f"{strict_f1:.3f}"],
             ["Precision", f"{report['precision']:.3f}"],
             ["Recall", f"{report['recall']:.3f}"],
             ["Count", f"P:{report['counts']['preds']} / G:{report['counts']['gts']}"],
+            ["Judge Parse Failures", f"{judge_parse_failures}"],
+            ["Judge API Errors", f"{judge_api_errors}"],
         ]
 
         fields = [[f, f"{s:.2f}"] for f, s in sorted(report["fields"].items())]

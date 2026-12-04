@@ -63,6 +63,7 @@ ae-ingest = "ae.ingestion.cli:main"
 ae-optimize-semantic = "ae.semantic_optimization.cli:main"
 ae-optimize-syntactic = "ae.syntactic_optimization.cli:main"
 ae-extract = "ae.extraction.cli:main"
+ae-evaluate = "ae.core.evaluation.runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

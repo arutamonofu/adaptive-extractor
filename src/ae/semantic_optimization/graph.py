@@ -572,6 +572,8 @@ class SemanticOptimizationGraph:
         fb_strict_num: dict[str, float] = {f: 0.0 for f in compare_fields}
         fb_strict_den: dict[str, float] = {f: 0.0 for f in compare_fields}
         saw_detailed_report = False
+        total_judge_parse_failures = 0
+        total_judge_api_errors = 0
 
         can_use_detailed_report = (
             hasattr(metric, "matcher")
@@ -622,6 +624,10 @@ class SemanticOptimizationGraph:
                     metric._log_metrics(rep)
                 score = float(rep["f1"])
                 strict_doc_f1 = float(rep.get("strict_f1", score))
+                doc_judge_parse_failures = int(rep.get("judge_parse_failures", 0) or 0)
+                doc_judge_api_errors = int(rep.get("judge_api_errors", 0) or 0)
+                total_judge_parse_failures += doc_judge_parse_failures
+                total_judge_api_errors += doc_judge_api_errors
                 n_p = int((rep.get("counts") or {}).get("preds", len(pred_ents)))
                 n_g = int((rep.get("counts") or {}).get("gts", len(gt_ents)))
                 doc_fields = {k: float(v) for k, v in (rep.get("fields") or {}).items()}
@@ -673,6 +679,8 @@ class SemanticOptimizationGraph:
                     "gts": n_g,
                     "preds": n_p,
                     "fields": doc_fields,
+                    "judge_parse_failures": doc_judge_parse_failures,
+                    "judge_api_errors": doc_judge_api_errors,
                     "diagnostics": rep.get("diagnostics", {}),
                 }
             else:
@@ -727,6 +735,8 @@ class SemanticOptimizationGraph:
             "per_field_f1": per_field_f1,
             "strict_per_field_f1": strict_per_field_f1,
             "per_field_total": per_field_total,
+            "judge_parse_failures": total_judge_parse_failures,
+            "judge_api_errors": total_judge_api_errors,
             "doc_scores": doc_scores_detail,
             "evaluated_count": len(scores),
         }
@@ -1501,6 +1511,12 @@ class SemanticOptimizationGraph:
                         "strict_macro_f1": best_cached_payload.get(
                             "strict_macro_f1", best_strict_f1
                         ),
+                        "judge_parse_failures": best_cached_payload.get(
+                            "judge_parse_failures", 0
+                        ),
+                        "judge_api_errors": best_cached_payload.get(
+                            "judge_api_errors", 0
+                        ),
                         "doc_scores": best_cached_payload.get(
                             "doc_scores", eval_out.get("doc_scores", {})
                         ),
@@ -1525,6 +1541,8 @@ class SemanticOptimizationGraph:
                                     "per_field_f1": per_field_f1,
                                     "strict_per_field_f1": strict_per_field_f1,
                                     "per_field_total": per_field_total,
+                                    "judge_parse_failures": eval_out.get("judge_parse_failures", 0),
+                                    "judge_api_errors": eval_out.get("judge_api_errors", 0),
                                     "doc_scores": eval_out["doc_scores"],
                                     "pareto_rollback": pareto_event,
                                     "reverted_to_best": reverted_to_best,
