@@ -4,6 +4,8 @@ This module provides services for saving, loading, comparing,
 and versioning extraction agents.
 """
 
+import copy
+import hashlib
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +13,6 @@ from typing import Any, Dict, List, Optional, Type, Union
 
 from ae.core.exceptions import AgentNotFoundError, UseCaseExecutionError
 from ae.core.storage import AgentMetadata, AgentRepository
-from ae.core.schema import ExtractionBundle
 
 from .agent import SaveableAgent, SerializableAgent, UniversalExtractor
 
@@ -111,6 +112,8 @@ class AgentManager:
         task: Optional[Any] = None,
         task_dict: Optional[Dict[str, Any]] = None,
         client: Optional[Any] = None,
+        allow_instruction_mismatch: bool = False,
+        config_path: Optional[Union[str, Path]] = None,
     ) -> Any:
         """Load an agent and reconstruct it as a callable object."""
         try:
@@ -132,7 +135,7 @@ class AgentManager:
                     "Task must contain signature for agent reconstruction"
                 )
 
-            # Check prompt hash mismatch and warning
+            # Check prompt hash mismatch and schema compatibility
             task_config = None
             if task_dict and "config" in task_dict:
                 task_config = task_dict["config"]
@@ -147,7 +150,7 @@ class AgentManager:
                             task_config = task
 
             if task_config is not None:
-                # Check schema hash mismatch first and raise clear validation exception if they differ
+                # Check schema hash mismatch first and raise clear validation exception if differ
                 if getattr(metadata, "schema_hash", None) is not None:
                     try:
                         current_schema_hash = task_config.get_schema_hash()
@@ -156,30 +159,100 @@ class AgentManager:
                                 f"Schema hash mismatch for agent loaded from {agent_path}! "
                                 f"Saved schema hash: {metadata.schema_hash}, "
                                 f"current schema hash: {current_schema_hash}. "
-                                "The loaded agent was trained on a different task schema and is incompatible."
+                                "The loaded agent was trained on a different task schema "
+                                "and is incompatible."
                             )
                     except ValueError:
                         raise
                     except Exception as e:
                         logger.warning(f"Failed to check schema hash: {e}")
 
-                # Check prompt hash mismatch and warning
-                if metadata.instruction_hash:
-                    try:
-                        current_hash = task_config.get_instruction_hash()
-                        if current_hash != metadata.instruction_hash:
-                            logger.warning(
-                                f"Prompt hash mismatch for agent loaded from {agent_path}! "
-                                f"Saved hash: {metadata.instruction_hash}, "
-                                f"current hash: {current_hash}. "
-                                "The loaded agent was trained on a different prompt than the current one."
-                            )
-                    except Exception as e:
-                        logger.warning(f"Failed to check prompt hash: {e}")
+            state_to_load = copy.deepcopy(self._normalize_agent_state(agent_dict))
+            predict_state = state_to_load.get("prog.predict")
+            saved_sig = (
+                predict_state.get("signature") if isinstance(predict_state, dict) else None
+            )
+            saved_instr = saved_sig.get("instructions") if isinstance(saved_sig, dict) else None
+            demos = (
+                predict_state.get("demos") if isinstance(predict_state, dict) else None
+            ) or []
 
-            reconstructed_agent = UniversalExtractor(signature_class, client=client)
-            state_to_load = self._normalize_agent_state(agent_dict)
+            expected_instruction = getattr(signature_class, "__doc__", None) or ""
+            if not expected_instruction.strip() and task_config is not None:
+                try:
+                    expected_instruction = task_config.get_instruction() or ""
+                except Exception:
+                    expected_instruction = ""
+
+            accepted_hashes: set[str] = set()
+            current_hash: Optional[str] = None
+            if task_config is not None:
+                try:
+                    current_hash = task_config.get_instruction_hash()
+                    if current_hash:
+                        accepted_hashes.add(current_hash)
+                except Exception as e:
+                    logger.warning(f"Failed to check prompt hash: {e}")
+            if expected_instruction.strip():
+                accepted_hashes.add(
+                    hashlib.sha256(expected_instruction.strip().encode("utf-8")).hexdigest()[:12]
+                )
+                accepted_hashes.add(
+                    hashlib.sha256(expected_instruction.encode("utf-8")).hexdigest()[:12]
+                )
+
+            hash_mismatch = bool(
+                metadata.instruction_hash
+                and accepted_hashes
+                and metadata.instruction_hash not in accepted_hashes
+            )
+            text_mismatch = bool(
+                isinstance(saved_instr, str)
+                and expected_instruction.strip()
+                and saved_instr.strip() != expected_instruction.strip()
+            )
+            instruction_mismatch = hash_mismatch or text_mismatch
+
+            restore_zero_shot_instruction = False
+            if instruction_mismatch and not allow_instruction_mismatch:
+                if demos:
+                    raise ValueError(
+                        f"Prompt/instruction mismatch for few-shot agent loaded from {agent_path} "
+                        f"(saved_hash={metadata.instruction_hash}, current_hash={current_hash}, "
+                        f"demos={len(demos)}). Cannot silently load few-shot demos trained on a "
+                        "different prompt; pass allow_instruction_mismatch=True to override."
+                    )
+                restore_zero_shot_instruction = bool(expected_instruction)
+                logger.warning(
+                    f"Instruction mismatch for zero-shot agent loaded from {agent_path} "
+                    f"(saved_hash={metadata.instruction_hash}, current_hash={current_hash}); "
+                    "preserving current task.signature.__doc__ instead of rolling back."
+                )
+                if restore_zero_shot_instruction and isinstance(saved_sig, dict):
+                    saved_sig["instructions"] = expected_instruction
+
+            resolved_cfg_path = config_path or getattr(client, "config_path", None)
+            reconstructed_agent = UniversalExtractor(
+                signature_class,
+                client=client,
+                config_path=resolved_cfg_path,
+            )
             reconstructed_agent.load_state(state_to_load)
+
+            if restore_zero_shot_instruction and expected_instruction:
+                if (
+                    hasattr(reconstructed_agent, "prog")
+                    and hasattr(reconstructed_agent.prog, "predict")
+                    and hasattr(reconstructed_agent.prog.predict, "signature")
+                ):
+                    cur_sig = reconstructed_agent.prog.predict.signature
+                    if getattr(cur_sig, "instructions", None) != expected_instruction:
+                        if hasattr(cur_sig, "with_instructions"):
+                            reconstructed_agent.prog.predict.signature = (
+                                cur_sig.with_instructions(expected_instruction)
+                            )
+                        else:
+                            cur_sig.instructions = expected_instruction
 
             logger.info(
                 f"Reconstructed agent from {agent_path}"
@@ -394,20 +467,27 @@ class AgentManager:
 
         if isinstance(agent, SaveableAgent):
             import json
+            import os
             import tempfile
 
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix=".json", delete=False
             ) as f:
                 temp_path = f.name
-                agent.save(temp_path)
 
             try:
+                if isinstance(agent, UniversalExtractor):
+                    agent.save(temp_path, write_meta=False)
+                else:
+                    agent.save(temp_path)
                 with open(temp_path, "r", encoding="utf-8") as f:
                     return json.load(f)
             finally:
-                import os
-                os.unlink(temp_path)
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+                meta_temp = Path(temp_path).with_suffix(".meta.json")
+                if meta_temp.exists():
+                    meta_temp.unlink()
 
         if hasattr(agent, "dump_state") and callable(agent.dump_state):
             return agent.dump_state()

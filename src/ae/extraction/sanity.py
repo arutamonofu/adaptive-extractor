@@ -397,12 +397,16 @@ def validate_structured_output_sanity(
         for field_name, vals in field_values.items():
             if len(vals) < cfg.min_records_for_collapse:
                 continue
-            # Skip fields already constrained by an explicit schema enum
-            if constraints.get(field_name, {}).get("enum"):
+            # Skip fields constrained by an explicit schema enum or matching default
+            field_constraint = constraints.get(field_name, {})
+            if field_constraint.get("enum"):
                 continue
 
             counts = Counter(vals)
             top_val, top_count = counts.most_common(1)[0]
+            default_val = field_constraint.get("default")
+            if default_val is not None and top_val == str(default_val).strip():
+                continue
             ratio = top_count / len(vals)
             if top_count >= cfg.min_records_for_collapse and ratio >= cfg.collapse_ratio_threshold:
                 is_purely_symbolic = not any(ch.isalnum() for ch in top_val)

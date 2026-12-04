@@ -186,7 +186,7 @@ circuit_breaker:
         assert cfg.execution.agent_thinking_level == "minimal"
 
         settings = Settings.load(load_env_file=False)
-        assert settings.extraction.agent_thinking_level == "low"
+        assert settings.extraction.agent_thinking_level == "medium"
 
     def test_semantic_optimization_and_legacy_migrations(self):
         from ae.core.config.optimization_settings import IngestionConfig, SemanticOptimizationConfig

@@ -16,6 +16,14 @@ fields:
   target_relation:
     type: str
     required: false
+    choices:
+      - "="
+      - ">"
+      - "<"
+      - "≥"
+      - "≤"
+      - ">="
+      - "<="
   target_value:
     type: str
     required: false
@@ -39,3 +47,4 @@ float_tolerance: 0.05
 
 tools:
   - name: assemble_markush_smiles
+  - name: resolve_iupac_to_smiles

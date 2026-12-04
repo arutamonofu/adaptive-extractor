@@ -76,6 +76,11 @@ class Settings(BaseSettings):
     cache: CacheConfig
     circuit_breaker: CircuitBreakerConfig
     semantic_optimization: SemanticOptimizationConfig = Field(default_factory=SemanticOptimizationConfig)
+    config_path: Optional[Path] = Field(
+        default=None,
+        exclude=True,
+        description="Configuration directory path used to load these settings",
+    )
 
     @model_validator(mode="after")
     def sync_settings(self) -> "Settings":
@@ -174,4 +179,9 @@ class Settings(BaseSettings):
     ) -> "Settings":
         """Load settings from modular YAML configuration directory."""
         config_data = load_settings(config_path=config_path, load_env_file=load_env_file)
-        return cls(**config_data)
+        resolved_config_path: Optional[Path] = None
+        if config_path is not None:
+            base_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
+            cfg_p = Path(config_path)
+            resolved_config_path = cfg_p if cfg_p.is_absolute() else (base_dir / cfg_p)
+        return cls(**config_data, config_path=resolved_config_path)

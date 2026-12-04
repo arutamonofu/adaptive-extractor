@@ -17,7 +17,20 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Annotated, Any, Callable, NotRequired, Optional, Sequence, Type, TypedDict, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    NotRequired,
+    Optional,
+    Sequence,
+    Type,
+    TypedDict,
+    Union,
+    get_args,
+    get_origin,
+)
 from unittest.mock import NonCallableMock
 
 import httpx
@@ -28,11 +41,9 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError, create_model
-from pydantic_core import PydanticUndefined
 
 from ae.core.config.settings import Settings
 from ae.core.llm.circuit_breaker import CircuitBreakerError
-from ae.core.llm.provider import model_supports_sampling_params
 from ae.core.llm.history_logger import (
     ExtractionHistoryCallbackHandler,
     LLMHistoryRecorder,
@@ -41,6 +52,7 @@ from ae.core.llm.history_logger import (
     get_extraction_log_context,
     update_extraction_log_context,
 )
+from ae.core.llm.provider import model_supports_sampling_params
 from ae.core.schema.dynamic_models import (
     extract_schema_field_constraints,
     extract_schema_tools,
@@ -964,7 +976,7 @@ class ExtractionGraph:
             self.service = VisualParsingService(
                 config=settings.ingestion,
                 pdf_dir=settings.paths.pdf_dir,
-                ingestion_dir=settings.paths.ingestion_dir,
+                ingestion_dir=self.ingestion_dir or settings.paths.ingestion_dir,
             )
         except Exception:
             self.service = VisualParsingService()

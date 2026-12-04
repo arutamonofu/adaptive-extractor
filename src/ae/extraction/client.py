@@ -31,6 +31,7 @@ class ExtractionClient:
         circuit_breaker_config: Optional[CircuitBreakerConfig] = None,
         enable_circuit_breaker: bool = True,
         save_llm_history: Optional[bool] = None,
+        config_path: Optional[Union[str, Path]] = None,
     ) -> None:
         """Initialize ExtractionClient.
 
@@ -39,7 +40,9 @@ class ExtractionClient:
             circuit_breaker_config: Optional circuit breaker configuration.
             enable_circuit_breaker: Whether to wrap LLM calls with circuit breaker.
             save_llm_history: Optional override controlling LLM history logging.
+            config_path: Optional configuration directory path for downstream settings.
         """
+        self.config_path: Optional[Path] = Path(config_path) if config_path else None
         self.extraction_config: Optional[ExtractionConfig]
         if isinstance(config, ExtractionConfig):
             self.extraction_config = config
@@ -72,6 +75,7 @@ class ExtractionClient:
         return cls(
             config=settings.extraction,
             circuit_breaker_config=settings.circuit_breaker,
+            config_path=getattr(settings, "config_path", None),
         )
 
     @property

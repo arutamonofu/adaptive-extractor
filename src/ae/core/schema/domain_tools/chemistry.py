@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
-from collections import OrderedDict
 import json
+import os
 import re
 import shutil
 import tempfile
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,7 +47,16 @@ def _is_hydrogen_substituent(sub_smi: str, map_num: int) -> bool:
     cleaned = sub_smi.strip().lower().replace(" ", "")
     if cleaned in _HYDROGEN_TOKENS:
         return True
-    if cleaned in (f"[h][*:{map_num}]", f"[*:{map_num}][h]", f"[h][{map_num}*]", f"[{map_num}*][h]"):
+    if cleaned in (
+        f"[h][*:{map_num}]",
+        f"[*:{map_num}][h]",
+        f"[h][{map_num}*]",
+        f"[{map_num}*][h]",
+        f"[*:{map_num}]h",
+        f"h[*:{map_num}]",
+        f"[{map_num}*]h",
+        f"h[{map_num}*]",
+    ):
         return True
     return False
 
@@ -256,6 +266,27 @@ def assemble_markush_single(
         return None, f"Markush assembly failed: {exc}"
 
 
+def _compute_formula_and_heteroatoms(smiles: str) -> Tuple[Optional[str], Dict[str, int]]:
+    """Compute molecular formula and sorted non-C/H heteroatom counts via RDKit."""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import rdMolDescriptors
+    except ImportError:
+        return None, {}
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None, {}
+
+    formula = rdMolDescriptors.CalcMolFormula(mol)
+    counts: Dict[str, int] = {}
+    for atom in mol.GetAtoms():
+        sym = atom.GetSymbol()
+        if sym not in ("C", "H"):
+            counts[sym] = counts.get(sym, 0) + 1
+    return formula, dict(sorted(counts.items()))
+
+
 def assemble_markush_batch(
     scaffold_smiles: str,
     items: List[Dict[str, Any]],
@@ -280,11 +311,14 @@ def assemble_markush_batch(
                 rooted = _format_rooted_substituent(raw_sub, map_num)
                 if rooted is not None:
                     attached_substituents[str(map_num)] = rooted
+            formula, heteroatom_counts = _compute_formula_and_heteroatoms(smi)
             assembled.append(
                 {
                     "compound_id": cid,
                     "smiles": smi,
                     "attached_substituents": attached_substituents,
+                    "molecular_formula": formula,
+                    "heteroatom_counts": heteroatom_counts,
                 }
             )
         else:
@@ -558,6 +592,29 @@ def is_iupac_applicable(doc_text: str) -> bool:
     )
 
 
+def _ensure_java_in_path() -> Optional[str]:
+    """Ensure a Java runtime is discoverable in PATH before importing/calling py2opsin."""
+    java_exe = shutil.which("java")
+    if java_exe:
+        return java_exe
+
+    candidates = [
+        Path.home() / ".local" / "bin" / "java",
+        Path.home() / ".local" / "opt" / "temurin-jre" / "bin" / "java",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            bin_dir = str(candidate.parent)
+            cur_path = os.environ.get("PATH", "")
+            path_parts = cur_path.split(os.pathsep) if cur_path else []
+            if bin_dir not in path_parts:
+                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+            java_exe = shutil.which("java")
+            if java_exe:
+                return java_exe
+    return None
+
+
 def _invoke_py2opsin_with_timeout(
     py2opsin_fn: Any,
     uncached_names: List[str],
@@ -644,7 +701,7 @@ def resolve_iupac_batch(
     effective_timeout = _OPSIN_TIMEOUT_S if timeout_s is None else float(timeout_s)
 
     if uncached_names:
-        if not shutil.which("java"):
+        if not _ensure_java_in_path():
             for name in uncached_names:
                 fresh_io_errors[name] = (
                     "Java runtime ('java') not found in PATH; py2opsin requires Java."

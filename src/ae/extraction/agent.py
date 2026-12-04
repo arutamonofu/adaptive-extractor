@@ -278,9 +278,92 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
         ):
             return self._run_dspy_fallback(fallback_text)
 
-    def save(self, path: str, *args: Any, **kwargs: Any) -> None:
-        """Save the agent to a file."""
-        dspy.Module.save(self, path, *args, **kwargs)
+    def save(
+        self,
+        path: Union[str, Path],
+        *args: Any,
+        schema_config: Optional[Any] = None,
+        model_version: str = "zero-shot",
+        metrics: Optional[Dict[str, float]] = None,
+        config_snapshot: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
+        initial_instruction_file: Optional[str] = None,
+        instruction_hash: Optional[str] = None,
+        schema_hash: Optional[str] = None,
+        write_meta: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Save the agent to a file and optionally write companion .meta.json metadata."""
+        path_str = str(path)
+        Path(path_str).parent.mkdir(parents=True, exist_ok=True)
+        dspy.Module.save(self, path_str, *args, **kwargs)
+
+        if not write_meta:
+            return
+
+        import hashlib
+        import json
+        from datetime import datetime
+
+        from ae.core.storage.agents import AgentMetadata
+
+        resolved_schema_hash = schema_hash
+        if resolved_schema_hash is None and schema_config is not None:
+            if hasattr(schema_config, "get_schema_hash"):
+                resolved_schema_hash = schema_config.get_schema_hash()
+            elif hasattr(schema_config, "config") and hasattr(
+                schema_config.config, "get_schema_hash"
+            ):
+                resolved_schema_hash = schema_config.config.get_schema_hash()
+            elif isinstance(schema_config, dict):
+                cfg_obj = schema_config.get("config")
+                if cfg_obj is not None and hasattr(cfg_obj, "get_schema_hash"):
+                    resolved_schema_hash = cfg_obj.get_schema_hash()
+
+        resolved_instruction_hash = instruction_hash
+        if resolved_instruction_hash is None and schema_config is not None:
+            if hasattr(schema_config, "get_instruction_hash") and getattr(
+                schema_config, "instruction_file", None
+            ):
+                try:
+                    resolved_instruction_hash = schema_config.get_instruction_hash()
+                except Exception:
+                    pass
+        if resolved_instruction_hash is None:
+            instr_text = None
+            if (
+                hasattr(self, "prog")
+                and hasattr(self.prog, "predict")
+                and hasattr(self.prog.predict, "signature")
+            ):
+                instr_text = getattr(self.prog.predict.signature, "instructions", None)
+            if not instr_text:
+                instr_text = getattr(self.signature_class, "__doc__", None)
+            if isinstance(instr_text, str) and instr_text:
+                resolved_instruction_hash = hashlib.sha256(
+                    instr_text.encode("utf-8")
+                ).hexdigest()[:12]
+
+        resolved_initial_instr_file = initial_instruction_file
+        if resolved_initial_instr_file is None and schema_config is not None:
+            resolved_initial_instr_file = getattr(schema_config, "instruction_file", None)
+
+        meta = AgentMetadata(
+            created_at=datetime.now(),
+            model_version=model_version,
+            metrics=dict(metrics) if metrics is not None else {},
+            config_snapshot=dict(config_snapshot) if config_snapshot is not None else {},
+            description=description,
+            initial_instruction_file=resolved_initial_instr_file,
+            instruction_hash=resolved_instruction_hash,
+            schema_hash=resolved_schema_hash,
+        )
+        meta_path = Path(path_str).with_suffix(".meta.json")
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps(meta.model_dump(mode="json"), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
     def load(self, path: str, *args: Any, **kwargs: Any) -> None:
         """Load the agent from a file."""

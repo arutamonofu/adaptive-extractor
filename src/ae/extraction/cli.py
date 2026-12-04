@@ -5,12 +5,15 @@ on documents using trained agents.
 """
 
 import argparse
+import hashlib
+import json
 import logging
 import sys
 import threading
 from pathlib import Path
 from typing import Optional
 
+from ae.core.cli import run_cli_use_case
 from ae.core.config.settings import Settings
 from ae.core.storage import (
     AgentRepository,
@@ -23,7 +26,6 @@ from ae.extraction.use_case import (
     BatchExtractionResponse,
     BatchExtractionUseCase,
 )
-from ae.core.cli import run_cli_use_case
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         "--agent",
         type=Path,
         required=True,
-        help="Path to trained agent JSON file",
+        help="Path to trained agent JSON file (or 'auto' to select/create matching agent)",
     )
 
     parser.add_argument(
@@ -123,16 +125,16 @@ def extract_command(argv: Optional[list] = None) -> int:
                 use_generated_schema = False
 
             explicit_agent = getattr(args, "agent", None)
-            if use_generated_schema and explicit_agent:
+            if use_generated_schema and explicit_agent and str(explicit_agent) != "auto":
                 agent_p = Path(explicit_agent)
                 if not agent_p.is_absolute():
                     agent_p = Path.cwd() / agent_p
                 meta_p = agent_p.with_suffix(".meta.json")
                 if meta_p.exists():
                     try:
-                        import json as _json
-
-                        saved_hash = _json.loads(meta_p.read_text(encoding="utf-8")).get("schema_hash")
+                        saved_hash = json.loads(
+                            meta_p.read_text(encoding="utf-8")
+                        ).get("schema_hash")
                         if saved_hash and saved_hash != gen_hash and saved_hash == base_hash:
                             logger.warning(
                                 f"Agent '{agent_p.name}' is bound to base schema hash ({saved_hash}); "
@@ -158,40 +160,80 @@ def extract_command(argv: Optional[list] = None) -> int:
             raise ValueError("Task signature not found - required for agent reconstruction")
 
         # Resolve agent path
-        if getattr(args, "agent", None):
-            agent_path = Path(args.agent)
+        raw_agent_arg = getattr(args, "agent", None)
+        if raw_agent_arg and str(raw_agent_arg) != "auto":
+            agent_path = Path(raw_agent_arg)
             if not agent_path.is_absolute():
                 agent_path = Path.cwd() / agent_path
             if not agent_path.exists():
                 raise FileNotFoundError(f"Agent not found: {agent_path}")
         else:
-            # Find latest agent matching schema in agents_dir, or create zero-shot agent
+            # Find latest agent matching schema & instruction in agents_dir, or create zero-shot
             agent_repo = AgentRepository(agents_dir=settings.paths.agents_dir)
             agent_manager = AgentManager(agent_repo=agent_repo)
             current_schema_hash = task.config.get_schema_hash()
+            current_instruction_hash = task.config.get_instruction_hash()
+            expected_instr = (getattr(task.signature, "__doc__", None) or "").strip()
+            accepted_instr_hashes = {current_instruction_hash}
+            if expected_instr:
+                accepted_instr_hashes.add(
+                    hashlib.sha256(expected_instr.encode("utf-8")).hexdigest()[:12]
+                )
 
             latest_matching_agent = None
             if settings.paths.agents_dir.exists():
-                for json_file in sorted(settings.paths.agents_dir.glob("*.json"), reverse=True):
+                for json_file in sorted(
+                    settings.paths.agents_dir.glob("*.json"), reverse=True
+                ):
                     if json_file.name.endswith(".meta.json"):
                         continue
                     meta_file = json_file.with_suffix(".meta.json")
+                    schema_ok = False
+                    instr_ok = False
+                    check_json_fallback = False
                     if meta_file.exists():
                         try:
-                            import json
                             meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
-                            if meta_data.get("schema_hash") == current_schema_hash:
-                                latest_matching_agent = json_file
-                                break
+                            schema_ok = meta_data.get("schema_hash") == current_schema_hash
+                            meta_ih = meta_data.get("instruction_hash")
+                            if meta_ih is not None:
+                                instr_ok = meta_ih in accepted_instr_hashes
+                            else:
+                                check_json_fallback = True
                         except Exception:
                             pass
+                    else:
+                        schema_ok = True
+                        check_json_fallback = True
+
+                    if schema_ok and check_json_fallback and expected_instr:
+                        try:
+                            agent_data = json.loads(json_file.read_text(encoding="utf-8"))
+                            saved_instr = (
+                                agent_data.get("prog.predict", {})
+                                .get("signature", {})
+                                .get("instructions")
+                            )
+                            if isinstance(saved_instr, str):
+                                instr_ok = saved_instr.strip() == expected_instr
+                        except Exception:
+                            pass
+
+                    if schema_ok and instr_ok:
+                        latest_matching_agent = json_file
+                        break
 
             if latest_matching_agent is not None:
                 agent_path = latest_matching_agent
                 logger.info(f"Auto-selected latest matching agent: {agent_path}")
             else:
                 from ae.extraction.agent import UniversalExtractor
-                extractor = UniversalExtractor(signature_class=task.signature)
+
+                extractor = UniversalExtractor(
+                    signature_class=task.signature,
+                    client=extraction_client_container.get("client"),
+                    config_path=args.config,
+                )
                 agent_path = agent_manager.save_agent(
                     agent=extractor,
                     schema_config=task.config,
@@ -200,7 +242,7 @@ def extract_command(argv: Optional[list] = None) -> int:
                     model_version="zero-shot",
                     description=f"Auto-generated zero-shot agent for {task.config.name}",
                     initial_instruction_file=str(instruction_path),
-                    instruction_hash=task.config.get_instruction_hash(),
+                    instruction_hash=current_instruction_hash,
                 )
                 logger.info(f"Generated new zero-shot agent: {agent_path}")
 
@@ -259,6 +301,7 @@ def extract_command(argv: Optional[list] = None) -> int:
             client=client,
             history_dir=history_dir,
             save_llm_history=settings.extraction.save_llm_history,
+            config_path=args.config,
         )
 
     def execute_use_case(request: BatchExtractionRequest) -> BatchExtractionResponse:
@@ -282,7 +325,12 @@ def extract_command(argv: Optional[list] = None) -> int:
             logger.info("Running dry-run validation checks...")
             try:
                 # Reconstruct and validate the agent
-                agent = agent_manager.load_agent_as_object(request.agent_path, task=request.task)
+                agent = agent_manager.load_agent_as_object(
+                    request.agent_path,
+                    task=request.task,
+                    client=request.client,
+                    config_path=request.config_path,
+                )
                 logger.info(f"✓ Agent reconstructed successfully: {agent}")
             except Exception as e:
                 logger.error(f"Failed to reconstruct agent: {e}")

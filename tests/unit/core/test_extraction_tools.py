@@ -130,9 +130,12 @@ class TestExtractionToolRegistryAndSchema:
         project_schema = Path("config/schema.yaml")
         if not project_schema.exists():
             pytest.skip("config/schema.yaml not present")
-        bundle = load_schema_complete(project_schema, instruction_path=Path("config/baseline_instruction.txt"))
+        bundle = load_schema_complete(
+            project_schema, instruction_path=Path("config/baseline_instruction.txt")
+        )
         tool_names = [t.name for t in extract_schema_tools(bundle.output_model)]
         assert "assemble_markush_smiles" in tool_names
+        assert "resolve_iupac_to_smiles" in tool_names
 
 
 class TestMarkushChemistryTool:
@@ -323,3 +326,57 @@ class TestMarkushChemistryTool:
         assert isinstance(single_res, tuple) and len(single_res) == 2
         smi, err = single_res
         assert err is None and smi == "Cc1ccccc1"
+
+    def test_bracketless_hydrogen_substituent_and_formula_heteroatom_counts(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import _is_hydrogen_substituent
+
+        for token in ("[*:2]H", "H[*:2]", "[2*]H", "H[2*]", " [*:2] h "):
+            assert _is_hydrogen_substituent(token, 2) is True
+        assert _is_hydrogen_substituent("[*:2]C", 2) is False
+
+        res = assemble_markush_batch(
+            "c1([*:1])ccc([*:2])cc1",
+            [
+                {"compound_id": "hc", "substituents": {"1": "H[*:1]", "2": "[*:2]H"}},
+                {"compound_id": "cl_n", "substituents": {"1": "[*:1]Cl", "2": "[*:2]N"}},
+            ],
+        )
+        assert res["errors"] == []
+        by_cid = {item["compound_id"]: item for item in res["assembled"]}
+        assert by_cid["hc"]["molecular_formula"] == "C6H6"
+        assert by_cid["hc"]["heteroatom_counts"] == {}
+        assert by_cid["cl_n"]["molecular_formula"] == "C6H6ClN"
+        assert by_cid["cl_n"]["heteroatom_counts"] == {"Cl": 1, "N": 1}
+        assert list(by_cid["cl_n"]["heteroatom_counts"].keys()) == ["Cl", "N"]
+
+    def test_ensure_java_in_path_respects_which_and_falls_back_to_local_jre(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from ae.core.schema.domain_tools import chemistry
+
+        # 1. When shutil.which('java') already succeeds, PATH is untouched
+        monkeypatch.setenv("PATH", "/usr/bin")
+        monkeypatch.setattr(chemistry.shutil, "which", lambda _cmd: "/mock/java")
+        assert chemistry._ensure_java_in_path() == "/mock/java"
+        assert chemistry.os.environ["PATH"] == "/usr/bin"
+
+        # 2. When shutil.which('java') is None initially, prepend fallback bin dir
+        fake_home = tmp_path / "home"
+        java_bin = fake_home / ".local" / "bin" / "java"
+        java_bin.parent.mkdir(parents=True)
+        java_bin.write_text("#!/bin/sh\necho java\n", encoding="utf-8")
+        java_bin.chmod(0o755)
+
+        monkeypatch.setattr(chemistry.Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("PATH", "/usr/bin")
+        monkeypatch.setattr(
+            chemistry.shutil,
+            "which",
+            lambda cmd: str(java_bin)
+            if cmd == "java" and str(java_bin.parent) in chemistry.os.environ.get("PATH", "")
+            else None,
+        )
+        resolved = chemistry._ensure_java_in_path()
+        assert resolved == str(java_bin)
+        assert chemistry.os.environ["PATH"].startswith(str(java_bin.parent))

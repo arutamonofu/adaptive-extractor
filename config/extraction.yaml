@@ -6,12 +6,12 @@ extraction:
   # 1. Execution & Logging Control
   # ---------------------------------------------------------------------------
   execution:
-    max_tool_iterations: 5        # Maximum tool iterations for ReAct extraction graph
+    max_tool_iterations: 8        # Maximum tool iterations for ReAct extraction graph
     enable_cache: false           # Enable LLM response caching during extraction run
     save_llm_history: true        # Log complete LLM prompts and responses to research/experiments/_runtime/logs/llm/extraction
     structured_output_batch_size: 0    # Max records per structured output call (0 disables batching)
     max_structured_output_batches: 10  # Max continuation batches for dense documents
-    agent_thinking_level: "low"        # Thinking level for agent tool-routing node
+    agent_thinking_level: "medium"     # Thinking level for agent tool-routing node
     enable_record_dedup: true          # Canonical post-extraction record deduplication
 
   # ---------------------------------------------------------------------------
@@ -28,7 +28,7 @@ extraction:
   model:
     provider: "gemini"            # Provider: "gemini", "api" (OpenRouter/OpenAI), or "ollama"
     model: "gemini-3.8-flash"
-    temperature: 1.0
+    temperature: 0.0
     top_p: 0.95
     gemini:
       max_output_tokens: 65536

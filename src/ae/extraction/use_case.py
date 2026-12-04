@@ -38,6 +38,7 @@ class BatchExtractionRequest:
     client: Optional[Any] = None
     history_dir: Optional[Path] = None
     save_llm_history: Optional[bool] = None
+    config_path: Optional[Path] = None
 
 
 @dataclass
@@ -127,6 +128,7 @@ class BatchExtractionUseCase:
                 task=request.task,
                 task_dict=request.task_dict,
                 client=request.client,
+                config_path=request.config_path,
             )
             if (
                 getattr(agent, "_ingestion_dir", None) is None
