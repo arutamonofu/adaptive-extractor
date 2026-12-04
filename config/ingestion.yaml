@@ -16,7 +16,7 @@ ingestion:
     use_inline_pdf: true          # Send 1-page PDF chunks inline via Part.from_bytes
     merge_t3_t4: true             # Merge T3 decomposition and T4 element bbox localization with fallback
     use_batch_api: false          # Use Gemini Batch API for parse_text and classify stages
-    silent_error_guard: true      # Detect silent empty/degenerate outputs and retry once at temperature=0.5
+    silent_error_guard: true      # Detect silent empty/degenerate outputs and retry once at temperature >= 0.5
     adaptive_table_thinking: true # Use thinking_level=low for single-page tables
 
   # ---------------------------------------------------------------------------
@@ -36,7 +36,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 0.0
+        temperature: 1.0
         max_output_tokens: 32768
         media_resolution: "high"
         thinking_level: "low"
@@ -48,7 +48,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 0.0
+        temperature: 1.0
         max_output_tokens: 16384
         media_resolution: "medium"
         thinking_level: "low"
@@ -60,7 +60,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 0.0
+        temperature: 1.0
         max_output_tokens: 16384
         media_resolution: "high"
         thinking_level: "low"
@@ -80,7 +80,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 0.0
+        temperature: 1.0
         max_output_tokens: 32768
         media_resolution: "high"
         thinking_level: "medium"
@@ -93,7 +93,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 0.0
+          temperature: 1.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"
@@ -104,7 +104,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 0.0
+          temperature: 1.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"
@@ -115,7 +115,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 0.0
+          temperature: 1.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"

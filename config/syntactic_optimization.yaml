@@ -50,7 +50,7 @@ syntactic_optimization:
     student:
       provider: "gemini"
       model: "gemini-3.8-flash"
-      temperature: 0.0
+      temperature: 1.0
       top_p: 0.95
       enable_cache: true
       timeout: 600
