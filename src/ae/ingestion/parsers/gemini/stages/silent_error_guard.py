@@ -59,6 +59,26 @@ def _is_likely_reference_or_boilerplate_page(raw_pdf_text: str) -> bool:
         )
         if ref_lines / len(lines) >= 0.50:
             return True
+
+        doi_pmid_hits = sum(
+            1
+            for ln in lines
+            if re.search(
+                r"(?:\bPMID\s*:|\b(?:https?://)?(?:dx\.)?doi\.org/|\bdoi\s*:\s*10\.)",
+                ln,
+                re.IGNORECASE,
+            )
+        )
+        journal_year_hits = sum(
+            1
+            for ln in lines
+            if re.search(
+                r"\b(?:19|20)\d{2}[;,]\s*\d+(?:\([^)]+\))?[,:]\s*\d+\s*[-–—]\s*\d+",
+                ln,
+            )
+        )
+        if doi_pmid_hits >= 5 or (ref_lines >= 4 and (doi_pmid_hits + journal_year_hits) >= 3):
+            return True
     return False
 
 

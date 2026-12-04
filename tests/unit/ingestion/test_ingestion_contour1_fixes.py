@@ -1063,3 +1063,273 @@ def test_parse_batch_cleans_up_on_prep_failure_and_no_second_render(tmp_path: Pa
     out = parser_sync.parse(pdf1)
     assert out == "final md"
     assert render_calls["n"] == 1
+
+
+def test_repair_visual_id_parentheses(tmp_path):
+    """Parentheses in <visual id='Fig._(7)'> are normalized before guard and placeholder parsing."""
+    from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+    from ae.ingestion.parsers.gemini.stages.parse_text import (
+        assemble_parse_text_chunks,
+        repair_simple_visual_tags,
+    )
+    from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
+        detect_parse_text_silent_error,
+    )
+
+    raw_chunk = (
+        "Hybrids 67-78 are shown below.\n\n"
+        '<visual id="Fig._(7)">\n'
+        "Fig. (7). Benzimidazole base hybrid scaffolds.\n"
+        "</visual>"
+    )
+    repaired = repair_simple_visual_tags(raw_chunk)
+    assert '<visual id="Fig._7">' in repaired
+    assert detect_parse_text_silent_error(repaired) is None
+
+    # Spaces and non-ASCII remain untouched and rejected
+    assert "malformed_visual_tag" in (
+        detect_parse_text_silent_error(repair_simple_visual_tags('<visual id="Fig (7)" />')) or ""
+    )
+
+    arts = ArtifactManager("parens_fix", base_dir=tmp_path)
+    chunks = [(1, 1, tmp_path / "c1.pdf")]
+    clean_md, phs = assemble_parse_text_chunks(chunks, [raw_chunk], arts)
+    assert '<visual id="Fig._7">' in clean_md
+    assert [p.id for p in phs] == ["Fig._7"]
+    assert phs[0].page == 1
+
+
+def test_guard_wrapped_multicolumn_references_and_prose_negatives():
+    """Wrapped two-column bibliography pages trigger reference skip; body prose does not."""
+    wrapped_refs = "\n".join(
+        [
+            "Current Medicinal Chemistry, 2023, Vol. 30, No. 2   245",
+            "2014, 76, 274-283.",
+            "http://dx.doi.org/10.1016/j.ejmech.2014.02.017",
+            "PMID:",
+            "24589483",
+            "Sari, S.; Karakurt, A.; Uslu, H.; Kaynak, F.B.; Calis, U.;",
+            "[15]",
+            "Eur. J. Med. Chem., 2016, 124, 407-416.",
+            "http://dx.doi.org/10.1016/j.ejmech.2016.08.051",
+            "PMID: 27597416",
+            "[16]",
+            "Bioorg. Med. Chem., 2019, 27(10), 1925-1934.",
+            "doi: 10.1016/j.bmc.2019.03.044",
+            "PMID: 30928219",
+            "[17]",
+            "J. Med. Chem. 2020, 63, 1200-1215.",
+            "https://doi.org/10.1021/acs.jmedchem.0c00123",
+            "PMID: 32123456",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(wrapped_refs) is True
+    assert detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text=wrapped_refs) is None
+
+    # Substantive prose with occasional inline citations / DOI or substantive heading must NOT skip
+    prose_with_doi = "\n".join(
+        [
+            "### Results and Discussion",
+            "Compound 15 exhibited MIC = 1.5 ug/mL against MRSA.",
+            "See supporting data at https://doi.org/10.1016/j.ejmech.2016.08.051.",
+            "PMID: 27597416 reported similar selectivity for related scaffolds.",
+            "Further SAR analysis confirmed the role of the C5 substituent.",
+            "All tested derivatives showed low cytotoxicity.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(prose_with_doi) is False
+
+    prose_without_heading = "\n".join(
+        [
+            "In this section we evaluate the antibacterial activity of synthesized compounds.",
+            "Compound 12 inhibited S. aureus with MIC = 0.5 ug/mL.",
+            "Previous report (doi: 10.1021/jm000123) used a different assay.",
+            "Another study (PMID: 12345678) tested only Gram-negative strains.",
+            "The selectivity index exceeded 50 across all cell lines.",
+            "These results support further lead optimization.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(prose_without_heading) is False
+
+
+def test_ingestion_retry_temperature_never_lowers_configured_temp(tmp_path: Path):
+    """Silent-error retries preserve temperature >= 0.5 and never lower temperature=1.0."""
+    from ae.core.config.optimization_settings import (
+        ClassifyStageConfig,
+        GeminiStagesConfig,
+        ParseTextStageConfig,
+        ParseVisualsStagesConfig,
+        StageModelConfig,
+        TableExtractStageConfig,
+    )
+    from ae.ingestion.parsers.gemini.schemas import TableParseResult
+    from ae.ingestion.parsers.gemini.stages.parse_visuals import parse_single_visual
+
+    # 1. Stage 1 (parse_text) with temperature=1.0 keeps 1.0 on retry
+    pdf_path = _make_pdf(tmp_path / "t1.pdf", ["Experimental procedure: compound 1a was synthesized cleanly.\n" * 4])
+    arts1 = ArtifactManager("temp1_pt", base_dir=tmp_path)
+    cfg_t1 = IngestionConfig(
+        execution=ExecutionConfig(silent_error_guard=True),
+        stages=GeminiStagesConfig(
+            parse_text=ParseTextStageConfig(model=StageModelConfig(temperature=1.0)),
+            classify=ClassifyStageConfig(model=StageModelConfig(temperature=1.0)),
+            parse_visuals=ParseVisualsStagesConfig(
+                table=TableExtractStageConfig(model=StageModelConfig(temperature=1.0)),
+            ),
+        ),
+    )
+    pt_temps: list[float] = []
+    mock_pt = MagicMock()
+    mock_pt.make_pdf_part.return_value = "pdf_part"
+
+    def _pt_gen(*_a, **kw):
+        pt_temps.append(kw["temperature"])
+        return "<!-- omitted -->" if len(pt_temps) == 1 else "Recovered page text."
+
+    mock_pt.generate_text.side_effect = _pt_gen
+    run_chunked_parse_text(mock_pt, pdf_path, arts1, cfg_t1)
+    assert pt_temps == [1.0, 1.0]
+
+    # 2. Stage 2 (manifest_visuals) with temperature=1.0 keeps 1.0 on retry
+    arts2 = ArtifactManager("temp1_mv", base_dir=tmp_path)
+    (arts2.pages_dir / "p1.png").write_bytes(b"png1")
+    phs = [PlaceholderItem(id="Table_1", caption="T1", page=1)]
+    mv_temps: list[float] = []
+    mock_mv = MagicMock()
+
+    def _mv_gen(*_a, **kw):
+        mv_temps.append(kw["temperature"])
+        if len(mv_temps) == 1:
+            return Manifest(visuals=[], discarded_ids=[])
+        return Manifest(
+            visuals=[ManifestVisual(id="Table_1", type="table", pages=[1], description="T1")],
+            discarded_ids=[],
+        )
+
+    mock_mv.generate_structured.side_effect = _mv_gen
+    run_manifest_visuals(mock_mv, phs, arts2, cfg_t1, total_pages=1)
+    assert mv_temps == [1.0, 1.0]
+
+    # 3. Stage 4 (parse_visuals) with temperature=1.0 keeps 1.0 on retry, while 0.0 bumps to 0.5
+    crop = tmp_path / "tbl.png"
+    crop.write_bytes(b"png")
+    vis = ManifestVisual(id="Table_1", type="table", pages=[1], description="MIC table")
+    pv_temps_1: list[float] = []
+    mock_pv_1 = MagicMock()
+    mock_pv_1.generate_structured.side_effect = [
+        TableParseResult(status="success", headers=[], table_body=""),
+        TableParseResult(status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |"),
+    ]
+
+    def _pv_gen_1(*_a, **kw):
+        pv_temps_1.append(kw["temperature"])
+        if len(pv_temps_1) == 1:
+            return TableParseResult(status="success", headers=[], table_body="")
+        return TableParseResult(status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |")
+
+    mock_pv_1.generate_structured.side_effect = _pv_gen_1
+    parse_single_visual(mock_pv_1, vis, [crop], "Table 1", cfg_t1)
+    assert pv_temps_1 == [1.0, 1.0]
+
+    cfg_t0 = IngestionConfig(execution=ExecutionConfig(silent_error_guard=True))
+    pv_temps_0: list[float] = []
+    mock_pv_0 = MagicMock()
+
+    def _pv_gen_0(*_a, **kw):
+        pv_temps_0.append(kw["temperature"])
+        if len(pv_temps_0) == 1:
+            return TableParseResult(status="success", headers=[], table_body="")
+        return TableParseResult(status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |")
+
+    mock_pv_0.generate_structured.side_effect = _pv_gen_0
+    parse_single_visual(mock_pv_0, vis, [crop], "Table 1", cfg_t0)
+    assert pv_temps_0 == [0.0, 0.5]
+
+
+def test_ingestion_stages_forward_static_system_instruction(tmp_path: Path):
+    """parse_visuals, localize_page, decompose_visual, localize_elements, and rdkit_validation pass system_instruction."""
+    from ae.ingestion.parsers.gemini.schemas import (
+        ChemicalEntity,
+        ElementLocalizationResult,
+        ElementManifestItem,
+        PageLocalization,
+        TableParseResult,
+        VisualBox,
+        VisualDecomposition,
+    )
+    from ae.ingestion.parsers.gemini.stages.parse_visuals import parse_single_visual
+    from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
+        SmilesCorrectionItem,
+        SmilesCorrectionResponse,
+        validate_and_correct_entities,
+    )
+    from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
+        decompose_visual,
+        localize_elements,
+        localize_page,
+    )
+
+    cfg = IngestionConfig()
+    img = tmp_path / "img.png"
+    img.write_bytes(b"png")
+    vis = ManifestVisual(id="Table_1", type="table", pages=[1], description="MIC values")
+
+    # 1. parse_single_visual
+    c_pv = MagicMock()
+    c_pv.generate_structured.return_value = TableParseResult(
+        status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |"
+    )
+    parse_single_visual(c_pv, vis, [img], "Table 1", cfg, context="Ctx text")
+    pv_kw = c_pv.generate_structured.call_args.kwargs
+    pv_contents = c_pv.generate_structured.call_args.args[0]
+    assert "### Extraction Rules" in pv_kw["system_instruction"]
+    assert "### Extraction Rules" not in str(pv_contents[-1])
+    assert "Table 1" in str(pv_contents[-1])
+
+    # 2. localize_page
+    c_lp = MagicMock()
+    c_lp.generate_structured.return_value = PageLocalization(
+        page=1, boxes=[VisualBox(id="Table_1", box_2d=[10, 10, 100, 100], found=True)]
+    )
+    localize_page(c_lp, img, 1, Manifest(visuals=[vis]), cfg)
+    lp_kw = c_lp.generate_structured.call_args.kwargs
+    lp_contents = c_lp.generate_structured.call_args.args[0]
+    assert "### Bounding Box Rules" in lp_kw["system_instruction"]
+    assert "### Bounding Box Rules" not in str(lp_contents[-1])
+    assert "Table_1" in str(lp_contents[-1])
+
+    # 3. decompose_visual
+    arts = ArtifactManager("sys_inst_test", base_dir=tmp_path)
+    c_dec = MagicMock()
+    c_dec.generate_structured.return_value = VisualDecomposition(mode="single", single_type="table", elements=[])
+    decompose_visual(c_dec, "Table_1", [img], "Table 1", "table", arts, cfg, description="MIC", local_context="prose")
+    dec_kw = c_dec.generate_structured.call_args.kwargs
+    dec_contents = c_dec.generate_structured.call_args.args[0]
+    assert "### Core Principle: Cognitive Elementarity" in dec_kw["system_instruction"]
+    assert "### Core Principle: Cognitive Elementarity" not in str(dec_contents[-1])
+    assert "Table_1" in str(dec_contents[-1])
+
+    # 4. localize_elements
+    c_le = MagicMock()
+    c_le.generate_structured.return_value = ElementLocalizationResult(
+        boxes=[VisualBox(id="el_1", box_2d=[10, 10, 50, 50], found=True)]
+    )
+    elems = [ElementManifestItem(element_id="el_1", type="molecular_structure", label="1a", description="top left")]
+    localize_elements(c_le, "Fig_1", [img], elems, arts, cfg)
+    le_kw = c_le.generate_structured.call_args.kwargs
+    le_contents = c_le.generate_structured.call_args.args[0]
+    assert "### Bounding Box Rules" in le_kw["system_instruction"]
+    assert "### Bounding Box Rules" not in str(le_contents[-1])
+    assert "el_1" in str(le_contents[-1])
+
+    # 5. validate_and_correct_entities
+    c_rd = MagicMock()
+    c_rd.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1a", corrected_smiles="CCO")]
+    )
+    validate_and_correct_entities([ChemicalEntity(label="1a", smiles="INVALID(((")], [img], c_rd, cfg)
+    rd_kw = c_rd.generate_structured.call_args.kwargs
+    rd_contents = c_rd.generate_structured.call_args.args[0]
+    assert "Re-examine the image(s)" in rd_kw["system_instruction"]
+    assert "Re-examine the image(s)" not in str(rd_contents[-1])
+    assert "1a" in str(rd_contents[-1])

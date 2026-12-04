@@ -24,6 +24,7 @@ from ae.ingestion.parsers.gemini.schemas import (
     VisualDecomposition,
 )
 from ae.ingestion.parsers.gemini.stages.context import (
+    extract_element_callout_context,
     extract_element_template_context,
     extract_local_text_context,
 )
@@ -281,3 +282,99 @@ def test_service_passes_local_and_template_context(tmp_path: Path, monkeypatch):
     assert "35a: R1 = H" in captured["parse_element_context"]
     assert "Surrounding Article Context:" in captured["parse_element_context"]
     assert "indolin-1-yl" in captured["parse_element_context"]
+
+
+def test_context_alphanumeric_ranges_two_tier_sorting_and_element_callouts():
+    # Abstract/Results filler (Tier 2: mentions carbonyl/yield without HRMS/Formula/IUPAC)
+    results_para = (
+        "Results: Compounds 13-39 containing a carbonyl group were obtained in moderate yield (55%)."
+    )
+    # Experimental headings + HRMS (Tier 1) far later in the document for 37, 38, and 5a-5d
+    exp_13 = (
+        "#### 4.5.1. 2-(3-(phenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole (13)\n\n"
+        "White solid, yield 70%. HRMS calcd for C22H16N4."
+    )
+    exp_37 = (
+        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n\n"
+        "White powder, yield 76%. ESI-MS: 460.50 (C28H18FN5O, [M+H]+)."
+    )
+    exp_5b = (
+        "#### 4.6.2. 5-fluoro-2-(4-chlorophenyl)-1H-benzo[d]imidazole (5b)\n\n"
+        "Yellow solid, yield 68%. Anal. Calcd for C13H8ClFN2."
+    )
+    doc_md = "\n\n".join(
+        [
+            "### 1. Abstract",
+            results_para,
+            "<!-- page_break -->",
+            "### 1.5. Background",
+            "General overview.",
+            "<!-- page_break -->",
+            '<visual id="Scheme_1" type="molecular_structure">\nScheme 1. Synthesis of 13-39 and 5a-5d.\n</visual>',
+            "<!-- page_break -->",
+            "### 2. Discussion",
+            "Further commentary.",
+            "<!-- page_break -->",
+            "### 4. Experimental",
+            exp_13,
+            exp_5b,
+            exp_37,
+        ]
+    )
+
+    # Tier 1 Experimental callouts outrank Tier 2 Results callout even under tight max_callout_chars
+    ctx_tight = extract_local_text_context(
+        doc_md,
+        "Scheme_1",
+        caption_map={"Scheme_1": "Scheme 1. Synthesis of 13-39 and 5a-5d."},
+        max_callout_chars=300,
+    )
+    assert "In-text callouts:" in ctx_tight
+    assert "C22H16N4" in ctx_tight
+    assert "C13H8ClFN2" in ctx_tight
+    assert "Results: Compounds 13-39" not in ctx_tight
+    assert "C28H18FN5O" not in ctx_tight
+
+    # Element-focused callout retrieval finds 37-39 specifically even when excluded from Scheme_1 general budget
+    elem_ctx = extract_element_callout_context(
+        doc_md,
+        "37-39",
+        exclude_text=ctx_tight,
+        max_callout_chars=500,
+    )
+    assert "In-text callouts:" in elem_ctx
+    assert "pyridin-4-yl" in elem_ctx
+    assert "C28H18FN5O" in elem_ctx
+    assert "C22H16N4" not in elem_ctx
+
+
+def test_attachment_type_ring_variable_schema_and_rendering():
+    schema = MolecularParseResult.model_json_schema()
+    ap_props = schema["$defs"]["AttachmentPoint"]["properties"]
+    assert "attachment_type" in ap_props
+    assert "additionalProperties" not in str(schema)
+
+    mol_res = MolecularParseResult(
+        entities=[
+            ChemicalEntity(
+                label="13-27",
+                smiles="c1cc([*:2])ccc1",
+                attachment_points=[
+                    AttachmentPoint(
+                        placeholder="[*:2]",
+                        variable="R2",
+                        attachment_type="ring_variable",
+                    ),
+                    AttachmentPoint(
+                        placeholder="[*:3]",
+                        variable="R3 (variable ring position)",
+                        attachment_type="ring_variable",
+                    ),
+                ],
+            )
+        ]
+    )
+    rendered = render_parse_body(mol_res)
+    assert "`[*:2]` = R2 (variable ring position)" in rendered
+    assert "`[*:3]` = R3 (variable ring position)" in rendered
+    assert "(variable ring position) (variable ring position)" not in rendered

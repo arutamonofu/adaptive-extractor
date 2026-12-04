@@ -9,15 +9,19 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ae.ingestion.parsers.gemini.schemas import ChemicalEntity
+from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, ChemicalEntity
 from ae.ingestion.parsers.gemini.stages import ocsr_oracle
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     OracleFinding,
+    _clean_latex_chemical_text,
+    build_markush_core_smarts,
+    expand_label_range,
     extract_context_cues_for_labels,
     formulas_compatible,
     parse_formula_counts,
     same_connectivity,
     substructure_violations,
+    validate_markush_attachments,
     verify_entities_with_oracle,
 )
 
@@ -273,3 +277,220 @@ def test_extract_cues_wrapped_surrounding_context_and_alphanumeric_paragraph():
     cues_alpha = extract_context_cues_for_labels(ctx_alpha, ["2a", "2b"])
     assert cues_alpha["2a"]["formulas"] == ["C15H14N2O"]
     assert cues_alpha["2b"]["formulas"] == ["C16H16N2O"]
+
+
+def test_validate_markush_attachments_bijection_and_variables():
+    smi_one = "[*:1]c1ccc(Cl)cc1"
+    smi_two = "[*:1]c1ccc([*:2])cc1"
+
+    assert validate_markush_attachments(smi_one, []) != []
+    assert validate_markush_attachments(
+        smi_one, [AttachmentPoint(placeholder="[*:1]", variable="  ")]
+    ) != []
+    assert validate_markush_attachments(
+        smi_two, [AttachmentPoint(placeholder="[*:1]", variable="R1")]
+    ) != []
+    assert validate_markush_attachments(
+        smi_one,
+        [
+            AttachmentPoint(placeholder="[*:1]", variable="R1"),
+            AttachmentPoint(placeholder="[*:2]", variable="R2"),
+        ],
+    ) != []
+    assert validate_markush_attachments(
+        smi_one,
+        [
+            AttachmentPoint(placeholder="[*:1]", variable="R1"),
+            AttachmentPoint(placeholder="[*:1]", variable="R1_dup"),
+        ],
+    ) != []
+
+    assert validate_markush_attachments(
+        smi_two,
+        [
+            AttachmentPoint(placeholder="[*:1]", variable="R1"),
+            AttachmentPoint(placeholder="[*:2]", variable="R2", attachment_type="ring_variable"),
+        ],
+    ) == []
+
+    # Empty attachment_points on Markush entity flags mismatch_flagged via oracle
+    ent = ChemicalEntity(label="13-27", smiles=smi_one)
+    findings = verify_entities_with_oracle([ent], context="")
+    assert findings[0].passed is False
+    assert ent.provenance_status == "mismatch_flagged"
+    assert "attachment_points" in (ent.oracle_notes or "")
+
+
+def test_expand_label_range_numeric_alphanumeric_and_limit():
+    assert expand_label_range("37-39") == ["37", "38", "39"]
+    assert expand_label_range("13–27") == [str(i) for i in range(13, 28)]
+    assert expand_label_range("5a-5d") == ["5a", "5b", "5c", "5d"]
+    assert expand_label_range("2a–2l") == [f"2{chr(c)}" for c in range(ord("a"), ord("l") + 1)]
+    assert expand_label_range("Cmpd 37-39") == ["37", "38", "39"]
+    assert expand_label_range("5a-d") == ["5a", "5b", "5c", "5d"]
+    # Safety limit <= 100 prevents huge expansions
+    oversized = expand_label_range("1-250")
+    assert len(oversized) <= 100
+    assert "150" not in oversized
+
+
+def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatch):
+    from rdkit import Chem
+
+    # 1. Intraring degree >= 2 dummy preserved as wildcard '*'
+    intraring_core = build_markush_core_smarts("c1cc[*:2]cc1")
+    assert intraring_core is not None
+    assert Chem.MolFromSmiles("c1ccncc1").HasSubstructMatch(intraring_core) is True
+    assert Chem.MolFromSmiles("c1ccccc1").HasSubstructMatch(intraring_core) is True
+    assert Chem.MolFromSmiles("c1ccoc1").HasSubstructMatch(intraring_core) is False
+
+    # 2. 3-pyridyl vs 4-pyridyl series verification via core(S) <= M_k
+    name_37 = "(2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    smi_37 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(F)cc2)nc2ccccc21"
+    name_38 = "(2-(3-(4-chlorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    smi_38 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(Cl)cc2)nc2ccccc21"
+    name_39 = "(2-(1,3-diphenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    smi_39 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccccc2)nc2ccccc21"
+    name_sub_4py = "2-phenyl-1-(pyridin-4-yl)ethanone"
+    smi_sub_4py = "O=C(Cc1ccccc1)c1ccncc1"
+
+    monkeypatch.setattr(
+        ocsr_oracle,
+        "_OPSIN_CACHE",
+        OrderedDict(
+            [
+                ((name_37, False), smi_37),
+                ((name_38, False), smi_38),
+                ((name_39, False), smi_39),
+                ((name_sub_4py, False), smi_sub_4py),
+            ]
+        ),
+    )
+    monkeypatch.setattr(ocsr_oracle.shutil, "which", lambda _x: "/fake/java")
+
+    ctx = (
+        f"#### 4.5.25. {name_37} (37)\n\n"
+        f"#### 4.5.26. {name_38} (38)\n\n"
+        f"#### 4.5.27. {name_39} (39)"
+    )
+    aps = [AttachmentPoint(placeholder="[*:4]", variable="R4", attachment_type="ring_variable")]
+    bad_scaffold = ChemicalEntity(
+        label="37-39",
+        smiles="O=C(c1cccnc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])cc2)nc2ccccc21",
+        attachment_points=aps,
+    )
+    f_bad = verify_entities_with_oracle([bad_scaffold], context=ctx)
+    assert f_bad[0].passed is False
+    assert bad_scaffold.provenance_status == "mismatch_flagged"
+    assert len(f_bad[0].expected_member_smiles) == 3
+
+    # Correct 4-pyridyl scaffold passes even for R4=H (39) and R4=4-Cl (38) because terminal [*:4] is removed
+    good_scaffold = ChemicalEntity(
+        label="37-39",
+        smiles="O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])cc2)nc2ccccc21",
+        attachment_points=aps,
+    )
+    f_good = verify_entities_with_oracle([good_scaffold], context=ctx)
+    assert f_good[0].passed is True
+    assert good_scaffold.provenance_status == "unverified_valid"
+
+    # R-group having pyridin-4-yl while core is phenyl does NOT false-flag
+    ctx_rgroup = f"#### 1. {name_sub_4py} (10)"
+    phenyl_core = ChemicalEntity(
+        label="10",
+        smiles="O=C([*:1])Cc1ccccc1",
+        attachment_points=[AttachmentPoint(placeholder="[*:1]", variable="R")],
+    )
+    f_rg = verify_entities_with_oracle([phenyl_core], context=ctx_rgroup)
+    assert f_rg[0].passed is True
+
+    # substructure_violations backward compatible when attachment_points=None, and validates when provided
+    bad_core_mol = Chem.MolFromSmiles(bad_scaffold.smiles)
+    assert substructure_violations(bad_core_mol, f_bad[0]) != []
+    assert (
+        substructure_violations(
+            Chem.MolFromSmiles(good_scaffold.smiles),
+            f_bad[0],
+            attachment_points=[],
+        )
+        != []
+    )
+    assert (
+        substructure_violations(
+            Chem.MolFromSmiles(good_scaffold.smiles),
+            f_bad[0],
+            attachment_points=aps,
+        )
+        == []
+    )
+
+
+def test_clean_latex_strips_html_sub_sup_and_suffix_fallback(monkeypatch):
+    cleaned = _clean_latex_chemical_text("HRMS calcd for C<sub>12</sub>H<sub>11</sub>N<sub>5</sub>O<sup>+</sup> (13<sup>a</sup>)")
+    assert "C12H11N5O+" in cleaned
+    assert "13a" in cleaned
+    assert "<sub>" not in cleaned
+    assert "<sup>" not in cleaned
+
+    cues = extract_context_cues_for_labels(
+        "Compound 10 gave HRMS calcd for C<sub>12</sub>H<sub>11</sub>N<sub>5</sub>O.",
+        ["10"],
+    )
+    assert cues["10"]["formulas"] == ["C12H11N5O"]
+
+    # Suffix fallback after last ' of ' / ': ' when full heading fails OPSIN
+    full_of = "General procedure for preparation of (2-(4-fluorophenyl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    suf_of = "(2-(4-fluorophenyl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    full_colon = "Compound 11: 2-(4-chlorophenyl)-1H-benzo[d]imidazole"
+    suf_colon = "2-(4-chlorophenyl)-1H-benzo[d]imidazole"
+
+    monkeypatch.setattr(ocsr_oracle, "_OPSIN_CACHE", OrderedDict())
+    monkeypatch.setattr(ocsr_oracle.shutil, "which", lambda _x: "/fake/java")
+    fake_py2opsin = MagicMock(
+        side_effect=lambda names, **_kw: [
+            "Fc1ccc(-c2nc3ccccc3n2C(=O)c2ccncc2)cc1"
+            if n == suf_of
+            else ("Clc1ccc(-c2nc3ccccc3[nH]2)cc1" if n == suf_colon else None)
+            for n in names
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "py2opsin", types.SimpleNamespace(py2opsin=fake_py2opsin))
+
+    ent10 = ChemicalEntity(label="10", smiles="CCO")
+    ent11 = ChemicalEntity(label="11", smiles="Clc1ccc(-c2nc3ccccc3[nH]2)cc1")
+    ctx = f"### 4.1. {full_of} (10)\n\n### 4.2. {full_colon} (11)"
+    findings = verify_entities_with_oracle([ent10, ent11], context=ctx)
+    assert findings[0].expected_iupac == suf_of
+    assert findings[0].passed is False
+    assert findings[1].expected_iupac == suf_colon
+    assert findings[1].passed is True
+    assert findings[1].provenance_status == "verified_exact"
+
+
+def test_opsin_timeout_and_missing_java_diagnostics(monkeypatch, caplog):
+    import logging
+    import time
+
+    cache: OrderedDict[tuple[str, bool], str | None] = OrderedDict()
+    monkeypatch.setattr(ocsr_oracle, "_OPSIN_CACHE", cache)
+    monkeypatch.setattr(ocsr_oracle, "_OPSIN_UNAVAILABLE_WARNED", False)
+    monkeypatch.setattr(ocsr_oracle.shutil, "which", lambda _x: None)
+
+    with caplog.at_level(logging.WARNING):
+        res_no_java = ocsr_oracle._resolve_iupac_via_opsin(["ethanol"])
+    assert res_no_java == {"ethanol": None}
+    assert any("java binary not found" in rec.message for rec in caplog.records)
+
+    # Timeout test with slow py2opsin mock
+    monkeypatch.setattr(ocsr_oracle.shutil, "which", lambda _x: "/fake/java")
+
+    def _hanging_py2opsin(names, **_kw):
+        time.sleep(0.3)
+        return ["CCO" for _ in names]
+
+    monkeypatch.setitem(sys.modules, "py2opsin", types.SimpleNamespace(py2opsin=_hanging_py2opsin))
+    with caplog.at_level(logging.WARNING):
+        res_timeout = ocsr_oracle._resolve_iupac_via_opsin(["ethanol"], timeout_s=0.05)
+    assert res_timeout == {"ethanol": None}
+    assert ("ethanol", False) not in cache
+    assert any("timed out" in rec.message for rec in caplog.records)

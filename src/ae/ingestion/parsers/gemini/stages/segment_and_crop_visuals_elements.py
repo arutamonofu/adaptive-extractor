@@ -123,6 +123,14 @@ def validate_box(box: VisualBox) -> VisualBox:
     return box
 
 
+def _split_prompt_at_heading(template: str, marker: str = "\n### ") -> tuple[str, str]:
+    """Split a prompt template into static system_instruction (from marker) and dynamic user header."""
+    if marker in template:
+        idx = template.index(marker)
+        return template[idx:].strip(), template[:idx].strip()
+    return "", template
+
+
 def localize_page(
     client: GeminiClient,
     page_img_path: Path,
@@ -141,8 +149,8 @@ def localize_page(
         for v in visuals_for_page
     )
 
-    template = _read_visuals_bboxes_prompt()
-    prompt = template.replace("{page_number}", str(page_num)).replace(
+    static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_visuals_bboxes_prompt())
+    prompt = user_tpl.replace("{page_number}", str(page_num)).replace(
         "{visuals_list}", visuals_list_text
     )
 
@@ -152,6 +160,7 @@ def localize_page(
     logger.info(
         f"Localizing {len(visuals_for_page)} visuals on page {page_num} using Gemini ({stage_cfg.model})..."
     )
+    sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     result: PageLocalization = client.generate_structured(
         contents,
         response_schema=PageLocalization,
@@ -162,6 +171,7 @@ def localize_page(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **sys_kw,
     )
 
     result.page = page_num
@@ -494,9 +504,9 @@ def decompose_visual(
         data = artifacts.load_json(cached_path)
         return VisualDecomposition.model_validate(data)
 
-    template = _read_visuals_segmentations_prompt()
+    static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_visuals_segmentations_prompt())
     prompt = (
-        template.replace("{visual_id}", visual_id)
+        user_tpl.replace("{visual_id}", visual_id)
         .replace("{block_id}", visual_id)
         .replace("{caption}", caption or "(none)")
         .replace("{visual_type}", visual_type or "mixed")
@@ -509,6 +519,7 @@ def decompose_visual(
     contents = list(crop_paths) + [prompt]
 
     logger.info(f"Segmenting visual '{visual_id}' using Gemini ({stage_cfg.model})...")
+    sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     decomposition: VisualDecomposition = client.generate_structured(
         contents,
         response_schema=VisualDecomposition,
@@ -519,6 +530,7 @@ def decompose_visual(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **sys_kw,
     )
 
     artifacts.save_json(cached_path, decomposition)
@@ -581,6 +593,8 @@ def select_elements_by_hint(
         else None
     )
     model = getattr(stage_cfg, "model", None) or "gemini-2.5-flash"
+    raw_temp = getattr(stage_cfg, "temperature", None)
+    temperature = float(raw_temp) if isinstance(raw_temp, (int, float)) else 0.0
 
     try:
         res: ElementSelectionResult = client.generate_structured(
@@ -588,7 +602,7 @@ def select_elements_by_hint(
             response_schema=ElementSelectionResult,
             stage_name="select_elements_by_hint",
             model=model,
-            temperature=0.0,
+            temperature=temperature,
             max_output_tokens=500,
         )
         valid_selected = [eid for eid in res.selected_element_ids if eid in elem_id_set]
@@ -696,13 +710,14 @@ def localize_elements(
         f"- id='{e.element_id}', type='{e.type}', label='{e.label}': {e.description}"
         for e in elements
     )
-    template = _read_elements_bboxes_prompt()
-    prompt = template.replace("{visual_id}", visual_id).replace("{elements_list}", elements_list_text)
+    static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_elements_bboxes_prompt())
+    prompt = user_tpl.replace("{visual_id}", visual_id).replace("{elements_list}", elements_list_text)
 
     stage_cfg = config.gemini.get_stage_config("localize")
     contents = list(crop_paths) + [prompt]
 
     logger.info(f"Localizing {len(elements)} elements for visual '{visual_id}'...")
+    sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     loc_result: ElementLocalizationResult = client.generate_structured(
         contents,
         response_schema=ElementLocalizationResult,
@@ -713,6 +728,7 @@ def localize_elements(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **sys_kw,
     )
 
     for box in loc_result.boxes:

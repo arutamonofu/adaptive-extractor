@@ -386,7 +386,7 @@ def validate_and_retry_manifest(
     total_pages: Optional[int] = None,
     initial_max_tokens_exc: Optional[GeminiMaxTokensError] = None,
 ) -> Manifest:
-    """Reconcile manifest and retry once at temperature=0.5 if Stage 2 silent/truncation error occurs."""
+    """Reconcile manifest and retry once at temperature >= 0.5 if Stage 2 silent/truncation error occurs."""
     manifest: Optional[Manifest] = None
     if initial_max_tokens_exc is not None:
         err_reason: Optional[str] = f"max_tokens_truncation: {initial_max_tokens_exc}"
@@ -399,14 +399,16 @@ def validate_and_retry_manifest(
         if not err_reason:
             return manifest
 
+    stage_cfg = cfg.gemini.get_stage_config("classify")
+    base_temp = getattr(stage_cfg, "temperature", None)
+    retry_temp = max(float(base_temp), 0.5) if isinstance(base_temp, (int, float)) else 0.5
     logger.warning(
         f"Silent-Error Guard triggered on Stage 02 manifest for '{artifacts.doc_name}' "
-        f"({err_reason}); retrying at temperature=0.5..."
+        f"({err_reason}); retrying at temperature={retry_temp}..."
     )
     if hasattr(client, "record_event"):
         client.record_event("silent_error_retries")
 
-    stage_cfg = cfg.gemini.get_stage_config("classify")
     static_sys_prompt, user_tpl = _split_manifest_prompt_template()
     contents = _build_manifest_contents(
         placeholders, artifacts, user_template=user_tpl, total_pages=total_pages
@@ -418,7 +420,7 @@ def validate_and_retry_manifest(
             stage_name="classify",
             model=stage_cfg.model,
             system_instruction=static_sys_prompt,
-            temperature=0.5,
+            temperature=retry_temp,
             max_output_tokens=stage_cfg.max_output_tokens,
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,

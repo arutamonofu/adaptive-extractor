@@ -21,6 +21,7 @@ Surrounding Context:
    - Fully expand common abbreviations (e.g., Me, Et, Ph, Boc, Ac) into explicit atoms.
    - For unexpanded general scaffolds or open-bond substituent fragments where variable group definitions are not present on the image, use RDKit dummy atoms with atom map numbers for attachment points: `[*:1]`, `[*:2]`, etc. Never use raw text characters or unbracketed `*`.
    - **Mandatory `attachment_points` binding**: Whenever `smiles` contains one or more dummy atoms (`[*:1]`, `[*:2]`, ...), populate `attachment_points` with one entry per dummy atom mapping `placeholder` (e.g. `"[*:1]"`) to `variable` — the exact variable symbol and/or position label visible on the image or table header (e.g., `"R"`, `"R1"`, `"R (C7)"`, `"Ar"`, `"C5 attachment"`).
+   - **Floating ring bonds (`attachment_type`)**: When a substituent bond on the drawing floats across a ring (generic/Markush bond crossing into or pointing to the center of a ring without a fixed atom locant), still represent it with a valid dummy atom `[*:k]` attached to that ring in `smiles` AND set `attachment_type: "ring_variable"` in its `attachment_points` entry; use `attachment_type: "atom"` for all fixed-atom attachments.
    - Stereochemistry (`@`/`@@`, `/`/`\`) may be included when clear, but prioritize overall SMILES validity over exact chiral tags.
 
 4. **Series & Markush expansion**:

@@ -43,6 +43,60 @@ def _read_prompt(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _prepare_parse_prompt_components(
+    visual: ManifestVisual,
+    caption: str,
+    crops_count: int,
+    context: str = "",
+) -> tuple[str, str, str, str, str, type[VisualParseResult]]:
+    """Load template and dynamic metadata/suffixes for a visual parse request."""
+    desc = visual.description
+    panel = f"Panel {getattr(visual, 'panel_label', '')}" if getattr(visual, "panel_label", None) else ""
+    full_desc = f"{panel}: {desc}".strip(": ")
+    ctx_text = context.strip() if context and context.strip() else "(none)"
+
+    suffix_notes = ""
+    panel_lbl = getattr(visual, "panel_label", None)
+    if visual.type == "table":
+        template = _read_prompt("table.txt")
+        if crops_count > 1:
+            suffix_notes += (
+                "\n\nNote: The attached images are sequential page fragments of the SAME "
+                "multi-page table. Stitch all rows together into one unified table output. "
+                "Do not duplicate column headers."
+            )
+        schema_class: type[VisualParseResult] = TableParseResult
+    elif visual.type == "chart":
+        template = _read_prompt("chart.txt")
+        schema_class = ChartParseResult
+    elif visual.type == "molecular_structure":
+        template = _read_prompt("molecular_structure.txt")
+        if panel_lbl:
+            suffix_notes += (
+                f"\n\nFocus: Extract ONLY the chemical entity/series for label '{panel_lbl}' "
+                f"as described in '{desc}'. Do not extract neighboring structures from the wider scheme "
+                f"or bare substituent fragments from a shared R-group legend as standalone entities."
+            )
+        if crops_count > 1:
+            suffix_notes += (
+                "\n\nNote: Multiple cropped images are provided for this element "
+                "(e.g., core scaffold + separated R-group legend). Use all images together to assemble full structures."
+            )
+        schema_class = MolecularParseResult
+    else:
+        raise ValueError(f"Unknown visual type: {visual.type}")
+
+    return template, caption, full_desc, ctx_text, suffix_notes, schema_class
+
+
+def _substitute_parse_template(template: str, caption: str, full_desc: str, ctx_text: str) -> str:
+    return (
+        template.replace("{caption}", caption)
+        .replace("{description}", full_desc)
+        .replace("{context}", ctx_text)
+    )
+
+
 def compose_parse_prompt(
     visual: ManifestVisual,
     caption: str,
@@ -50,62 +104,35 @@ def compose_parse_prompt(
     context: str = "",
 ) -> tuple[str, type[VisualParseResult]]:
     """Compose the prompt and select the response schema based on visual type."""
-    desc = visual.description
-    panel = f"Panel {getattr(visual, 'panel_label', '')}" if getattr(visual, 'panel_label', None) else ""
-    full_desc = f"{panel}: {desc}".strip(": ")
-    ctx_text = context.strip() if context and context.strip() else "(none)"
+    template, cap, full_desc, ctx_text, suffix_notes, schema_class = (
+        _prepare_parse_prompt_components(visual, caption, crops_count, context=context)
+    )
+    prompt = _substitute_parse_template(template, cap, full_desc, ctx_text) + suffix_notes
+    return prompt, schema_class
 
-    target_note = ""
-    panel_lbl = getattr(visual, "panel_label", None)
-    if panel_lbl:
-        target_note = (
-            f"\n\nFocus: Extract ONLY the chemical entity/series for label '{panel_lbl}' "
-            f"as described in '{desc}'. Do not extract neighboring structures from the wider scheme "
-            f"or bare substituent fragments from a shared R-group legend as standalone entities."
-        )
 
-    if visual.type == "table":
-        base_prompt = _read_prompt("table.txt")
-        prompt = (
-            base_prompt.replace("{caption}", caption)
-            .replace("{description}", full_desc)
-            .replace("{context}", ctx_text)
-        )
-
-        if crops_count > 1:
-            prompt += (
-                "\n\nNote: The attached images are sequential page fragments of the SAME "
-                "multi-page table. Stitch all rows together into one unified table output. "
-                "Do not duplicate column headers."
-            )
-        return prompt, TableParseResult
-
-    elif visual.type == "chart":
-        base_prompt = _read_prompt("chart.txt")
-        prompt = (
-            base_prompt.replace("{caption}", caption)
-            .replace("{description}", full_desc)
-            .replace("{context}", ctx_text)
-        )
-        return prompt, ChartParseResult
-
-    elif visual.type == "molecular_structure":
-        base_prompt = _read_prompt("molecular_structure.txt")
-        prompt = (
-            base_prompt.replace("{caption}", caption)
-            .replace("{description}", full_desc)
-            .replace("{context}", ctx_text)
-        )
-        if target_note:
-            prompt += target_note
-        if crops_count > 1:
-            prompt += (
-                "\n\nNote: Multiple cropped images are provided for this element "
-                "(e.g., core scaffold + separated R-group legend). Use all images together to assemble full structures."
-            )
-        return prompt, MolecularParseResult
-
-    raise ValueError(f"Unknown visual type: {visual.type}")
+def split_parse_prompt(
+    visual: ManifestVisual,
+    caption: str,
+    crops_count: int,
+    context: str = "",
+) -> tuple[str, str, type[VisualParseResult]]:
+    """Split a visual parse prompt into static system_instruction and dynamic user prompt."""
+    template, cap, full_desc, ctx_text, suffix_notes, schema_class = (
+        _prepare_parse_prompt_components(visual, caption, crops_count, context=context)
+    )
+    cap_marker = "Caption:"
+    rules_marker = "\n### "
+    if cap_marker in template and rules_marker in template:
+        idx_cap = template.index(cap_marker)
+        idx_rules = template.index(rules_marker, idx_cap)
+        task_line = template[:idx_cap].strip()
+        dyn_tpl = template[idx_cap:idx_rules].strip()
+        rules_block = template[idx_rules:].strip()
+        static_sys_prompt = f"{task_line}\n\n{rules_block}".strip()
+        dynamic_user_prompt = _substitute_parse_template(dyn_tpl, cap, full_desc, ctx_text) + suffix_notes
+        return static_sys_prompt, dynamic_user_prompt, schema_class
+    return "", _substitute_parse_template(template, cap, full_desc, ctx_text) + suffix_notes, schema_class
 
 
 def parse_single_visual(
@@ -117,7 +144,7 @@ def parse_single_visual(
     context: str = "",
 ) -> VisualParseResult:
     """Execute Gemini parsing for a single visual."""
-    prompt, schema_class = compose_parse_prompt(
+    static_sys_prompt, dynamic_user_prompt, schema_class = split_parse_prompt(
         visual, caption, len(crop_paths), context=context
     )
     stage_cfg = config.gemini.get_stage_config("parse_visuals", sub_stage=visual.type)
@@ -140,7 +167,8 @@ def parse_single_visual(
     if silent_guard is None:
         silent_guard = getattr(getattr(config, "gemini", None), "silent_error_guard", True)
 
-    contents = list(crop_paths) + [prompt]
+    contents = list(crop_paths) + [dynamic_user_prompt]
+    sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     try:
         res = client.generate_structured(
             contents,
@@ -152,6 +180,7 @@ def parse_single_visual(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **sys_kw,
         )
     except Exception as exc:
         logger.error(f"Parsing failed for visual '{visual.id}': {exc}")
@@ -165,9 +194,11 @@ def parse_single_visual(
     if silent_guard:
         err_reason = detect_visual_parse_silent_error(res, visual.type)
         if err_reason:
+            base_temp = getattr(stage_cfg, "temperature", None)
+            retry_temp = max(float(base_temp), 0.5) if isinstance(base_temp, (int, float)) else 0.5
             logger.warning(
                 f"Silent-Error Guard triggered on visual '{visual.id}' ({err_reason}); "
-                f"retrying at temperature=0.5..."
+                f"retrying at temperature={retry_temp}..."
             )
             if hasattr(client, "record_event"):
                 client.record_event("silent_error_retries")
@@ -177,11 +208,12 @@ def parse_single_visual(
                     response_schema=schema_class,
                     stage_name=f"parse_{visual.type}",
                     model=stage_cfg.model,
-                    temperature=0.5,
+                    temperature=retry_temp,
                     max_output_tokens=stage_cfg.max_output_tokens,
                     media_resolution=stage_cfg.media_resolution,
                     thinking_level=thinking_level,
                     thinking_budget=stage_cfg.thinking_budget,
+                    **sys_kw,
                 )
                 if detect_visual_parse_silent_error(retry_res, visual.type) is None:
                     res = retry_res

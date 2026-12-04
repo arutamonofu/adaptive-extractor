@@ -35,7 +35,31 @@ _VISUAL_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _PAGE_BREAK_RE = re.compile(r"<!--\s*page_break\s*-->")
-_VALID_ID_ATTR_RE = re.compile(r"\bid\s*=\s*[\"'](?P<id>(?!\.\.?[\"'])[A-Za-z0-9_.-]+)[\"']", re.IGNORECASE)
+_STRICT_VISUAL_ID_RE = re.compile(r"^(?!\.\.?$)[A-Za-z0-9_.-]+$")
+_RAW_ID_ATTR_RE = re.compile(
+    r"""\bid\s*=\s*(?:"(?P<dq>[^"\n]+)"|'(?P<sq>[^'\n]+)')""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_visual_id(raw_id: str) -> Optional[str]:
+    """Return a valid visual ID, stripping parentheses when safe (e.g. Fig._(7) -> Fig._7)."""
+    if _STRICT_VISUAL_ID_RE.match(raw_id):
+        return raw_id
+    if "(" in raw_id or ")" in raw_id:
+        cleaned = re.sub(r"_{2,}", "_", raw_id.replace("(", "").replace(")", "")).strip("_")
+        if _STRICT_VISUAL_ID_RE.match(cleaned):
+            return cleaned
+    return None
+
+
+def _extract_sanitized_id(attrs: str) -> Optional[str]:
+    """Extract and sanitize a <visual id=...> attribute value, or return None if invalid."""
+    m = _RAW_ID_ATTR_RE.search(attrs)
+    if not m:
+        return None
+    raw_id = m.group("dq") if m.group("dq") is not None else m.group("sq")
+    return _sanitize_visual_id(raw_id) if raw_id is not None else None
 
 
 def _read_prompt_template() -> str:
@@ -320,10 +344,10 @@ def repair_simple_visual_tags(text: str) -> str:
     # 2. Repair standalone line-truncated <visual ... id="VALID_ID" without '>' (self-closing)
     def _fix_unclosed_angle(match: re.Match) -> str:
         attrs = match.group(1)
-        id_m = _VALID_ID_ATTR_RE.search(attrs)
-        if not id_m:
+        vis_id = _extract_sanitized_id(attrs)
+        if not vis_id:
             return match.group(0)
-        return f'<visual id="{id_m.group("id")}" />'
+        return f'<visual id="{vis_id}" />'
 
     repaired = re.sub(
         r"(?im)^[ \t]*<visual\b([^>\n]*?)[ \t]*$",
@@ -331,14 +355,13 @@ def repair_simple_visual_tags(text: str) -> str:
         repaired,
     )
 
-    # 3. Normalize <visual ...> tags that carry extra attributes or casing around a valid id
+    # 3. Normalize <visual ...> tags that carry extra attributes, casing, or parentheses around a valid id
     def _normalize_open_tag(match: re.Match) -> str:
         full = match.group(0)
         attrs = match.group(1)
-        id_m = _VALID_ID_ATTR_RE.search(attrs)
-        if not id_m:
+        vis_id = _extract_sanitized_id(attrs)
+        if not vis_id:
             return full
-        vis_id = id_m.group("id")
         is_self = attrs.rstrip().endswith("/")
         return f'<visual id="{vis_id}" />' if is_self else f'<visual id="{vis_id}">'
 
@@ -393,8 +416,8 @@ def assemble_parse_text_chunks(
                 stage="parse_text",
                 details=f"Chunk covering pages {start_page}-{end_page} is empty.",
             )
-        sanitized_chunk_md = _strip_chunk_edge_page_breaks(
-            strip_outer_code_fences(raw_chunk_md)
+        sanitized_chunk_md = repair_simple_visual_tags(
+            _strip_chunk_edge_page_breaks(strip_outer_code_fences(raw_chunk_md))
         )
         clean_chunk_md, chunk_phs = parse_placeholders_from_markdown(
             sanitized_chunk_md,
@@ -506,9 +529,9 @@ def validate_and_retry_chunk_markdown(
     initial_max_tokens_exc: Optional[GeminiMaxTokensError] = None,
     has_visual_content: bool = False,
 ) -> str:
-    """Validate a Stage 1 chunk output and retry once at temperature=0.5 on silent/truncation errors."""
+    """Validate a Stage 1 chunk output and retry once at temperature >= 0.5 on silent/truncation errors."""
     if chunk_md is not None:
-        chunk_md = strip_outer_code_fences(chunk_md)
+        chunk_md = repair_simple_visual_tags(strip_outer_code_fences(chunk_md))
 
     initial_was_empty = not (chunk_md and chunk_md.strip())
 
@@ -525,9 +548,11 @@ def validate_and_retry_chunk_markdown(
     if not err_reason:
         return chunk_md or ""
 
+    base_temp = getattr(stage_cfg, "temperature", None)
+    retry_temp = max(float(base_temp), 0.5) if isinstance(base_temp, (int, float)) else 0.5
     logger.warning(
         f"Silent-Error Guard triggered on '{doc_name}' pages {start_page}-{end_page} "
-        f"({err_reason}); retrying at temperature=0.5..."
+        f"({err_reason}); retrying at temperature={retry_temp}..."
     )
     if hasattr(client, "record_event"):
         client.record_event("silent_error_retries")
@@ -541,7 +566,7 @@ def validate_and_retry_chunk_markdown(
             static_system_prompt=static_system_prompt,
             stage_cfg=stage_cfg,
             config=config,
-            temperature_override=0.5,
+            temperature_override=retry_temp,
         )
     except GeminiMaxTokensError as exc:
         if initial_max_tokens_exc is not None:

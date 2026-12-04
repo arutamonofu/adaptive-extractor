@@ -333,9 +333,17 @@ def test_opsin_absent_parity(no_opsin):
 
 
 def test_markush_untouched(primed_opsin):
+    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint
+
     client = MagicMock()
     mk = "[*:1]c1ccc(C2=NC(=N2)C)cc1"
-    entities = [ChemicalEntity(label="m", smiles=mk)]
+    entities = [
+        ChemicalEntity(
+            label="m",
+            smiles=mk,
+            attachment_points=[AttachmentPoint(placeholder="[*:1]", variable="R1")],
+        )
+    ]
     updated, _ = validate_and_correct_entities(
         entities=entities, crop_paths=[], client=client, config=_default_config(),
         max_attempts=1, context=RJC_CTX,
@@ -734,3 +742,103 @@ def test_attachment_points_synced_on_correction(no_opsin):
     assert updated[0].smiles_valid is True
     assert len(updated[0].attachment_points) == 1
     assert updated[0].attachment_points[0].variable == "R1"
+
+
+def test_markush_empty_attachment_points_retry_clears_mismatch_with_same_smiles(no_opsin):
+    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint
+
+    mk = "[*:1]c1ccc(Cl)cc1"
+    _, canon_mk, _ = validate_and_canonicalize(mk)
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[
+            SmilesCorrectionItem(
+                label="13-27",
+                corrected_smiles=canon_mk,
+                attachment_points=[
+                    AttachmentPoint(
+                        placeholder="[*:1]",
+                        variable="R1",
+                        attachment_type="ring_variable",
+                    )
+                ],
+            )
+        ],
+    )
+    entities = [ChemicalEntity(label="13-27", smiles=canon_mk, attachment_points=[])]
+    updated, replacements = validate_and_correct_entities(
+        entities=entities,
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=2,
+    )
+    assert client.generate_structured.call_count == 1
+    assert updated[0].smiles == canon_mk
+    assert updated[0].provenance_status == "unverified_valid"
+    assert updated[0].oracle_notes is None
+    assert len(updated[0].attachment_points) == 1
+    assert updated[0].attachment_points[0].attachment_type == "ring_variable"
+    assert replacements == {}
+
+
+def test_markush_core_mismatch_retry_and_no_deterministic_override(primed_opsin):
+    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint
+
+    bad_mk = "O=C(c1cccnc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])cc2)nc2ccccc21"
+    good_mk = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])cc2)nc2ccccc21"
+    aps = [AttachmentPoint(placeholder="[*:4]", variable="R4", attachment_type="ring_variable")]
+
+    # First attempt proposes another bad 3-pyridyl candidate -> rejected by prose gate;
+    # second attempt returns 4-pyridyl -> accepted and cleared.
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        SmilesCorrectionResponse(
+            corrections=[
+                SmilesCorrectionItem(
+                    label="37",
+                    corrected_smiles="O=C(c1cccnc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])c(F)c2)nc2ccccc21",
+                    attachment_points=aps,
+                )
+            ]
+        ),
+        SmilesCorrectionResponse(
+            corrections=[
+                SmilesCorrectionItem(
+                    label="37",
+                    corrected_smiles=good_mk,
+                    attachment_points=aps,
+                )
+            ]
+        ),
+    ]
+    entities = [ChemicalEntity(label="37", smiles=bad_mk, attachment_points=aps)]
+    updated, _ = validate_and_correct_entities(
+        entities=entities,
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=2,
+        context=CTX_37,
+    )
+    assert client.generate_structured.call_count == 2
+    first_prompt = client.generate_structured.call_args_list[0][0][0][-1]
+    assert "expected series member structures from prose" in first_prompt
+    _, canon_good, _ = validate_and_canonicalize(good_mk)
+    assert updated[0].smiles == canon_good
+    assert updated[0].provenance_status == "unverified_valid"
+
+    # Deterministic override must NEVER apply to Markush entities even if max_attempts=0
+    ent_no_override = ChemicalEntity(label="37", smiles=bad_mk, attachment_points=aps)
+    _, canon_bad, _ = validate_and_canonicalize(bad_mk)
+    updated_no, _ = validate_and_correct_entities(
+        entities=[ent_no_override],
+        crop_paths=[],
+        client=None,
+        config=_default_config(),
+        max_attempts=0,
+        context=CTX_37,
+    )
+    assert updated_no[0].smiles == canon_bad
+    assert updated_no[0].provenance_status == "mismatch_flagged"
+    assert "overridden" not in (updated_no[0].oracle_notes or "")

@@ -15,6 +15,6 @@ Convert the PDF into raw Markdown (no outer ``` code fences), transcribing all s
   - Without caption:
     <visual id="<ID>" />
 - **Omit interior content**: Do not transcribe anything inside the visual boundary (table cells, table footnotes, internal labels, annotations, or axes).
-- **`<ID>` format** (only `[A-Za-z0-9_.-]`):
-  - Captioned: exact designation from the caption with spaces/punctuation replaced by `_` (e.g., `Figure 3` -> `Figure_3`, `Table S1` -> `Table_S1`, `Fig. 2a` -> `Fig._2a`; never abbreviate or rename).
+- **`<ID>` format** (only `[A-Za-z0-9_.-]`; never include parentheses `(` or `)`):
+  - Captioned: exact designation from the caption with spaces/punctuation replaced by `_` and parentheses omitted (e.g., `Figure 3` -> `Figure_3`, `Table S1` -> `Table_S1`, `Fig. 2a` -> `Fig._2a`, `Fig. (7)` -> `Fig._7`; never abbreviate or rename).
   - Uncaptioned: `Unlabeled_p{page}_{k}` (1-based page number `{page}`, 1-based index `{k}` on that page) or `Unlabeled_{k}`.

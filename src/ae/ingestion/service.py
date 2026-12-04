@@ -17,9 +17,11 @@ from ae.core.config.settings import IngestionConfig
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.schemas import (
+    ChemicalEntity,
     ElementLocalizationResult,
     Manifest,
     ManifestVisual,
+    MolecularParseResult,
     PageLocalization,
     PipelineSummary,
     StageUsage,
@@ -28,8 +30,14 @@ from ae.ingestion.parsers.gemini.schemas import (
     VisualParseRecord,
 )
 from ae.ingestion.parsers.gemini.stages.context import (
+    extract_element_callout_context,
     extract_element_template_context,
     extract_local_text_context,
+)
+from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
+    _is_markush_smiles,
+    build_markush_core_smarts,
+    same_connectivity,
 )
 from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     compose_parse_prompt,
@@ -80,6 +88,170 @@ def _count_mismatch_flagged_from_markdown(rendered_markdown: str) -> int:
     for match in _ORACLE_NOTES_COMMENT_RE.finditer(rendered_markdown):
         total += len(_MISMATCH_ENTRY_RE.findall(match.group(1)))
     return total
+
+
+_MARKDOWN_ENTITY_ROW_RE = re.compile(
+    r"^\|\s*\*\*(?P<label>[^*|]+?)\*\*\s*\|\s*`(?P<smiles>[^`]+?)`\s*\|",
+    re.MULTILINE,
+)
+
+
+def _normalize_consistency_label(label: str) -> str:
+    """Normalize compound labels across visuals (e.g. 'Cmpd 4-32' -> '4-32')."""
+    s = str(label or "").strip()
+    if not s:
+        return ""
+    s = re.sub(
+        r"^(?:compounds?|compds?\.?|cmpds?\.?|hybrids?|derivatives?)\s+",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\s*[–—−-]\s*", "-", s)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
+def _entity_structural_signature(ent: Any) -> Optional[tuple[Any, ...]]:
+    """Compute canonical structural signature for concrete or Markush ChemicalEntity."""
+    from rdkit import Chem
+
+    smiles = getattr(ent, "smiles", "")
+    smiles_valid = getattr(ent, "smiles_valid", True)
+    if not smiles or not smiles_valid:
+        return None
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    if _is_markush_smiles(smiles):
+        deg_multiset = tuple(
+            sorted(
+                1 if atom.GetDegree() <= 1 else 2
+                for atom in mol.GetAtoms()
+                if atom.GetAtomicNum() == 0
+            )
+        )
+        Chem.RemoveStereochemistry(mol)
+        rw = Chem.RWMol(mol)
+        for atom in rw.GetAtoms():
+            if atom.GetAtomicNum() == 0:
+                atom.SetAtomMapNum(0)
+                atom.SetIsotope(0)
+        to_remove = sorted(
+            (
+                atom.GetIdx()
+                for atom in rw.GetAtoms()
+                if atom.GetAtomicNum() == 0 and atom.GetDegree() <= 1
+            ),
+            reverse=True,
+        )
+        for idx in to_remove:
+            rw.RemoveAtom(idx)
+        core = rw.GetMol()
+        if core.GetNumAtoms() == 0:
+            core_smi = ""
+        else:
+            core.UpdatePropertyCache(strict=False)
+            core_smi = Chem.MolToSmiles(core, canonical=True, isomericSmiles=False)
+        return ("markush", deg_multiset, core_smi, smiles, mol)
+
+    try:
+        ik = Chem.MolToInchiKey(mol) or ""
+    except Exception:
+        ik = ""
+    return ("concrete", ik[:14] if len(ik) >= 14 else "", smiles, mol)
+
+
+def _signatures_compatible(sig_a: tuple[Any, ...], sig_b: tuple[Any, ...]) -> bool:
+    """Compare two entity structural signatures for cross-visual consistency."""
+    kind_a, kind_b = sig_a[0], sig_b[0]
+    if kind_a == "concrete" and kind_b == "concrete":
+        if sig_a[1] and sig_b[1]:
+            return sig_a[1] == sig_b[1]
+        return same_connectivity(sig_a[3], sig_b[3])
+    if kind_a == "markush" and kind_b == "markush":
+        return sig_a[1] == sig_b[1] and sig_a[2] == sig_b[2]
+    markush_sig, concrete_sig = (sig_a, sig_b) if kind_a == "markush" else (sig_b, sig_a)
+    core_mol = build_markush_core_smarts(markush_sig[3])
+    if core_mol is None:
+        return True
+    return bool(concrete_sig[3].HasSubstructMatch(core_mol))
+
+
+def check_cross_visual_label_consistency(
+    visual_entities_by_id: dict[str, list[Any]],
+) -> set[str]:
+    """Flag entities sharing a normalized label across >=2 visuals with conflicting graphs.
+
+    Compares InChIKey[:14] for concrete molecules and canonical core + dummy-degree
+    multiset (degree==1 vs degree>=2) for Markush templates. Mutates conflicting entities
+    in place (`provenance_status='mismatch_flagged'` and `oracle_notes`) and returns the
+    set of visual_ids modified.
+    """
+    grouped: dict[str, list[tuple[str, Any, tuple[Any, ...]]]] = {}
+    for visual_id, entities in visual_entities_by_id.items():
+        for ent in entities or []:
+            norm_lbl = _normalize_consistency_label(getattr(ent, "label", ""))
+            if not norm_lbl:
+                continue
+            sig = _entity_structural_signature(ent)
+            if sig is None:
+                continue
+            grouped.setdefault(norm_lbl, []).append((visual_id, ent, sig))
+
+    flagged_visuals: set[str] = set()
+    for _, entries in grouped.items():
+        distinct_visuals = {vid for vid, _, _ in entries}
+        if len(distinct_visuals) < 2:
+            continue
+        for vid_i, ent_i, sig_i in entries:
+            conflicting_vids = sorted(
+                {
+                    vid_j
+                    for vid_j, _, sig_j in entries
+                    if vid_j != vid_i and not _signatures_compatible(sig_i, sig_j)
+                }
+            )
+            if not conflicting_vids:
+                continue
+            ent_i.provenance_status = "mismatch_flagged"
+            note = (
+                f"Cross-visual label conflict on '{getattr(ent_i, 'label', '')}' "
+                f"with {', '.join(conflicting_vids)}"
+            )
+            existing = (getattr(ent_i, "oracle_notes", None) or "").strip()
+            if note not in existing:
+                ent_i.oracle_notes = f"{existing}; {note}" if existing else note
+            flagged_visuals.add(vid_i)
+    return flagged_visuals
+
+
+def _append_oracle_notes_to_markdown(rendered_markdown: str, entities: list[Any]) -> str:
+    """Update or insert <!-- oracle_notes: ... --> in cached single-visual markdown."""
+    existing_match = _ORACLE_NOTES_COMMENT_RE.search(rendered_markdown)
+    existing_parts: list[str] = []
+    if existing_match and existing_match.group(1).strip():
+        existing_parts = [
+            part.strip()
+            for part in existing_match.group(1).split(";")
+            if part.strip()
+        ]
+
+    notes: list[str] = list(existing_parts)
+    for ent in entities:
+        status = getattr(ent, "provenance_status", None)
+        oracle_notes = (getattr(ent, "oracle_notes", None) or "").strip()
+        if status == "mismatch_flagged":
+            detail = oracle_notes.replace("--", "-")
+            entry = f"{ent.label}: {status}" + (f" ({detail})" if detail else "")
+            if entry not in notes:
+                notes.append(entry)
+    if not notes:
+        return rendered_markdown
+    comment = f"<!-- oracle_notes: {'; '.join(notes)} -->"
+    if existing_match:
+        return _ORACLE_NOTES_COMMENT_RE.sub(lambda _: comment, rendered_markdown, count=1)
+    return rendered_markdown.rstrip() + f"\n{comment}"
 
 
 def strip_pdf_extension(doc_id: str) -> str:
@@ -284,6 +456,7 @@ class VisualParsingService:
 
         # Snapshot usage counters for this doc_name so we only add deltas to summary.json
         mismatch_by_visual: dict[str, int] = {}
+        visual_runtime_state: dict[str, dict[str, Any]] = {}
         prev_usage: dict[str, StageUsage] = {}
         prev_counters: dict[str, int] = {}
         if self._client is not None and hasattr(self._client, "get_all_stage_usage"):
@@ -658,11 +831,22 @@ class VisualParsingService:
                             tmpl_ctx = extract_element_template_context(
                                 decomp.composition_template or "", elem.element_id
                             )
+                            elem_callouts = (
+                                extract_element_callout_context(
+                                    context_source_md,
+                                    elem.label,
+                                    exclude_text=local_context,
+                                )
+                                if getattr(elem, "label", None) and context_source_md
+                                else ""
+                            )
                             ctx_parts = []
                             if tmpl_ctx:
                                 ctx_parts.append(f"Element Placement in Visual:\n{tmpl_ctx}")
                             if local_context:
                                 ctx_parts.append(f"Surrounding Article Context:\n{local_context}")
+                            if elem_callouts:
+                                ctx_parts.append(elem_callouts)
                             elem_context = "\n\n".join(ctx_parts)
                             pending_elements.append(
                                 (elem, elem_manifest_visual, elem_crop_list, elem_cached, elem_context)
@@ -799,12 +983,167 @@ class VisualParsingService:
                 # Save parse record
                 artifacts.save_json(cached_file, record)
 
+                if decomp.mode == "composite" and decomp.elements:
+                    visual_runtime_state[visual_id] = {
+                        "mode": "composite",
+                        "decomp": decomp,
+                        "element_results": element_results,
+                        "caption": caption,
+                        "visual_type": visual_type,
+                        "explicit_elements": explicit_elements,
+                        "record": record,
+                        "cached_file": cached_file,
+                    }
+                else:
+                    visual_runtime_state[visual_id] = {
+                        "mode": "single",
+                        "single_res": single_res,
+                        "caption": caption,
+                        "visual_type": visual_type,
+                        "explicit_elements": explicit_elements,
+                        "record": record,
+                        "cached_file": cached_file,
+                    }
+
                 # In-place permanent update of markdown only when parsing produced usable output
                 if parse_status != "failed":
                     current_md = replace_manifest_with_enrichment(current_md, visual_id, full_enrichment)
         finally:
             if pdf_doc is not None:
                 pdf_doc.close()
+
+        # Cross-visual label consistency check across all parsed visuals of the document
+        visual_entities_by_id: dict[str, list[Any]] = {}
+        disk_visual_state: dict[str, dict[str, Any]] = {}
+        manifest_types = (
+            {mv.id: mv.type for mv in manifest.visuals}
+            if manifest and manifest.visuals
+            else {}
+        )
+
+        for v_id, state in visual_runtime_state.items():
+            if state["mode"] == "composite":
+                ents = [
+                    ent
+                    for res in state["element_results"].values()
+                    if hasattr(res, "entities") and res.entities
+                    for ent in res.entities
+                ]
+            else:
+                ents = list(getattr(state.get("single_res"), "entities", None) or [])
+            if ents:
+                visual_entities_by_id[v_id] = ents
+
+        for rec_file in sorted(artifacts.parsed_visuals_dir.glob("*.json")):
+            v_id = rec_file.stem
+            if v_id in visual_runtime_state:
+                continue
+            try:
+                cached_rec = VisualParseRecord.model_validate(artifacts.load_json(rec_file))
+            except Exception:
+                continue
+            v_cap = caption_map.get(v_id, "")
+            v_type = manifest_types.get(v_id, "molecular_structure")
+            elem_files = sorted(artifacts.parsed_elements_dir.glob(f"{v_id}__*.json"))
+            decomp_path = artifacts.decompositions_dir / f"{v_id}.json"
+            if elem_files and decomp_path.exists():
+                try:
+                    cached_decomp = VisualDecomposition.model_validate(
+                        artifacts.load_json(decomp_path)
+                    )
+                    cached_elem_results: dict[str, Any] = {}
+                    for ef in elem_files:
+                        elem_id = ef.stem[len(f"{v_id}__") :]
+                        ef_raw = artifacts.load_json(ef)
+                        if isinstance(ef_raw, dict) and "entities" in ef_raw:
+                            cached_elem_results[elem_id] = MolecularParseResult.model_validate(
+                                ef_raw
+                            )
+                    ents = [
+                        ent
+                        for res in cached_elem_results.values()
+                        if hasattr(res, "entities") and res.entities
+                        for ent in res.entities
+                    ]
+                    if ents:
+                        visual_entities_by_id[v_id] = ents
+                        disk_visual_state[v_id] = {
+                            "mode": "composite",
+                            "decomp": cached_decomp,
+                            "element_results": cached_elem_results,
+                            "caption": v_cap,
+                            "visual_type": v_type,
+                            "explicit_elements": set(),
+                            "record": cached_rec,
+                            "cached_file": rec_file,
+                        }
+                    continue
+                except Exception:
+                    pass
+
+            if cached_rec.rendered_markdown:
+                md_ents = [
+                    ChemicalEntity(label=m.group("label").strip(), smiles=m.group("smiles").strip())
+                    for m in _MARKDOWN_ENTITY_ROW_RE.finditer(cached_rec.rendered_markdown)
+                ]
+                if md_ents:
+                    visual_entities_by_id[v_id] = md_ents
+                    disk_visual_state[v_id] = {
+                        "mode": "cached_single_md",
+                        "entities": md_ents,
+                        "caption": v_cap,
+                        "visual_type": v_type,
+                        "explicit_elements": set(),
+                        "record": cached_rec,
+                        "cached_file": rec_file,
+                    }
+
+        flagged_cross_visuals = check_cross_visual_label_consistency(visual_entities_by_id)
+        for v_id in sorted(flagged_cross_visuals):
+            state = visual_runtime_state.get(v_id) or disk_visual_state.get(v_id)
+            if state is None:
+                continue
+            if state["mode"] == "composite":
+                for elem_id, elem_res in state["element_results"].items():
+                    if hasattr(elem_res, "entities") and elem_res.entities:
+                        elem_cache_path = artifacts.parsed_elements_dir / f"{v_id}__{elem_id}.json"
+                        elem_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        artifacts.save_json(elem_cache_path, elem_res)
+                new_rendered = render_composite_block(
+                    state["decomp"], state["element_results"], visual_id=v_id
+                )
+                all_comp_ents = [
+                    ent
+                    for res in state["element_results"].values()
+                    if hasattr(res, "entities") and res.entities
+                    for ent in res.entities
+                ]
+                mismatch_by_visual[v_id] = _count_mismatch_flagged_in_entities(
+                    all_comp_ents, dedup=True
+                )
+            elif state["mode"] == "single":
+                single_res = state["single_res"]
+                new_rendered = render_parse_body(single_res)
+                single_ents = getattr(single_res, "entities", None) or []
+                mismatch_by_visual[v_id] = _count_mismatch_flagged_in_entities(single_ents)
+            else:
+                new_rendered = _append_oracle_notes_to_markdown(
+                    state["record"].rendered_markdown, state["entities"]
+                )
+                mismatch_by_visual[v_id] = _count_mismatch_flagged_from_markdown(new_rendered)
+
+            rec = state["record"]
+            rec.rendered_markdown = new_rendered
+            artifacts.save_json(state["cached_file"], rec)
+            if v_id in records:
+                records[v_id] = rec
+                for ea in state.get("explicit_elements", ()):
+                    records[f"{v_id}/{ea}"] = rec
+            if current_md and rec.status != "failed":
+                new_enrichment = _format_enrichment(
+                    v_id, state["caption"], new_rendered, state["visual_type"]
+                )
+                current_md = replace_manifest_with_enrichment(current_md, v_id, new_enrichment)
 
         # Write updated document to disk
         if current_md:

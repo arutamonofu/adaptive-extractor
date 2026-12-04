@@ -236,6 +236,13 @@ class AttachmentPoint(BaseModel):
             "(e.g., 'R', 'R1', 'Ar', 'R (C7)', 'C5 attachment')."
         )
     )
+    attachment_type: Literal["atom", "ring_variable"] = Field(
+        default="atom",
+        description=(
+            "Use 'ring_variable' when the substituent bond on the drawing floats across a ring "
+            "(generic/Markush ring attachment without a fixed atom locant); otherwise 'atom'."
+        ),
+    )
 
 
 class ChemicalEntity(BaseModel):

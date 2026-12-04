@@ -97,6 +97,21 @@ def replace_manifest_with_enrichment(
     return doc_text.rstrip() + f"\n\n{enrichment_text.strip()}\n"
 
 
+def _format_attachment_point(ap: Any) -> str:
+    """Format a single AttachmentPoint, annotating floating ring attachments."""
+    variable = str(getattr(ap, "variable", "") or "").strip()
+    if (
+        getattr(ap, "attachment_type", "atom") == "ring_variable"
+        and "variable ring position" not in variable.lower()
+    ):
+        variable = (
+            f"{variable} (variable ring position)"
+            if variable
+            else "(variable ring position)"
+        )
+    return f"`{ap.placeholder}` = {variable}"
+
+
 def _render_entities_table(entities: list[Any]) -> list[str]:
     """Render a Markdown table for chemical entities, including attachment points when present."""
     has_attachments = any(getattr(ent, "attachment_points", None) for ent in entities)
@@ -107,7 +122,7 @@ def _render_entities_table(entities: list[Any]) -> list[str]:
         ]
         for ent in entities:
             aps = getattr(ent, "attachment_points", None) or []
-            ap_str = "; ".join(f"`{ap.placeholder}` = {ap.variable}" for ap in aps) if aps else "-"
+            ap_str = "; ".join(_format_attachment_point(ap) for ap in aps) if aps else "-"
             lines.append(f"| **{ent.label}** | `{ent.smiles}` | {ap_str} |")
     else:
         lines = [

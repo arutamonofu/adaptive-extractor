@@ -389,7 +389,28 @@ def test_parse_batch_gemini_batch_api(tmp_path: Path, monkeypatch):
     assert mock_client.run_batch_requests.call_count == 2
 
 
-def test_ocsr_oracle_catches_rjc15_and_37_and_markush():
+def test_ocsr_oracle_catches_rjc15_and_37_and_markush(monkeypatch):
+    from ae.ingestion.parsers.gemini.stages import ocsr_oracle
+
+    if ocsr_oracle.shutil.which("java") is None:
+        name_37 = (
+            "(2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)"
+            "(pyridin-4-yl)methanone"
+        )
+        smi_37 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(F)cc2)nc2ccccc21"
+        monkeypatch.setattr(
+            ocsr_oracle,
+            "_OPSIN_CACHE",
+            {
+                ("2-chloro-6-fluorophenyl", True): "*c1c(F)cccc1Cl",
+                ("4-fluorophenyl", True): "*c1ccc(F)cc1",
+                ("pyridin-4-yl", True): "*c1ccncc1",
+                ("p-chlorophenyl", True): "*c1ccc(Cl)cc1",
+                (name_37, False): smi_37,
+            },
+        )
+        monkeypatch.setattr(ocsr_oracle.shutil, "which", lambda _x: "/fake/java")
+
     assert formulas_compatible("C29H19FN4O", "C29H19FN4O") is True
     assert formulas_compatible("C29H19FN4O", "C30H21FN4O") is False
 

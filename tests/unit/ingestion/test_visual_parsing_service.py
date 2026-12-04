@@ -758,5 +758,279 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(tmp_path, mock_ing
     assert loaded_sum2.mismatch_flagged_smiles == 2
 
 
+def test_check_cross_visual_label_consistency_unit():
+    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint
+    from ae.ingestion.service import check_cross_visual_label_consistency
+
+    # Agreeing Markush scaffolds with different dummy indices [*:1] vs [*:2] -> NO conflict
+    e_ok1 = ChemicalEntity(
+        label="Cmpd 4-32",
+        smiles="c1ccc([*:1])cc1",
+        attachment_points=[AttachmentPoint(placeholder="[*:1]", variable="R1")],
+    )
+    e_ok2 = ChemicalEntity(
+        label="4-32",
+        smiles="c1ccc([*:2])cc1",
+        attachment_points=[AttachmentPoint(placeholder="[*:2]", variable="R1")],
+    )
+    assert check_cross_visual_label_consistency({"Scheme_1": [e_ok1], "Table_1": [e_ok2]}) == set()
+    assert e_ok1.provenance_status == "unverified_valid"
+    assert e_ok2.provenance_status == "unverified_valid"
+
+    # Conflicting Markush degree (exocyclic degree==1 vs intraring degree>=2) -> flagged
+    e_exo = ChemicalEntity(
+        label="Cmpd 4-32",
+        smiles="c1ccc([*:2])cc1-c1nc2ccccc2[nH]1",
+        attachment_points=[AttachmentPoint(placeholder="[*:2]", variable="R2")],
+    )
+    e_intra = ChemicalEntity(
+        label="4-32",
+        smiles="c1cc[*:2]cc1-c1nc2ccccc2[nH]1",
+        attachment_points=[AttachmentPoint(placeholder="[*:2]", variable="X")],
+    )
+    flagged = check_cross_visual_label_consistency({"Scheme_1": [e_exo], "Table_1": [e_intra]})
+    assert flagged == {"Scheme_1", "Table_1"}
+    assert e_exo.provenance_status == "mismatch_flagged"
+    assert e_intra.provenance_status == "mismatch_flagged"
+    assert "Table_1" in (e_exo.oracle_notes or "")
+    assert "Scheme_1" in (e_intra.oracle_notes or "")
+
+
+def test_service_cross_visual_consistency_updates_caches_markdown_and_summary(
+    tmp_path, mock_ingestion_config, monkeypatch
+):
+    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, PageLocalization, PipelineSummary
+
+    doc_id = "doc_cross_visual"
+    artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
+    doc_md = artifacts.document_md_path
+    doc_md.parent.mkdir(parents=True, exist_ok=True)
+    doc_md.write_text(
+        "<!-- document_id: doc_cross_visual -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\nScheme 1\n> Core scaffold\n</visual>\n\n'
+        '<visual id="Table_1" type="table">\nTable 1\n> Substituent table\n</visual>',
+        encoding="utf-8",
+    )
+    artifacts.save_json(
+        artifacts.summary_json_path,
+        PipelineSummary(total_placeholders=2, total_manifest_visuals=2),
+    )
+
+    artifacts.save_page_bboxes(
+        1,
+        PageLocalization(
+            page=1,
+            boxes=[
+                VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 400, 400]),
+                VisualBox(id="Table_1", found=True, box_2d=[400, 0, 800, 400]),
+            ],
+        ),
+    )
+    artifacts.crops_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts.crops_dir / "Scheme_1__p1.png").write_bytes(b"fake_png")
+    (artifacts.crops_dir / "Table_1__p1.png").write_bytes(b"fake_png")
+    artifacts.decompositions_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.decompositions_dir / "Scheme_1.json",
+        VisualDecomposition(mode="single", single_type="molecular_structure"),
+    )
+    artifacts.save_json(
+        artifacts.decompositions_dir / "Table_1.json",
+        VisualDecomposition(
+            mode="composite",
+            composition_template='<element id="mol_series" />',
+            elements=[
+                ElementManifestItem(
+                    element_id="mol_series",
+                    type="molecular_structure",
+                    label="4-32",
+                    description="Series 4-32",
+                )
+            ],
+        ),
+    )
+    artifacts.element_bboxes_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.element_bboxes_dir / "Table_1.json",
+        ElementLocalizationResult(boxes=[]),
+    )
+
+    def _mock_parse(client, mv, *args, **kwargs):
+        if mv.id == "Scheme_1":
+            return MolecularParseResult(
+                entities=[
+                    ChemicalEntity(
+                        label="Cmpd 4-32",
+                        smiles="c1ccc([*:2])cc1-c1nc2ccccc2[nH]1",
+                        attachment_points=[AttachmentPoint(placeholder="[*:2]", variable="R2")],
+                        provenance_status="unverified_valid",
+                    )
+                ]
+            )
+        return MolecularParseResult(
+            entities=[
+                ChemicalEntity(
+                    label="4-32",
+                    smiles="c1cc[*:2]cc1-c1nc2ccccc2[nH]1",
+                    attachment_points=[AttachmentPoint(placeholder="[*:2]", variable="X")],
+                    provenance_status="unverified_valid",
+                )
+            ]
+        )
+
+    monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
+    (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4 dummy")
+    import pymupdf as fitz
+
+    mock_page = MagicMock()
+    mock_page.rect = fitz.Rect(0, 0, 600, 800)
+    mock_doc = MagicMock()
+    mock_doc.__getitem__.return_value = mock_page
+    monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *args, **kwargs: mock_doc)
+
+    service = VisualParsingService(
+        config=mock_ingestion_config,
+        pdf_dir=tmp_path,
+        ingestion_dir=mock_ingestion_config.ingestion_dir,
+    )
+    service._client = MagicMock()
+
+    records = service.parse_visuals(doc_id, ["Scheme_1", "Table_1"])
+    assert "mismatch_flagged" in records["Scheme_1"].rendered_markdown
+    assert "Table_1" in records["Scheme_1"].rendered_markdown
+    assert "mismatch_flagged" in records["Table_1"].rendered_markdown
+    assert "Scheme_1" in records["Table_1"].rendered_markdown
+
+    # Element JSON cache must be updated with mismatch_flagged + oracle_notes
+    elem_saved = MolecularParseResult.model_validate(
+        artifacts.load_json(artifacts.parsed_elements_dir / "Table_1__mol_series.json")
+    )
+    assert elem_saved.entities[0].provenance_status == "mismatch_flagged"
+    assert "Scheme_1" in (elem_saved.entities[0].oracle_notes or "")
+
+    # document.md must contain oracle_notes comment for both visuals
+    updated_md = artifacts.document_md_path.read_text(encoding="utf-8")
+    assert updated_md.count("<!-- oracle_notes:") == 2
+    assert "Cross-visual label conflict" in updated_md
+
+    # Summary mismatch_flagged_smiles must reflect both flagged entities
+    loaded_sum = PipelineSummary.model_validate(artifacts.load_json(artifacts.summary_json_path))
+    assert loaded_sum.mismatch_flagged_smiles == 2
+
+
+def test_service_enriches_element_context_with_element_callouts(
+    tmp_path, mock_ingestion_config, monkeypatch
+):
+    from ae.ingestion.parsers.gemini.schemas import PageLocalization
+
+    doc_id = "doc_elem_callouts"
+    artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
+    doc_md = artifacts.document_md_path
+    doc_md.parent.mkdir(parents=True, exist_ok=True)
+    # Put 13-17 early to fill Scheme_1's general callout budget, and 37 far later
+    filler_exp = "\n\n".join(
+        f"#### 4.5.{i}. 2-(4-chlorophenyl)-1H-benzo[d]imidazole ({i})\n\nWhite solid, yield 70%. HRMS calcd for C13H9ClN2."
+        for i in range(13, 25)
+    )
+    doc_md.write_text(
+        f"<!-- document_id: {doc_id} -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\n'
+        "Scheme 1. Synthesis of 13-39.\n"
+        "> Reaction scheme\n"
+        "</visual>\n\n"
+        "<!-- page_break -->\n\n"
+        "### 2. Biology\n\nAssays.\n\n"
+        "<!-- page_break -->\n\n"
+        f"{filler_exp}\n\n"
+        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n\n"
+        "White powder, yield 76%. ESI-MS: 460.50 (C28H18FN5O, [M+H]+).",
+        encoding="utf-8",
+    )
+    artifacts.save_page_bboxes(
+        1,
+        PageLocalization(page=1, boxes=[VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 500, 500])]),
+    )
+    artifacts.crops_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts.crops_dir / "Scheme_1__p1.png").write_bytes(b"fake_png")
+    artifacts.decompositions_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.decompositions_dir / "Scheme_1.json",
+        VisualDecomposition(
+            mode="composite",
+            composition_template='<element id="elem_37_39" />',
+            elements=[
+                ElementManifestItem(
+                    element_id="elem_37_39",
+                    type="molecular_structure",
+                    label="37-39",
+                    description="Series 37-39",
+                )
+            ],
+        ),
+    )
+    artifacts.element_bboxes_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.element_bboxes_dir / "Scheme_1.json",
+        ElementLocalizationResult(boxes=[]),
+    )
+
+    captured_ctx: list[str] = []
+
+    def _mock_parse(client, mv, crop_list, caption, config, context=""):
+        captured_ctx.append(context)
+        return MolecularParseResult(entities=[ChemicalEntity(label="37-39", smiles="CCO")])
+
+    monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
+    (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4 dummy")
+    import pymupdf as fitz
+
+    mock_page = MagicMock()
+    mock_page.rect = fitz.Rect(0, 0, 600, 800)
+    mock_doc = MagicMock()
+    mock_doc.__getitem__.return_value = mock_page
+    monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *args, **kwargs: mock_doc)
+
+    service = VisualParsingService(
+        config=mock_ingestion_config,
+        pdf_dir=tmp_path,
+        ingestion_dir=mock_ingestion_config.ingestion_dir,
+    )
+    service._client = MagicMock()
+
+    service.parse_visuals(doc_id, ["Scheme_1"])
+    assert len(captured_ctx) == 1
+    assert "pyridin-4-yl" in captured_ctx[0]
+    assert "C28H18FN5O" in captured_ctx[0]
+
+
+def test_cross_visual_consistency_normalizes_spaced_hyphens():
+    from ae.ingestion.parsers.gemini.schemas import ChemicalEntity
+    from ae.ingestion.service import (
+        _normalize_consistency_label,
+        check_cross_visual_label_consistency,
+    )
+
+    assert _normalize_consistency_label("Cmpd 4-32") == "4-32"
+    assert _normalize_consistency_label("Cmpd 4- 32") == "4-32"
+    assert _normalize_consistency_label("Cmpd 33 - 44") == "33-44"
+
+    e_scheme = ChemicalEntity(
+        label="Cmpd 4-32",
+        smiles="O=C(Nc1ccc(-c2nc3cc([*:1])cc([*:2])c3[nH]2)cc1)[*:3]C(=O)[*:4]",
+    )
+    e_table = ChemicalEntity(
+        label="Cmpd 4- 32",
+        smiles="O=C(Nc1ccc(-c2nc3cc([*:1])c[*:2]c3[nH]2)cc1)[*:3]C(=O)[*:4]",
+    )
+
+    flagged = check_cross_visual_label_consistency(
+        {"Scheme_1": [e_scheme], "Table_1": [e_table]}
+    )
+    assert flagged == {"Scheme_1", "Table_1"}
+    assert e_scheme.provenance_status == "mismatch_flagged"
+    assert e_table.provenance_status == "mismatch_flagged"
+
+
+
 
 

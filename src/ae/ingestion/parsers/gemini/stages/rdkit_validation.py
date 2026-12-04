@@ -63,6 +63,15 @@ def _read_rdkit_correction_prompt() -> str:
     return prompt_file.read_text(encoding="utf-8")
 
 
+def _split_rdkit_correction_prompt(template: str) -> tuple[str, str]:
+    """Split rdkit_correction.txt into static system_instruction and dynamic user prompt."""
+    marker = "\nRe-examine the image(s)"
+    if marker in template:
+        idx = template.index(marker)
+        return template[idx:].strip(), template[:idx].strip()
+    return "", template
+
+
 def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
     """Authoritative prose-derived constraints for a flagged entity (empty if none)."""
     if finding is None:
@@ -83,6 +92,17 @@ def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
             f'the full prose name "{finding.expected_iupac}" resolves to '
             f"{finding.expected_smiles}{suffix}"
         )
+    member_iupacs = getattr(finding, "expected_member_iupac", None) or []
+    member_smiles = getattr(finding, "expected_member_smiles", None) or []
+    if member_iupacs and member_smiles:
+        examples = [
+            f'"{name}" -> {smi}'
+            for name, smi in zip(member_iupacs, member_smiles)
+        ][:3]
+        if examples:
+            parts.append(
+                "expected series member structures from prose: " + "; ".join(examples)
+            )
     if not parts:
         return ""
     return (
@@ -119,12 +139,32 @@ def validate_and_canonicalize(smiles: str) -> tuple[bool, str, Optional[str]]:
         return False, clean_smiles, str(exc)
 
 
-def _candidate_violations(canonical_smiles: str, finding: Optional[OracleFinding]) -> list[str]:
+def _candidate_violations(
+    canonical_smiles: str,
+    finding: Optional[OracleFinding],
+    *,
+    attachment_points: Optional[list[Any]] = None,
+) -> list[str]:
     if finding is None:
         return []
     from rdkit import Chem
 
-    return substructure_violations(Chem.MolFromSmiles(canonical_smiles), finding)
+    return substructure_violations(
+        Chem.MolFromSmiles(canonical_smiles),
+        finding,
+        attachment_points=attachment_points,
+    )
+
+
+def _attachment_points_signature(aps: Optional[list[Any]]) -> list[tuple[str, str, str]]:
+    """Normalized structural signature for attachment_points change detection."""
+    sig: list[tuple[str, str, str]] = []
+    for ap in aps or []:
+        ph = str(getattr(ap, "placeholder", "") or "").strip()
+        var = str(getattr(ap, "variable", "") or "").strip()
+        atype = str(getattr(ap, "attachment_type", "atom") or "atom").strip()
+        sig.append((ph, var, atype))
+    return sig
 
 
 def _reappend_notes(entities: list[ChemicalEntity], notes_by_idx: dict[int, list[str]]) -> None:
@@ -144,6 +184,7 @@ def _has_prose_flags(finding: Optional[OracleFinding]) -> bool:
         or finding.expected_smiles
         or finding.expected_inchi_key
         or finding.expected_substructure_smiles
+        or getattr(finding, "expected_member_smiles", None)
     )
 
 
@@ -281,8 +322,9 @@ def validate_and_correct_entities(
                     f"(Validation Error: {error_note}){_format_prose_hints(finding)}"
                 )
             template = _read_rdkit_correction_prompt()
+            static_sys_prompt, user_tpl = _split_rdkit_correction_prompt(template)
             ctx_text = context.strip() if context and context.strip() else "(none)"
-            prompt = template.replace("{invalid_items_list}", "\n".join(items_lines)).replace(
+            prompt = user_tpl.replace("{invalid_items_list}", "\n".join(items_lines)).replace(
                 "{context}", ctx_text
             )
 
@@ -318,6 +360,8 @@ def validate_and_correct_entities(
                     gen_kwargs["media_resolution"] = resolved_res
                 if resolved_tbudget is not None:
                     gen_kwargs["thinking_budget"] = resolved_tbudget
+                if static_sys_prompt:
+                    gen_kwargs["system_instruction"] = static_sys_prompt
 
                 corr_res: SmilesCorrectionResponse = client.generate_structured(
                     contents,
@@ -366,8 +410,18 @@ def validate_and_correct_entities(
                         continue
 
                     if ent.smiles_valid and can == old_smiles:
-                        if corr_item.attachment_points is not None:
-                            ent.attachment_points = list(corr_item.attachment_points)
+                        old_ap_sig = _attachment_points_signature(
+                            getattr(ent, "attachment_points", None)
+                        )
+                        new_ap_sig = (
+                            _attachment_points_signature(corr_item.attachment_points)
+                            if corr_item.attachment_points is not None
+                            else old_ap_sig
+                        )
+                        ap_changed = (
+                            corr_item.attachment_points is not None
+                            and new_ap_sig != old_ap_sig
+                        )
                         if corr_item.trust_drawing:
                             reason = trust_drawing_reasons.get(idx)
                             rejection_notes.setdefault(idx, []).append(
@@ -375,7 +429,11 @@ def validate_and_correct_entities(
                                 if reason
                                 else "VLM trusted drawing over prose"
                             )
-                        noop_indices.add(idx)
+                        if ap_changed:
+                            ent.attachment_points = list(corr_item.attachment_points)
+                            changed_indices.add(idx)
+                        else:
+                            noop_indices.add(idx)
                         continue
 
                     finding = findings[idx] if findings else None
@@ -405,7 +463,16 @@ def validate_and_correct_entities(
                                     )
                                     continue
 
-                    violations = _candidate_violations(can, finding)
+                    cand_attachment_points = (
+                        list(corr_item.attachment_points)
+                        if corr_item.attachment_points is not None
+                        else list(getattr(ent, "attachment_points", None) or [])
+                    )
+                    violations = _candidate_violations(
+                        can,
+                        finding,
+                        attachment_points=cand_attachment_points,
+                    )
                     if violations:
                         if not ent.smiles_valid:
                             # Accept RDKit-valid candidate as an improvement over unparseable SMILES,

@@ -105,40 +105,176 @@ def _trim_after(text: str, max_chars: int) -> str:
 
 
 _PAGE_BREAK_SPLIT_RE = re.compile(r"<!--\s*page_break\s*-->")
-_COMPOUND_RANGE_RE = re.compile(r"\b(\d{1,3})\s*[–\-—]\s*(\d{1,3})\b")
-_COMPOUND_TOKEN_RE = re.compile(r"\b(\d{1,3}[a-z]?)\b", re.IGNORECASE)
-_CHEM_CALLOUT_HINT_RE = re.compile(
-    r"(?:HRMS|ESI-?MS|Anal\.?\s*Calcd|benzimidazol|pyridin|phenyl|chloro|fluoro|bromo|"
-    r"methoxy|coumarin|oxadiazole|pyrazole|isobutyl|MIC|IC50|IC_?50|carbonyl|methanone)",
+_COMPOUND_RANGE_RE = re.compile(
+    r"\b(\d{1,3}[a-z]?)\s*[–\-—]\s*(\d{1,3}[a-z]?)\b",
     re.IGNORECASE,
 )
+_COMPOUND_ALPHA_SHORT_RANGE_RE = re.compile(
+    r"\b(\d{1,3})([a-z])\s*[–\-—]\s*([a-z])\b",
+    re.IGNORECASE,
+)
+_COMPOUND_TOKEN_RE = re.compile(r"\b(\d{1,3}[a-z]?)\b", re.IGNORECASE)
+_CHEM_CALLOUT_HINT_RE = re.compile(
+    r"(?:HRMS|ESI-?MS|Anal\.?\s*Calcd|Calcd\.?\s+for|Molecular\s+Formula|"
+    r"\bNMR\b|\byield\b|\bm\.?\s*p\.?|methanone|carbonyl|"
+    r"phenyl|chloro|fluoro|bromo|methoxy)",
+    re.IGNORECASE,
+)
+_TIER1_CALLOUT_RE = re.compile(
+    r"(?:HRMS|ESI-?MS|Anal\.?\s*Calcd|Calcd\.?\s+for|Molecular\s+Formula|"
+    r"\bC\d{1,3}H\d{1,3}[A-Za-z0-9]*\b|"
+    r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+(?:\.\d+)*\.?\s+)?[^\n]{12,240}?"
+    r"(?:yl|one|amide|ate|acid|azole|dine|ene|ol|ane|ine|ide)\s*\([A-Za-z0-9\-]+\))",
+    re.IGNORECASE,
+)
+_MAX_CONTEXT_RANGE_EXPANSION = 60
+_MAX_TARGET_COMPOUND_TOKENS = 80
 
 
 def _extract_target_compound_tokens(
     caption: str,
     description: str = "",
+    extra_tokens: Optional[list[str]] = None,
 ) -> list[str]:
-    """Extract compound labels/ranges (e.g., '37-39' -> ['37','38','39']) from caption/description."""
-    source = f"{caption}\n{description}".strip()
-    if not source:
-        return []
+    """Extract compound labels/ranges (e.g., '13-39', '5a-5d') from caption/description/extra."""
     tokens: list[str] = []
-    for m in _COMPOUND_RANGE_RE.finditer(source):
-        start_num, end_num = int(m.group(1)), int(m.group(2))
-        if 1 <= start_num < end_num and (end_num - start_num) <= 20:
-            for n in range(start_num, end_num + 1):
-                s = str(n)
-                if s not in tokens:
-                    tokens.append(s)
-    for m in _COMPOUND_TOKEN_RE.finditer(source):
-        tok = m.group(1)
-        if tok.isdigit() and int(tok) > 300:
+
+    def _add_token(tok: str) -> None:
+        clean = str(tok or "").strip()
+        if clean and clean not in tokens:
+            tokens.append(clean)
+
+    def _expand_from_text(source: str, *, allow_single_digit: bool = False) -> None:
+        if not source:
+            return
+        for m in _COMPOUND_RANGE_RE.finditer(source):
+            start_tok, end_tok = m.group(1), m.group(2)
+            if start_tok.isdigit() and end_tok.isdigit():
+                start_num, end_num = int(start_tok), int(end_tok)
+                if 1 <= start_num < end_num and (end_num - start_num) <= _MAX_CONTEXT_RANGE_EXPANSION:
+                    for n in range(start_num, end_num + 1):
+                        _add_token(str(n))
+            else:
+                m_s = re.fullmatch(r"(\d{1,3})([a-z])", start_tok, re.IGNORECASE)
+                m_e = re.fullmatch(r"(\d{1,3})([a-z])", end_tok, re.IGNORECASE)
+                if m_s and m_e and m_s.group(1) == m_e.group(1):
+                    c1, c2 = m_s.group(2).lower(), m_e.group(2).lower()
+                    if ord(c1) < ord(c2) and (ord(c2) - ord(c1)) <= _MAX_CONTEXT_RANGE_EXPANSION:
+                        for code in range(ord(c1), ord(c2) + 1):
+                            _add_token(f"{m_s.group(1)}{chr(code)}")
+        for m in _COMPOUND_ALPHA_SHORT_RANGE_RE.finditer(source):
+            prefix = m.group(1)
+            c1, c2 = m.group(2).lower(), m.group(3).lower()
+            if ord(c1) < ord(c2) and (ord(c2) - ord(c1)) <= _MAX_CONTEXT_RANGE_EXPANSION:
+                for code in range(ord(c1), ord(c2) + 1):
+                    _add_token(f"{prefix}{chr(code)}")
+        for m in _COMPOUND_TOKEN_RE.finditer(source):
+            tok = m.group(1)
+            if tok.isdigit() and int(tok) > 300:
+                continue
+            if not allow_single_digit and len(tok) == 1 and tok.isdigit():
+                continue
+            _add_token(tok)
+
+    if extra_tokens:
+        for raw_tok in extra_tokens:
+            _expand_from_text(str(raw_tok or "").strip(), allow_single_digit=True)
+
+    source = f"{caption}\n{description}".strip()
+    _expand_from_text(source, allow_single_digit=False)
+    return tokens[:_MAX_TARGET_COMPOUND_TOKENS]
+
+
+def _build_callout_token_pattern(compound_tokens: list[str]) -> Optional[re.Pattern[str]]:
+    """Build regex matching target compound tokens (anchoring single-digit IDs)."""
+    multi_tokens = [re.escape(t) for t in compound_tokens if not (len(t) == 1 and t.isdigit())]
+    single_digits = [re.escape(t) for t in compound_tokens if len(t) == 1 and t.isdigit()]
+    parts: list[str] = []
+    if multi_tokens:
+        joined = "|".join(multi_tokens)
+        parts.append(rf"(?:Compound|compd\.?|hybrid)?\s*\b(?:{joined})\b|\((?:{joined})\)")
+    if single_digits:
+        joined_s = "|".join(single_digits)
+        parts.append(rf"(?:Compound|compd\.?|hybrid)\s*\b(?:{joined_s})\b|\((?:{joined_s})\)")
+    if not parts:
+        return None
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+def _select_callout_paragraphs(
+    paragraphs: list[str],
+    compound_tokens: list[str],
+    *,
+    already_included: str = "",
+    max_callout_chars: int = 2000,
+) -> list[str]:
+    """Select callout paragraphs sorted in 2 tiers (Formula/HRMS/IUPAC first) then capped by budget."""
+    tok_pat = _build_callout_token_pattern(compound_tokens)
+    if tok_pat is None:
+        return []
+
+    candidates: list[tuple[int, int, str]] = []
+    consumed_indices: set[int] = set()
+
+    for idx, p_clean in enumerate(paragraphs):
+        if idx in consumed_indices:
             continue
-        if len(tok) == 1 and tok.isdigit():
+        if p_clean in already_included:
             continue
-        if tok not in tokens:
-            tokens.append(tok)
-    return tokens[:24]
+
+        cand_text: Optional[str] = None
+        if p_clean.startswith("#") and tok_pat.search(p_clean) and idx + 1 < len(paragraphs):
+            next_p = paragraphs[idx + 1]
+            if not next_p.startswith("#"):
+                combined = f"{p_clean}\n{next_p}"
+                if combined not in already_included and _CHEM_CALLOUT_HINT_RE.search(combined):
+                    cand_text = combined
+                    consumed_indices.add(idx + 1)
+        if cand_text is None and tok_pat.search(p_clean) and _CHEM_CALLOUT_HINT_RE.search(p_clean):
+            cand_text = p_clean
+
+        if cand_text is None:
+            continue
+
+        tier = 0 if _TIER1_CALLOUT_RE.search(cand_text) else 1
+        candidates.append((tier, idx, cand_text))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    callout_paras: list[str] = []
+    used_callout_chars = 0
+    for _, _, cand_text in candidates:
+        if used_callout_chars + len(cand_text) > max_callout_chars and callout_paras:
+            break
+        callout_paras.append(cand_text)
+        used_callout_chars += len(cand_text) + 2
+    return callout_paras
+
+
+def extract_element_callout_context(
+    doc_md: str,
+    element_label: str,
+    *,
+    exclude_text: str = "",
+    max_callout_chars: int = 1200,
+) -> str:
+    """Extract callout paragraphs focused specifically on a composite element's compound label/range."""
+    if not doc_md or not doc_md.strip() or not element_label or not element_label.strip():
+        return ""
+    tokens = _extract_target_compound_tokens("", extra_tokens=[element_label])
+    if not tokens:
+        return ""
+    prose_only = _ANY_VISUAL_RE.sub("", doc_md)
+    prose_only = _COMMENT_RE.sub("", prose_only)
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", prose_only) if p.strip()]
+    callout_paras = _select_callout_paragraphs(
+        paragraphs,
+        tokens,
+        already_included=exclude_text,
+        max_callout_chars=max_callout_chars,
+    )
+    if not callout_paras:
+        return ""
+    return "In-text callouts:\n" + "\n\n".join(callout_paras)
 
 
 def extract_local_text_context(
@@ -150,6 +286,7 @@ def extract_local_text_context(
     max_ref_chars: int = 1000,
     max_callout_chars: int = 2000,
     description: str = "",
+    extra_tokens: Optional[list[str]] = None,
 ) -> str:
     """Extract N±1 page-window prose, cross-referenced paragraphs, and in-text callouts.
 
@@ -233,36 +370,17 @@ def extract_local_text_context(
 
     # Extract in-text callouts for compound IDs mentioned in caption/description (e.g. experimental IUPAC/HRMS)
     caption = (caption_map or {}).get(visual_id, "")
-    compound_tokens = _extract_target_compound_tokens(caption, description)
-    if compound_tokens and not visual_id.lower().startswith("unlabeled"):
-        tok_pat = re.compile(
-            r"(?:Compound|compd\.?|hybrid)?\s*\b(?:"
-            + "|".join(re.escape(t) for t in compound_tokens)
-            + r")\b|\((?:"
-            + "|".join(re.escape(t) for t in compound_tokens)
-            + r")\)",
-            re.IGNORECASE,
-        )
-        callout_paras: list[str] = []
-        used_callout_chars = 0
+    compound_tokens = _extract_target_compound_tokens(
+        caption, description, extra_tokens=extra_tokens
+    )
+    if compound_tokens and (extra_tokens or not visual_id.lower().startswith("unlabeled")):
         already_included = window_text + "\n" + "\n".join(ref_paras)
-        for idx, p_clean in enumerate(paragraphs):
-            if p_clean in already_included:
-                continue
-            if tok_pat.search(p_clean) and _CHEM_CALLOUT_HINT_RE.search(p_clean):
-                if used_callout_chars + len(p_clean) > max_callout_chars and callout_paras:
-                    break
-                callout_paras.append(p_clean)
-                used_callout_chars += len(p_clean) + 2
-            elif p_clean.startswith("#") and tok_pat.search(p_clean) and idx + 1 < len(paragraphs):
-                # Include experimental heading + immediately following characterization paragraph
-                combined = f"{p_clean}\n{paragraphs[idx + 1]}"
-                if combined in already_included:
-                    continue
-                if used_callout_chars + len(combined) > max_callout_chars and callout_paras:
-                    break
-                callout_paras.append(combined)
-                used_callout_chars += len(combined) + 2
+        callout_paras = _select_callout_paragraphs(
+            paragraphs,
+            compound_tokens,
+            already_included=already_included,
+            max_callout_chars=max_callout_chars,
+        )
         if callout_paras:
             sections.append("In-text callouts:\n" + "\n\n".join(callout_paras))
 

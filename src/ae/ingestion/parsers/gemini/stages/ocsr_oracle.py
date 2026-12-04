@@ -10,9 +10,11 @@ Verifies VLM-extracted SMILES against:
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import re
 import shutil
+import sys
 import tempfile
 import threading
 from collections import OrderedDict
@@ -25,6 +27,11 @@ from ae.core.schema.domain_tools.chemistry import assemble_markush_single
 logger = logging.getLogger(__name__)
 
 ProvenanceStatus = Literal["verified_exact", "unverified_valid", "mismatch_flagged"]
+
+_OPSIN_TIMEOUT_S = 30.0
+_MAX_LABEL_RANGE_EXPANSION = 100
+_MAX_MARKUSH_MEMBERS = 5
+_MARKUSH_DUMMY_TOKEN_RE = re.compile(r"\[\*:(\d+)\]|\[(\d+)\*\]")
 
 _SUBSCRIPT_TRANSLATION = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 _FORMULA_ELEMENT_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
@@ -91,6 +98,7 @@ _OPSIN_CACHE: OrderedDict[tuple[str, bool], Optional[str]] = OrderedDict()
 _OPSIN_CACHE_LOCK = threading.Lock()
 _OPSIN_SEMAPHORE = threading.Semaphore(2)
 _OPSIN_UNAVAILABLE_WARNED = False
+_OPSIN_AVAILABLE_LOGGED = False
 _OPSIN_WARN_LOCK = threading.Lock()
 
 
@@ -102,6 +110,29 @@ def _warn_opsin_unavailable_once(reason: str) -> None:
             logger.warning(
                 f"py2opsin IUPAC oracle unavailable ({reason}); IUPAC and substituent checks skipped."
             )
+
+
+def _log_opsin_availability_once() -> bool:
+    """Log py2opsin/java availability once per process without triggering py2opsin import warnings."""
+    global _OPSIN_AVAILABLE_LOGGED
+    java_path = shutil.which("java")
+    if not java_path:
+        _warn_opsin_unavailable_once("java binary not found in PATH")
+        return False
+    has_py2opsin = "py2opsin" in sys.modules
+    if not has_py2opsin:
+        try:
+            has_py2opsin = importlib.util.find_spec("py2opsin") is not None
+        except ValueError:
+            has_py2opsin = "py2opsin" in sys.modules
+    if not has_py2opsin:
+        _warn_opsin_unavailable_once("py2opsin package is not installed")
+        return False
+    with _OPSIN_WARN_LOCK:
+        if not _OPSIN_AVAILABLE_LOGGED:
+            _OPSIN_AVAILABLE_LOGGED = True
+            logger.info("py2opsin IUPAC oracle available (java=%s)", java_path)
+    return True
 
 
 @dataclass
@@ -121,12 +152,15 @@ class OracleFinding:
     expected_smiles: Optional[str] = None
     expected_substructure_smiles: list[str] = field(default_factory=list)
     expected_substructure_names: list[str] = field(default_factory=list)
+    expected_member_iupac: list[str] = field(default_factory=list)
+    expected_member_smiles: list[str] = field(default_factory=list)
     connectivity_conflict: bool = False
 
 
 def _clean_latex_chemical_text(text: str) -> str:
-    """Normalize LaTeX/Markdown formatting inside chemical names and formulas, preserving newlines."""
+    """Normalize LaTeX/HTML/Markdown formatting inside chemical names and formulas, preserving newlines."""
     cleaned = text.translate(_SUBSCRIPT_TRANSLATION)
+    cleaned = re.sub(r"</?(?:sub|sup)\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\\(?:text|mathbf|mathrm|rm)\{([^}]*)\}", r"\1", cleaned)
     cleaned = re.sub(r"\\rm\b\s*", "", cleaned)
     cleaned = cleaned.replace("$", "").replace("*", "")
@@ -285,20 +319,235 @@ def _finding_expected_formulas(finding: OracleFinding) -> list[str]:
     return []
 
 
-def substructure_violations(mol: Any, finding: OracleFinding) -> list[str]:
+def _normalize_dummy_token(token: str) -> Optional[str]:
+    """Normalize '[*:1]' or '[1*]' dummy-atom tokens to '[*:1]'."""
+    m = _MARKUSH_DUMMY_TOKEN_RE.fullmatch((token or "").strip())
+    if not m:
+        return None
+    idx = m.group(1) or m.group(2)
+    return f"[*:{int(idx)}]"
+
+
+def _extract_smiles_dummy_tokens(smiles: str) -> list[str]:
+    """Return sorted unique normalized dummy tokens present in a SMILES string."""
+    found: set[str] = set()
+    for m in _MARKUSH_DUMMY_TOKEN_RE.finditer(smiles or ""):
+        idx = m.group(1) or m.group(2)
+        if idx:
+            found.add(f"[*:{int(idx)}]")
+    return sorted(found, key=lambda tok: int(tok[3:-1]))
+
+
+def validate_markush_attachments(smiles: str, attachment_points: list[Any]) -> list[str]:
+    """Verify bijection between SMILES dummy atoms and attachment_points with non-empty variables."""
+    smiles_dummies = _extract_smiles_dummy_tokens(smiles)
+    smiles_set = set(smiles_dummies)
+    aps = list(attachment_points or [])
+    violations: list[str] = []
+
+    if smiles_set and not aps:
+        violations.append(
+            f"Markush SMILES has dummy atom(s) {', '.join(smiles_dummies)} but attachment_points is empty"
+        )
+        return violations
+
+    ap_set: set[str] = set()
+    seen_duplicates: set[str] = set()
+    for ap in aps:
+        raw_ph = (
+            ap.get("placeholder", "")
+            if isinstance(ap, dict)
+            else getattr(ap, "placeholder", "")
+        )
+        raw_var = (
+            ap.get("variable", "")
+            if isinstance(ap, dict)
+            else getattr(ap, "variable", "")
+        )
+        ph_str = str(raw_ph or "").strip()
+        var_str = str(raw_var or "").strip()
+        norm_ph = _normalize_dummy_token(ph_str)
+        if norm_ph is None:
+            violations.append(
+                f"invalid attachment_points placeholder {ph_str!r}; expected '[*:n]'"
+            )
+            continue
+        if norm_ph in ap_set:
+            if norm_ph not in seen_duplicates:
+                seen_duplicates.add(norm_ph)
+                violations.append(f"duplicate attachment_points entry for {norm_ph}")
+        else:
+            ap_set.add(norm_ph)
+        if not var_str:
+            violations.append(f"attachment_points entry for {norm_ph} has empty variable label")
+
+    missing = sorted(smiles_set - ap_set, key=lambda tok: int(tok[3:-1]))
+    if missing:
+        violations.append(
+            f"missing attachment_points mapping for dummy atom(s): {', '.join(missing)}"
+        )
+    extra = sorted(ap_set - smiles_set, key=lambda tok: int(tok[3:-1]))
+    if extra:
+        violations.append(
+            f"extra attachment_points mapping not present in SMILES: {', '.join(extra)}"
+        )
+    return violations
+
+
+_RANGE_NUM_RE = re.compile(r"(?<!\d)(\d{1,4})\s*[–\-—]\s*(\d{1,4})(?!\d)")
+_RANGE_ALPHA_FULL_RE = re.compile(r"\b(\d{1,4})([a-z])\s*[–\-—]\s*\1([a-z])\b", re.IGNORECASE)
+_RANGE_ALPHA_SHORT_RE = re.compile(r"\b(\d{1,4})([a-z])\s*[–\-—]\s*([a-z])\b", re.IGNORECASE)
+_SINGLE_COMPOUND_TOKEN_RE = re.compile(r"\b(\d{1,4}[a-z]?)\b", re.IGNORECASE)
+
+
+def expand_label_range(label: str) -> list[str]:
+    """Expand numeric ('37-39', '13–27') and alphanumeric ('5a-5d', 'Cmpd 2a-2l') label ranges."""
+    raw = str(label or "").strip()
+    if not raw:
+        return []
+
+    expanded: list[str] = []
+
+    def _add(tok: str) -> None:
+        if tok and tok not in expanded and len(expanded) < _MAX_LABEL_RANGE_EXPANSION:
+            expanded.append(tok)
+
+    # Track character spans consumed by ranges so endpoint tokens aren't duplicated out of order
+    consumed_spans: list[tuple[int, int]] = []
+
+    for pat, mode in (
+        (_RANGE_ALPHA_FULL_RE, "alpha"),
+        (_RANGE_ALPHA_SHORT_RE, "alpha"),
+        (_RANGE_NUM_RE, "num"),
+    ):
+        for m in pat.finditer(raw):
+            span = m.span()
+            if any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in consumed_spans):
+                continue
+            if mode == "alpha":
+                prefix = m.group(1)
+                c1, c2 = m.group(2).lower(), m.group(3).lower()
+                count = ord(c2) - ord(c1) + 1
+                if 1 <= count <= _MAX_LABEL_RANGE_EXPANSION:
+                    consumed_spans.append(span)
+                    for code in range(ord(c1), ord(c2) + 1):
+                        _add(f"{prefix}{chr(code)}")
+            else:
+                start_num, end_num = int(m.group(1)), int(m.group(2))
+                count = end_num - start_num + 1
+                if 1 <= start_num <= end_num and count <= _MAX_LABEL_RANGE_EXPANSION:
+                    consumed_spans.append(span)
+                    for n in range(start_num, end_num + 1):
+                        _add(str(n))
+
+    for m in _SINGLE_COMPOUND_TOKEN_RE.finditer(raw):
+        span = m.span()
+        if any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in consumed_spans):
+            continue
+        _add(m.group(1))
+
+    if not expanded:
+        return [raw]
+    return expanded[:_MAX_LABEL_RANGE_EXPANSION]
+
+
+def build_markush_core_smarts(scaffold_smiles: str) -> Optional[Any]:
+    """Build a stereo-stripped RDKit SMARTS query for a Markush scaffold core.
+
+    - Removes stereochemistry.
+    - Removes terminal dummy atoms (atomic_num == 0 and degree <= 1) so optional R=H
+      or floating ring-variable bonds do not cause false negatives.
+    - Retains intraring/bridging dummy atoms (atomic_num == 0 and degree >= 2) as wildcard '*'.
+    """
+    from rdkit import Chem
+
+    if not scaffold_smiles or not isinstance(scaffold_smiles, str):
+        return None
+    mol = Chem.MolFromSmiles(scaffold_smiles)
+    if mol is None:
+        return None
+    Chem.RemoveStereochemistry(mol)
+    rw = Chem.RWMol(mol)
+    for atom in rw.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            atom.SetAtomMapNum(0)
+            atom.SetIsotope(0)
+    to_remove = sorted(
+        (
+            atom.GetIdx()
+            for atom in rw.GetAtoms()
+            if atom.GetAtomicNum() == 0 and atom.GetDegree() <= 1
+        ),
+        reverse=True,
+    )
+    for idx in to_remove:
+        rw.RemoveAtom(idx)
+    core = rw.GetMol()
+    if core.GetNumAtoms() == 0:
+        return None
+    smarts = Chem.MolToSmarts(core)
+    if not smarts:
+        return None
+    smarts = re.sub(r"\[#0(?::\d+)?\]", "*", smarts)
+    return Chem.MolFromSmarts(smarts)
+
+
+def _markush_core_violations(scaffold_smiles: str, finding: OracleFinding) -> list[str]:
+    """Check core(S) ⊆ M_k against resolved prose series members in finding."""
+    from rdkit import Chem
+
+    if not finding.expected_member_smiles:
+        return []
+    core_mol = build_markush_core_smarts(scaffold_smiles)
+    if core_mol is None:
+        return []
+
+    valid_members: list[Any] = []
+    for m_smi in finding.expected_member_smiles:
+        m_mol = Chem.MolFromSmiles(m_smi)
+        if m_mol is not None:
+            valid_members.append(m_mol)
+    if not valid_members:
+        return []
+
+    matched = sum(1 for m_mol in valid_members if m_mol.HasSubstructMatch(core_mol))
+    if matched == 0 or (len(valid_members) >= 3 and matched * 2 < len(valid_members)):
+        example_name = (
+            finding.expected_member_iupac[0]
+            if finding.expected_member_iupac
+            else finding.expected_member_smiles[0]
+        )
+        return [
+            f"Markush core scaffold mismatch: core(S) matched {matched}/{len(valid_members)} "
+            f"resolved series member(s) (e.g. '{example_name}')"
+        ]
+    return []
+
+
+def substructure_violations(
+    mol: Any,
+    finding: OracleFinding,
+    *,
+    attachment_points: Optional[list[Any]] = None,
+) -> list[str]:
     """Deterministic prose-only constraint check for a candidate structure.
 
     Gates correction acceptance on evidence present in the article (formula cues,
-    substituent motifs, resolved IUPAC name). ChEMBL quality checks are deliberately
-    excluded: they are not prose constraints.
+    substituent motifs, resolved IUPAC name, Markush attachment/core checks).
+    ChEMBL quality checks are deliberately excluded: they are not prose constraints.
     """
     from rdkit import Chem
     from rdkit.Chem import rdMolDescriptors
 
     if mol is None:
         return ["candidate is not RDKit-parsable"]
-    if _is_markush_smiles(Chem.MolToSmiles(mol)):
-        return []
+    cand_smiles = Chem.MolToSmiles(mol)
+    if _is_markush_smiles(cand_smiles):
+        violations: list[str] = []
+        if attachment_points is not None:
+            violations.extend(validate_markush_attachments(cand_smiles, attachment_points))
+        violations.extend(_markush_core_violations(cand_smiles, finding))
+        return violations
 
     violations: list[str] = []
 
@@ -347,7 +596,45 @@ def substructure_violations(mol: Any, finding: OracleFinding) -> list[str]:
     return violations
 
 
-def _resolve_iupac_via_opsin(names: list[str], *, wildcard_radicals: bool = False) -> dict[str, Optional[str]]:
+def _invoke_py2opsin_with_timeout(
+    py2opsin_fn: Any,
+    names: list[str],
+    *,
+    wildcard_radicals: bool,
+    tmp_fpath: str,
+    timeout_s: float,
+) -> Any:
+    """Invoke py2opsin in a daemon thread with timeout so a hung JVM never blocks ingestion."""
+    result_box: dict[str, Any] = {}
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            result_box["value"] = py2opsin_fn(
+                names,
+                allow_radicals=wildcard_radicals,
+                wildcard_radicals=wildcard_radicals,
+                tmp_fpath=tmp_fpath,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            exc_box.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(0.01, float(timeout_s)))
+    if t.is_alive():
+        raise TimeoutError(f"py2opsin oracle timed out after {timeout_s:.1f}s")
+    if exc_box:
+        raise exc_box[0]
+    return result_box.get("value")
+
+
+def _resolve_iupac_via_opsin(
+    names: list[str],
+    *,
+    wildcard_radicals: bool = False,
+    timeout_s: float = _OPSIN_TIMEOUT_S,
+) -> dict[str, Optional[str]]:
     """Resolve IUPAC names or radical substituents via local py2opsin with thread-safe LRU caching."""
     results: dict[str, Optional[str]] = {}
     missing: list[str] = []
@@ -392,11 +679,12 @@ def _resolve_iupac_via_opsin(names: list[str], *, wildcard_radicals: bool = Fals
             tmp_fpath = tmp_file.name
 
         with _OPSIN_SEMAPHORE:
-            raw = py2opsin(
+            raw = _invoke_py2opsin_with_timeout(
+                py2opsin,
                 missing,
-                allow_radicals=wildcard_radicals,
                 wildcard_radicals=wildcard_radicals,
                 tmp_fpath=tmp_fpath,
+                timeout_s=timeout_s,
             )
         if isinstance(raw, bool) or raw is None:
             logger.debug("py2opsin oracle lookup returned failure sentinel")
@@ -412,6 +700,8 @@ def _resolve_iupac_via_opsin(names: list[str], *, wildcard_radicals: bool = Fals
                 logger.debug(
                     f"py2opsin oracle lookup length mismatch: expected {len(missing)}, got {len(raw_seq)}"
                 )
+    except TimeoutError as exc:
+        logger.warning(f"py2opsin oracle lookup timed out: {exc}")
     except Exception as exc:
         logger.debug(f"py2opsin oracle lookup failed: {exc}")
     finally:
@@ -437,6 +727,57 @@ def _resolve_iupac_via_opsin(names: list[str], *, wildcard_radicals: bool = Fals
         results[name] = val
 
     return results
+
+
+def _extract_iupac_suffix_fallback(name: str) -> Optional[str]:
+    """Return suffix after the last ' of ' or ': ' when a heading includes lead-in prose."""
+    raw = str(name or "").strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    idx_of = lower.rfind(" of ")
+    idx_colon = raw.rfind(": ")
+    best_split = -1
+    if idx_of >= 0:
+        best_split = max(best_split, idx_of + 4)
+    if idx_colon >= 0:
+        best_split = max(best_split, idx_colon + 2)
+    if best_split <= 0 or best_split >= len(raw):
+        return None
+    suffix = raw[best_split:].strip(" .:")
+    if len(suffix) >= 12 and ("-" in suffix or "(" in suffix) and suffix != raw:
+        return suffix
+    return None
+
+
+def _resolve_iupac_names_with_fallback(names: list[str]) -> dict[str, tuple[str, str]]:
+    """Resolve IUPAC names via py2opsin, retrying suffix after last ' of ' / ': ' on miss."""
+    if not names:
+        return {}
+    primary_map = _resolve_iupac_via_opsin(names, wildcard_radicals=False)
+    resolved: dict[str, tuple[str, str]] = {}
+    fallback_candidates: dict[str, str] = {}
+    fallback_list: list[str] = []
+
+    for nm in names:
+        smi = primary_map.get(nm)
+        if smi:
+            resolved[nm] = (nm, smi)
+        else:
+            suf = _extract_iupac_suffix_fallback(nm)
+            if suf:
+                fallback_candidates[nm] = suf
+                if suf not in fallback_list:
+                    fallback_list.append(suf)
+
+    if fallback_list:
+        fallback_map = _resolve_iupac_via_opsin(fallback_list, wildcard_radicals=False)
+        for nm, suf in fallback_candidates.items():
+            smi = fallback_map.get(suf)
+            if smi:
+                resolved[nm] = (suf, smi)
+
+    return resolved
 
 
 def check_chembl_structure_detailed(mol: Any) -> list[tuple[int, str]]:
@@ -681,6 +1022,24 @@ def reverify_entity_with_finding(
             finding.passed = False
             finding.reasons.append(f"ChEMBL structure issue: {', '.join(chembl_issues)}")
 
+    if is_markush:
+        att_violations = validate_markush_attachments(
+            smiles, getattr(ent, "attachment_points", None) or []
+        )
+        if att_violations:
+            finding.passed = False
+            finding.reasons.extend(att_violations)
+
+        core_violations = _markush_core_violations(smiles, finding)
+        if core_violations:
+            finding.passed = False
+            finding.reasons.extend(core_violations)
+
+        finding.provenance_status = "mismatch_flagged" if not finding.passed else "unverified_valid"
+        ent.provenance_status = finding.provenance_status
+        ent.oracle_notes = "; ".join(finding.reasons) if finding.reasons else None
+        return finding
+
     pred_formula = ""
     pred_inchikey = ""
     if not is_markush:
@@ -784,33 +1143,74 @@ def verify_entities_with_oracle(
     if not entities:
         return findings
 
-    labels = [getattr(e, "label", "") for e in entities if getattr(e, "label", "")]
-    cues_by_label = extract_context_cues_for_labels(context, labels)
+    _log_opsin_availability_once()
+
+    entity_meta: list[tuple[Any, str, bool, list[str]]] = []
+    all_cue_labels: list[str] = []
+    seen_cue_labels: set[str] = set()
+    for ent in entities:
+        label = getattr(ent, "label", "")
+        smiles = getattr(ent, "smiles", "")
+        is_markush = _is_markush_smiles(smiles)
+        member_labels = expand_label_range(label) if (is_markush and label) else []
+        entity_meta.append((ent, label, is_markush, member_labels))
+        candidate_labels = ([label] if label else []) + member_labels
+        for c_lbl in candidate_labels:
+            if c_lbl and c_lbl not in seen_cue_labels:
+                seen_cue_labels.add(c_lbl)
+                all_cue_labels.append(c_lbl)
+
+    cues_by_label = extract_context_cues_for_labels(context, all_cue_labels)
 
     # Batch resolve all IUPAC names and radical substituents in one py2opsin call each
     all_iupac: list[str] = []
     all_subs: list[str] = []
-    for lbl_cues in cues_by_label.values():
-        for nm in lbl_cues["iupac_names"]:
-            if nm not in all_iupac:
-                all_iupac.append(nm)
-        for sb in lbl_cues["substituents"]:
-            if sb not in all_subs:
-                all_subs.append(sb)
+    for ent, label, is_markush, member_labels in entity_meta:
+        if is_markush:
+            member_hits = 0
+            for m_lbl in member_labels:
+                m_names = cues_by_label.get(m_lbl, {}).get("iupac_names", [])
+                if m_names:
+                    member_hits += 1
+                    for nm in m_names[:1]:
+                        if nm not in all_iupac:
+                            all_iupac.append(nm)
+                    if member_hits >= _MAX_MARKUSH_MEMBERS:
+                        break
+        else:
+            lbl_cues = cues_by_label.get(label, {})
+            for nm in lbl_cues.get("iupac_names", []):
+                if nm not in all_iupac:
+                    all_iupac.append(nm)
+            for sb in lbl_cues.get("substituents", []):
+                if sb not in all_subs:
+                    all_subs.append(sb)
 
-    iupac_smiles_map = _resolve_iupac_via_opsin(all_iupac, wildcard_radicals=False) if all_iupac else {}
+    iupac_resolved_map = _resolve_iupac_names_with_fallback(all_iupac) if all_iupac else {}
     sub_smiles_map = _resolve_iupac_via_opsin(all_subs, wildcard_radicals=True) if all_subs else {}
 
-    for ent in entities:
-        label = getattr(ent, "label", "")
-        smiles = getattr(ent, "smiles", "")
+    for ent, label, is_markush, member_labels in entity_meta:
         finding = OracleFinding(label=label)
-        is_markush = _is_markush_smiles(smiles)
         lbl_cues = cues_by_label.get(label, {})
 
         # Resolve prose expectations once, so hints survive even when the
         # predicted SMILES cannot be parsed at all.
-        if not is_markush:
+        if is_markush:
+            for m_lbl in member_labels:
+                if len(finding.expected_member_smiles) >= _MAX_MARKUSH_MEMBERS:
+                    break
+                for nm in cues_by_label.get(m_lbl, {}).get("iupac_names", []):
+                    pair = iupac_resolved_map.get(nm)
+                    if not pair:
+                        continue
+                    eff_name, cand_smi = pair
+                    cand_mol = Chem.MolFromSmiles(cand_smi)
+                    if cand_mol is None:
+                        continue
+                    finding.expected_member_iupac.append(eff_name)
+                    finding.expected_member_smiles.append(cand_smi)
+                    break
+        else:
             formulas = list(dict.fromkeys(lbl_cues.get("formulas", [])))
             if formulas:
                 finding.expected_formulas = formulas
@@ -820,9 +1220,10 @@ def verify_entities_with_oracle(
                 finding.expected_adduct_context = " ".join(adducts)
 
             for nm in lbl_cues.get("iupac_names", []):
-                cand_smi = iupac_smiles_map.get(nm)
-                if not cand_smi:
+                pair = iupac_resolved_map.get(nm)
+                if not pair:
                     continue
+                eff_name, cand_smi = pair
                 cand_mol = Chem.MolFromSmiles(cand_smi)
                 if cand_mol is None:
                     continue
@@ -830,7 +1231,7 @@ def verify_entities_with_oracle(
                     cand_ik = Chem.MolToInchiKey(cand_mol)
                 except Exception:
                     cand_ik = ""
-                finding.expected_iupac = nm
+                finding.expected_iupac = eff_name
                 finding.expected_smiles = cand_smi
                 finding.expected_inchi_key = cand_ik or None
                 break

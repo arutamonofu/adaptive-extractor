@@ -220,6 +220,10 @@ def ingest_command(argv: Optional[list] = None) -> int:
         parser_config = settings.ingestion
         if hasattr(parser_config, "ingestion_dir"):
             parser_config.ingestion_dir = output_dir
+        if args.overwrite and hasattr(parser_config, "overwrite"):
+            parser_config.overwrite = True
+        if getattr(args, "from_stage", None) and hasattr(parser_config, "from_stage"):
+            parser_config.from_stage = args.from_stage
 
         return IngestDocumentsRequest(
             input_paths=pdf_files,
