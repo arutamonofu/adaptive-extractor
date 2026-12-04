@@ -17,6 +17,7 @@ from ae.core.config.settings import IngestionConfig
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.schemas import (
+    ChartParseResult,
     ChemicalEntity,
     ElementLocalizationResult,
     Manifest,
@@ -25,6 +26,7 @@ from ae.ingestion.parsers.gemini.schemas import (
     PageLocalization,
     PipelineSummary,
     StageUsage,
+    TableParseResult,
     VisualBox,
     VisualDecomposition,
     VisualParseRecord,
@@ -192,7 +194,7 @@ def check_cross_visual_label_consistency(
     for visual_id, entities in visual_entities_by_id.items():
         for ent in entities or []:
             norm_lbl = _normalize_consistency_label(getattr(ent, "label", ""))
-            if not norm_lbl:
+            if not norm_lbl or re.fullmatch(r"\d{1,2}|[a-z]", norm_lbl):
                 continue
             sig = _entity_structural_signature(ent)
             if sig is None:
@@ -281,6 +283,7 @@ class VisualParsingService:
         config: Optional[IngestionConfig] = None,
         pdf_dir: Optional[Union[str, Path]] = None,
         ingestion_dir: Optional[Union[str, Path]] = None,
+        parse_visuals_subdir: Optional[str] = None,
     ) -> None:
         self.cfg = config
         if ingestion_dir:
@@ -289,6 +292,10 @@ class VisualParsingService:
             self.ingestion_dir = Path(config.ingestion_dir)
         else:
             self.ingestion_dir = Path("data/interim/ingestion")
+        cfg_subdir = getattr(getattr(config, "execution", None), "parse_visuals_subdir", None)
+        self.parse_visuals_subdir = (
+            parse_visuals_subdir or cfg_subdir or "04_parse_visuals"
+        ).strip()
         self.pdf_dir = Path(pdf_dir) if pdf_dir else self._resolve_pdf_dir()
         self._client: Optional[GeminiClient] = None
 
@@ -392,7 +399,11 @@ class VisualParsingService:
             Dictionary mapping visual_id to VisualParseRecord
         """
         doc_name = self._resolve_doc_name(doc_id)
-        artifacts = ArtifactManager(doc_name, base_dir=self.ingestion_dir)
+        artifacts = ArtifactManager(
+            doc_name,
+            base_dir=self.ingestion_dir,
+            parse_visuals_subdir=self.parse_visuals_subdir,
+        )
         pdf_path: Optional[Path] = None
 
         def _get_pdf_path() -> Path:
@@ -468,16 +479,23 @@ class VisualParsingService:
             if isinstance(raw_c, dict):
                 prev_counters = dict(raw_c)
 
-        scope_cm = (
-            self._client.doc_scope(doc_name)
-            if self._client is not None and hasattr(self._client, "doc_scope")
-            else contextlib.nullcontext()
-        )
-        # Also bind doc_scope dynamically if self.client is lazily instantiated inside the loop
-        active_scope_entered = self._client is not None
-
         try:
-          with scope_cm:
+          with contextlib.ExitStack() as scope_stack:
+            scope_entered = False
+            if self._client is not None:
+                if hasattr(self._client, "doc_scope"):
+                    scope_stack.enter_context(self._client.doc_scope(doc_name))
+                scope_entered = True
+
+            def _ensure_doc_scope() -> GeminiClient:
+                nonlocal scope_entered
+                cli = self.client
+                if not scope_entered:
+                    if hasattr(cli, "doc_scope"):
+                        scope_stack.enter_context(cli.doc_scope(doc_name))
+                    scope_entered = True
+                return cli
+
             for visual_id, requested_elements in req_by_root.items():
                 caption = caption_map.get(visual_id, "")
                 cached_file = artifacts.parsed_visuals_dir / f"{visual_id}.json"
@@ -505,7 +523,11 @@ class VisualParsingService:
                                     if mv.id == visual_id:
                                         v_type = mv.type
                                         break
-                            if rec.rendered_markdown and visual_id in current_md:
+                            vis_tag_re = re.compile(
+                                rf"<visual\s+id=[\"']{re.escape(visual_id)}[\"'][^>]*>.*?</visual>",
+                                re.DOTALL,
+                            )
+                            if rec.rendered_markdown and vis_tag_re.search(current_md):
                                 current_md = replace_manifest_with_enrichment(
                                     current_md,
                                     visual_id,
@@ -597,7 +619,7 @@ class VisualParsingService:
                             )
 
                         page_loc = localize_page(
-                            self.client,
+                            _ensure_doc_scope(),
                             page_img,
                             page_num,
                             Manifest(visuals=page_visuals),
@@ -640,24 +662,18 @@ class VisualParsingService:
                     else ""
                 )
 
-                # Bind doc_scope if client was lazily initialized above
-                with (
-                    self.client.doc_scope(doc_name)
-                    if (not active_scope_entered and hasattr(self.client, "doc_scope"))
-                    else contextlib.nullcontext()
-                ):
-                    # 5. Step T3: Analyze and Decompose Visual (with optional merged T4 boxes)
-                    decomp = decompose_visual(
-                        self.client,
-                        visual_id,
-                        visual_crops,
-                        caption,
-                        visual_type,
-                        artifacts,
-                        self.cfg,
-                        description=visual_obj.description if visual_obj else "",
-                        local_context=local_context,
-                    )
+                # 5. Step T3: Analyze and Decompose Visual (with optional merged T4 boxes)
+                decomp = decompose_visual(
+                    _ensure_doc_scope(),
+                    visual_id,
+                    visual_crops,
+                    caption,
+                    visual_type,
+                    artifacts,
+                    self.cfg,
+                    description=visual_obj.description if visual_obj else "",
+                    local_context=local_context,
+                )
 
                 invalid_smiles_list: list[dict[str, Any]] = []
                 rendered_content = ""
@@ -668,10 +684,29 @@ class VisualParsingService:
                 if decomp.mode == "composite" and decomp.elements:
                     all_elem_ids = [e.element_id for e in decomp.elements]
                     if explicit_elements and not has_root_request:
-                        target_element_ids = [eid for eid in all_elem_ids if eid in explicit_elements]
+                        target_element_ids = [
+                            eid for eid in all_elem_ids if eid in explicit_elements
+                        ]
+                        if not target_element_ids:
+                            err_msg = (
+                                f"Requested sub-element(s) {sorted(explicit_elements)} "
+                                f"not found in '{visual_id}'."
+                            )
+                            logger.warning(err_msg)
+                            fail_rec = VisualParseRecord(
+                                visual_id=visual_id,
+                                status="failed",
+                                mode=decomp.mode,
+                                summary=err_msg,
+                                error_message=err_msg,
+                            )
+                            records[visual_id] = fail_rec
+                            for ea in explicit_elements:
+                                records[f"{visual_id}/{ea}"] = fail_rec
+                            continue
                     elif target_hint:
                         target_element_ids = select_elements_by_hint(
-                            self.client,
+                            _ensure_doc_scope(),
                             visual_id,
                             decomp.elements,
                             target_hint,
@@ -693,7 +728,7 @@ class VisualParsingService:
                     cached_elem_bbox = artifacts.element_bboxes_dir / f"{visual_id}.json"
                     if cached_elem_bbox.exists() and cached_elem_bbox.stat().st_size > 0:
                         elem_loc = localize_elements(
-                            self.client,
+                            _ensure_doc_scope(),
                             visual_id,
                             visual_crops,
                             decomp.elements,
@@ -714,17 +749,19 @@ class VisualParsingService:
                                 f"Merged T3+T4 succeeded for '{visual_id}': skipped T4 call "
                                 f"({len(elem_loc.boxes)} element boxes)."
                             )
-                            if hasattr(self.client, "record_event"):
-                                self.client.record_event("t4_skipped_calls", doc_id=doc_name)
+                            cli_ref = _ensure_doc_scope()
+                            if hasattr(cli_ref, "record_event"):
+                                cli_ref.record_event("t4_skipped_calls", doc_id=doc_name)
                         else:
                             logger.info(
                                 f"Merged T3+T4 missing {len(missing_targets)} target box(es) for "
                                 f"'{visual_id}'; falling back to T4 localize_elements."
                             )
-                            if hasattr(self.client, "record_event"):
-                                self.client.record_event("t4_fallback_calls", doc_id=doc_name)
+                            cli_ref = _ensure_doc_scope()
+                            if hasattr(cli_ref, "record_event"):
+                                cli_ref.record_event("t4_fallback_calls", doc_id=doc_name)
                             fallback_loc = localize_elements(
-                                self.client,
+                                cli_ref,
                                 visual_id,
                                 visual_crops,
                                 missing_elems,
@@ -754,7 +791,7 @@ class VisualParsingService:
                                     )
                     else:
                         elem_loc = localize_elements(
-                            self.client,
+                            _ensure_doc_scope(),
                             visual_id,
                             visual_crops,
                             decomp.elements,
@@ -787,6 +824,26 @@ class VisualParsingService:
                     # Step T6: Extract each element (with cache check and parallel execution)
                     element_results: dict[str, Any] = {}
                     pending_elements: list[tuple[Any, ManifestVisual, list[Path], Path, str]] = []
+
+                    raw_elem_local = (
+                        extract_local_text_context(
+                            context_source_md,
+                            visual_id,
+                            caption_map=caption_map,
+                            max_before_chars=600,
+                            max_after_chars=400,
+                            max_ref_chars=0,
+                            max_callout_chars=0,
+                            description=visual_obj.description if visual_obj else "",
+                        )
+                        if context_source_md
+                        else ""
+                    )
+                    elem_local_context = re.split(
+                        r"(?:^|\n\n)(?:Cross-referenced paragraphs|In-text callouts):\n",
+                        raw_elem_local,
+                        maxsplit=1,
+                    )[0].strip()
 
                     for elem in decomp.elements:
                         elem_crop_entry = element_crop_paths.get(elem.element_id)
@@ -835,7 +892,7 @@ class VisualParsingService:
                                 extract_element_callout_context(
                                     context_source_md,
                                     elem.label,
-                                    exclude_text=local_context,
+                                    exclude_text=elem_local_context,
                                 )
                                 if getattr(elem, "label", None) and context_source_md
                                 else ""
@@ -843,8 +900,10 @@ class VisualParsingService:
                             ctx_parts = []
                             if tmpl_ctx:
                                 ctx_parts.append(f"Element Placement in Visual:\n{tmpl_ctx}")
-                            if local_context:
-                                ctx_parts.append(f"Surrounding Article Context:\n{local_context}")
+                            if elem_local_context:
+                                ctx_parts.append(
+                                    f"Surrounding Article Context:\n{elem_local_context}"
+                                )
                             if elem_callouts:
                                 ctx_parts.append(elem_callouts)
                             elem_context = "\n\n".join(ctx_parts)
@@ -853,6 +912,7 @@ class VisualParsingService:
                             )
 
                     if pending_elements:
+                        cli_for_parse = _ensure_doc_scope()
                         max_workers = (
                             getattr(self.cfg.gemini, "max_concurrent_requests", 4)
                             if self.cfg and self.cfg.gemini
@@ -873,7 +933,7 @@ class VisualParsingService:
                                 fut = executor.submit(
                                     ctx.run,
                                     parse_single_visual,
-                                    self.client,
+                                    cli_for_parse,
                                     elem_mv,
                                     crop_list,
                                     caption,
@@ -937,7 +997,7 @@ class VisualParsingService:
                         description=visual_obj.description if visual_obj else caption,
                     )
                     single_res = parse_single_visual(
-                        self.client,
+                        _ensure_doc_scope(),
                         single_visual,
                         visual_crops,
                         caption,
@@ -980,30 +1040,46 @@ class VisualParsingService:
                 for ea in explicit_elements:
                     records[f"{visual_id}/{ea}"] = record
 
-                # Save parse record
-                artifacts.save_json(cached_file, record)
+                # Save parse record (never overwrite an existing usable cache with 'failed')
+                should_save_cache = True
+                if parse_status == "failed" and cached_file.exists():
+                    try:
+                        prev_rec = VisualParseRecord.model_validate(
+                            artifacts.load_json(cached_file)
+                        )
+                        if prev_rec.status in ("success", "partial"):
+                            should_save_cache = False
+                            logger.warning(
+                                f"Preserving existing '{prev_rec.status}' cache for "
+                                f"'{visual_id}' instead of overwriting with 'failed'."
+                            )
+                    except Exception:
+                        pass
+                if should_save_cache:
+                    artifacts.save_json(cached_file, record)
 
-                if decomp.mode == "composite" and decomp.elements:
-                    visual_runtime_state[visual_id] = {
-                        "mode": "composite",
-                        "decomp": decomp,
-                        "element_results": element_results,
-                        "caption": caption,
-                        "visual_type": visual_type,
-                        "explicit_elements": explicit_elements,
-                        "record": record,
-                        "cached_file": cached_file,
-                    }
-                else:
-                    visual_runtime_state[visual_id] = {
-                        "mode": "single",
-                        "single_res": single_res,
-                        "caption": caption,
-                        "visual_type": visual_type,
-                        "explicit_elements": explicit_elements,
-                        "record": record,
-                        "cached_file": cached_file,
-                    }
+                if should_save_cache:
+                    if decomp.mode == "composite" and decomp.elements:
+                        visual_runtime_state[visual_id] = {
+                            "mode": "composite",
+                            "decomp": decomp,
+                            "element_results": element_results,
+                            "caption": caption,
+                            "visual_type": visual_type,
+                            "explicit_elements": explicit_elements,
+                            "record": record,
+                            "cached_file": cached_file,
+                        }
+                    else:
+                        visual_runtime_state[visual_id] = {
+                            "mode": "single",
+                            "single_res": single_res,
+                            "caption": caption,
+                            "visual_type": visual_type,
+                            "explicit_elements": explicit_elements,
+                            "record": record,
+                            "cached_file": cached_file,
+                        }
 
                 # In-place permanent update of markdown only when parsing produced usable output
                 if parse_status != "failed":
@@ -1051,14 +1127,30 @@ class VisualParsingService:
                     cached_decomp = VisualDecomposition.model_validate(
                         artifacts.load_json(decomp_path)
                     )
+                    elem_type_map = {e.element_id: e.type for e in cached_decomp.elements}
                     cached_elem_results: dict[str, Any] = {}
                     for ef in elem_files:
                         elem_id = ef.stem[len(f"{v_id}__") :]
                         ef_raw = artifacts.load_json(ef)
-                        if isinstance(ef_raw, dict) and "entities" in ef_raw:
-                            cached_elem_results[elem_id] = MolecularParseResult.model_validate(
-                                ef_raw
-                            )
+                        if not isinstance(ef_raw, dict):
+                            continue
+                        e_type = elem_type_map.get(elem_id)
+                        if e_type == "chart" or (
+                            e_type is None and ("data_table" in ef_raw or "chart_type" in ef_raw)
+                        ):
+                            parsed_obj: Any = ChartParseResult.model_validate(ef_raw)
+                        elif e_type == "table" or (
+                            e_type is None
+                            and "entities" not in ef_raw
+                            and ("content" in ef_raw or "table_body" in ef_raw)
+                        ):
+                            parsed_obj = TableParseResult.model_validate(ef_raw)
+                        elif "entities" in ef_raw or e_type == "molecular_structure":
+                            parsed_obj = MolecularParseResult.model_validate(ef_raw)
+                        else:
+                            continue
+                        if getattr(parsed_obj, "status", "success") != "failed":
+                            cached_elem_results[elem_id] = parsed_obj
                     ents = [
                         ent
                         for res in cached_elem_results.values()
@@ -1100,8 +1192,13 @@ class VisualParsingService:
 
         flagged_cross_visuals = check_cross_visual_label_consistency(visual_entities_by_id)
         for v_id in sorted(flagged_cross_visuals):
-            state = visual_runtime_state.get(v_id) or disk_visual_state.get(v_id)
+            state = visual_runtime_state.get(v_id)
             if state is None:
+                if v_id in disk_visual_state:
+                    logger.warning(
+                        f"Cross-visual label conflict detected against unrequested cached visual "
+                        f"'{v_id}'; leaving its disk cache and markdown stub unmodified."
+                    )
                 continue
             if state["mode"] == "composite":
                 for elem_id, elem_res in state["element_results"].items():

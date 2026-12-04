@@ -18,6 +18,7 @@ ingestion:
     use_batch_api: false          # Use Gemini Batch API for parse_text and classify stages
     silent_error_guard: true      # Detect silent empty/degenerate outputs and retry once at temperature >= 0.5
     adaptive_table_thinking: true # Use thinking_level=low for single-page tables
+    parse_visuals_subdir: "04_parse_visuals_n1" # Isolated Stage 04 cache subdir for frozen n=1 runs
 
   # ---------------------------------------------------------------------------
   # 2. API Client & Network Transport
@@ -60,7 +61,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 1.0
+        temperature: 0.0
         max_output_tokens: 16384
         media_resolution: "high"
         thinking_level: "low"
@@ -80,7 +81,7 @@ ingestion:
       model:
         provider: "gemini"
         model: "gemini-3.8-flash"
-        temperature: 1.0
+        temperature: 0.0
         max_output_tokens: 32768
         media_resolution: "high"
         thinking_level: "medium"
@@ -93,7 +94,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 1.0
+          temperature: 0.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"
@@ -104,7 +105,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 1.0
+          temperature: 0.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"
@@ -115,7 +116,7 @@ ingestion:
         model:
           provider: "gemini"
           model: "gemini-3.8-flash"
-          temperature: 1.0
+          temperature: 0.0
           max_output_tokens: 32768
           media_resolution: "high"
           thinking_level: "medium"

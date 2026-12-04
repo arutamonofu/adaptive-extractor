@@ -75,6 +75,21 @@ class ExecutionConfig(BaseModel):
         ge=64,
         description="Maximum page image dimension (px) for visual localization/manifest rendering",
     )
+    parse_visuals_subdir: str = Field(
+        default="04_parse_visuals",
+        description="Stage 04 visual parse cache subdirectory inside each doc dir",
+    )
+
+    @field_validator("parse_visuals_subdir")
+    @classmethod
+    def _validate_parse_visuals_subdir(cls, v: str) -> str:
+        val = (v or "").strip()
+        if not val or "/" in val or "\\" in val or ".." in val or val in (".", ".."):
+            raise ValueError(
+                "parse_visuals_subdir must be a non-empty single directory name "
+                "without '/', '\\', or '..'"
+            )
+        return val
 
 
 class ApiClientConfig(BaseModel):

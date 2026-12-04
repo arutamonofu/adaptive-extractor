@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import re
 import shutil
 import sys
@@ -112,10 +113,31 @@ def _warn_opsin_unavailable_once(reason: str) -> None:
             )
 
 
+def _ensure_java_in_path() -> Optional[str]:
+    """Ensure portable JRE java executable is discoverable on PATH."""
+    found = shutil.which("java")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "java",
+        Path.home() / ".local" / "opt" / "temurin-jre" / "bin" / "java",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            parent = str(candidate.parent)
+            cur_path = os.environ.get("PATH", "")
+            path_parts = cur_path.split(os.pathsep) if cur_path else []
+            if parent not in path_parts:
+                os.environ["PATH"] = (
+                    f"{parent}{os.pathsep}{cur_path}" if cur_path else parent
+                )
+            return shutil.which("java")
+    return None
+
+
 def _log_opsin_availability_once() -> bool:
     """Log py2opsin/java availability once per process without triggering py2opsin import warnings."""
     global _OPSIN_AVAILABLE_LOGGED
-    java_path = shutil.which("java")
+    java_path = _ensure_java_in_path()
     if not java_path:
         _warn_opsin_unavailable_once("java binary not found in PATH")
         return False
@@ -651,7 +673,7 @@ def _resolve_iupac_via_opsin(
     if not missing:
         return results
 
-    if not shutil.which("java"):
+    if not _ensure_java_in_path():
         _warn_opsin_unavailable_once("java binary not found in PATH")
         for name in missing:
             results[name] = None

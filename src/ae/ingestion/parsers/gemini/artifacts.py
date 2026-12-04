@@ -23,16 +23,34 @@ STAGES = [
 class ArtifactManager:
     """Manages reading, writing, and stage invalidation for ingestion artifacts."""
 
-    def __init__(self, doc_name: str, base_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        doc_name: str,
+        base_dir: Optional[Path] = None,
+        parse_visuals_subdir: str = "04_parse_visuals",
+    ) -> None:
         """Initialize artifact manager for a specific document.
 
         Args:
             doc_name: PDF stem name (e.g., 'acsomega.2c06142').
             base_dir: Base directory for ingestion outputs. Defaults to
                       'data/interim/ingestion'.
+            parse_visuals_subdir: Subdirectory name under doc artifact dir for
+                                  Stage 04 parse_visuals artifacts.
         """
         if base_dir is None:
             base_dir = Path("data/interim/ingestion")
+        subdir = (
+            "04_parse_visuals"
+            if parse_visuals_subdir is None
+            else str(parse_visuals_subdir).strip()
+        )
+        if not subdir or "/" in subdir or "\\" in subdir or ".." in subdir or subdir in (".", ".."):
+            raise ValueError(
+                "parse_visuals_subdir must be a non-empty single directory name "
+                "without '/', '\\', or '..'"
+            )
+        self._parse_visuals_subdir = subdir
         self.base_dir = Path(base_dir)
         self.doc_name = doc_name
         self.artifact_dir = self.base_dir / doc_name
@@ -241,7 +259,7 @@ class ArtifactManager:
 
     @property
     def parse_dir(self) -> Path:
-        return self.artifact_dir / "04_parse_visuals"
+        return self.artifact_dir / self._parse_visuals_subdir
 
     @property
     def parsed_visuals_dir(self) -> Path:

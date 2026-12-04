@@ -7,10 +7,11 @@ Extracts structured tables, charts, and chemical molecular structures.
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import logging
 import time
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
@@ -142,6 +143,7 @@ def parse_single_visual(
     caption: str,
     config: Any,
     context: str = "",
+    doc_id: Optional[str] = None,
 ) -> VisualParseResult:
     """Execute Gemini parsing for a single visual."""
     static_sys_prompt, dynamic_user_prompt, schema_class = split_parse_prompt(
@@ -201,7 +203,10 @@ def parse_single_visual(
                 f"retrying at temperature={retry_temp}..."
             )
             if hasattr(client, "record_event"):
-                client.record_event("silent_error_retries")
+                if doc_id is not None:
+                    client.record_event("silent_error_retries", doc_id=doc_id)
+                else:
+                    client.record_event("silent_error_retries")
             try:
                 retry_res = client.generate_structured(
                     contents,
@@ -307,7 +312,9 @@ def run_parse_visuals(
                 if source_md
                 else ""
             )
+            ctx = contextvars.copy_context()
             future = executor.submit(
+                ctx.run,
                 parse_single_visual,
                 client,
                 vis,

@@ -35,6 +35,10 @@ _UNPARSED_ELEMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _UNPARSED_ATOM_RE = _UNPARSED_ELEMENT_RE
+_PIPE_SEP_LINE_RE = re.compile(
+    r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$",
+    re.MULTILINE,
+)
 
 
 def extract_unparsed_visual_ids(doc_text: str) -> list[str]:
@@ -44,8 +48,7 @@ def extract_unparsed_visual_ids(doc_text: str) -> list[str]:
         vis_id = match.group("id").strip()
         body = match.group("body").strip()
         if (
-            "| ---" in body
-            or "|:---" in body
+            _PIPE_SEP_LINE_RE.search(body)
             or "<table" in body.lower()
             or "Chemical Entities" in body
             or "*[Parsing failed]*" in body

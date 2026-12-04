@@ -10,14 +10,15 @@ Provides:
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any, Optional
 
 import pymupdf as fitz
 from PIL import Image, ImageDraw
 
-from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.schemas import (
     ElementLocalizationResult,
     ElementManifestItem,
@@ -545,6 +546,16 @@ segment_visual = decompose_visual
 decompose_block = decompose_visual
 
 
+def _token_in_hint(token: str, text: str) -> bool:
+    """Check whether token appears in text with alphanumeric/underscore boundaries."""
+    tok = token.strip().lower()
+    if not tok:
+        return False
+    prefix = r"(?<![A-Za-z0-9_])" if tok[0].isalnum() else ""
+    suffix = r"(?![A-Za-z0-9_])" if tok[-1].isalnum() else ""
+    return bool(re.search(f"{prefix}{re.escape(tok)}{suffix}", text))
+
+
 def select_elements_by_hint(
     client: GeminiClient,
     visual_id: str,
@@ -561,7 +572,8 @@ def select_elements_by_hint(
     explicit_matches = [
         e.element_id
         for e in elements
-        if (e.label and e.label.lower() in hint_lower) or e.element_id.lower() in hint_lower
+        if (e.label and _token_in_hint(e.label, hint_lower))
+        or _token_in_hint(e.element_id, hint_lower)
     ]
     if explicit_matches:
         logger.info(
@@ -593,8 +605,7 @@ def select_elements_by_hint(
         else None
     )
     model = getattr(stage_cfg, "model", None) or "gemini-2.5-flash"
-    raw_temp = getattr(stage_cfg, "temperature", None)
-    temperature = float(raw_temp) if isinstance(raw_temp, (int, float)) else 0.0
+    temperature = 0.0
 
     try:
         res: ElementSelectionResult = client.generate_structured(
