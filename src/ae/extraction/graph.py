@@ -767,15 +767,105 @@ class ExtractionGraph:
         )
 
     @staticmethod
+    def _normalize_tool_compound_id(raw_cid: Any) -> Optional[str]:
+        """Normalize a tool output compound_id for last-write-wins deduplication."""
+        if raw_cid is None:
+            return None
+        cleaned = str(raw_cid).strip()
+        if not cleaned or cleaned == "?":
+            return None
+        return cleaned.lower()
+
+    @staticmethod
     def _format_tool_results_section(state: ExtractionState) -> str:
         """Format computed non-visual tool outputs as an authoritative section for structured extraction."""
         results = state.get("tool_results") or []
         if not results:
             return ""
+
+        tools_with_later_non_failed: set[str] = set()
+        seen_success_cids: set[tuple[str, str]] = set()
+        kept_reversed: list[tuple[str, str]] = []
+
+        for entry in reversed(results):
+            t_name = str(entry.get("tool", "tool"))
+            t_out = str(entry.get("output", ""))
+
+            if _tool_output_completely_failed(t_out):
+                if t_name in tools_with_later_non_failed:
+                    continue
+                kept_reversed.append((t_name, t_out))
+                continue
+
+            tools_with_later_non_failed.add(t_name)
+
+            stripped = t_out.strip()
+            if not stripped.startswith("{"):
+                kept_reversed.append((t_name, t_out))
+                continue
+
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                kept_reversed.append((t_name, t_out))
+                continue
+
+            if not isinstance(parsed, dict):
+                kept_reversed.append((t_name, t_out))
+                continue
+
+            result_keys = [k for k in ("assembled", "resolved") if isinstance(parsed.get(k), list)]
+            has_errors_list = isinstance(parsed.get("errors"), list)
+            if not result_keys and not has_errors_list:
+                kept_reversed.append((t_name, t_out))
+                continue
+
+            changed = False
+            new_success_cids: list[str] = []
+
+            for key in result_keys:
+                kept_items: list[Any] = []
+                for item in parsed[key]:
+                    if isinstance(item, dict):
+                        norm_cid = ExtractionGraph._normalize_tool_compound_id(item.get("compound_id"))
+                        if norm_cid is not None:
+                            if (t_name, norm_cid) in seen_success_cids:
+                                changed = True
+                                continue
+                            new_success_cids.append(norm_cid)
+                    kept_items.append(item)
+                if len(kept_items) != len(parsed[key]):
+                    parsed[key] = kept_items
+
+            if has_errors_list:
+                kept_errors: list[Any] = []
+                for err_item in parsed["errors"]:
+                    if isinstance(err_item, dict):
+                        norm_cid = ExtractionGraph._normalize_tool_compound_id(err_item.get("compound_id"))
+                        if norm_cid is not None and (t_name, norm_cid) in seen_success_cids:
+                            changed = True
+                            continue
+                    kept_errors.append(err_item)
+                if len(kept_errors) != len(parsed["errors"]):
+                    parsed["errors"] = kept_errors
+
+            for norm_cid in new_success_cids:
+                seen_success_cids.add((t_name, norm_cid))
+
+            if changed:
+                has_useful_results = any(bool(parsed.get(k)) for k in ("assembled", "resolved"))
+                has_unsuperseded_errors = bool(parsed.get("error") or parsed.get("errors"))
+                if not has_useful_results and not has_unsuperseded_errors:
+                    continue
+                t_out = json.dumps(parsed, ensure_ascii=False, indent=2)
+
+            kept_reversed.append((t_name, t_out))
+
+        if not kept_reversed:
+            return ""
+
         chunks: list[str] = ["--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---"]
-        for entry in results:
-            t_name = entry.get("tool", "tool")
-            t_out = entry.get("output", "")
+        for t_name, t_out in reversed(kept_reversed):
             chunks.append(f"[{t_name}]\n{t_out}")
         return "\n\n".join(chunks)
 
@@ -1094,11 +1184,14 @@ class ExtractionGraph:
         is_retry: bool,
         base_llm: Optional[Any] = None,
     ) -> Any:
-        """Raise temperature to 0.7 only on retry/repair for real chat models that support it."""
+        """Raise temperature to at least 0.7 on retry/repair for real chat models that support it."""
         target_llm = base_llm if base_llm is not None else self.llm
         model_id = getattr(target_llm, "model", None) or getattr(target_llm, "model_name", None)
+        base_temp = getattr(target_llm, "temperature", None)
+        needs_temp_bump = not isinstance(base_temp, (int, float)) or float(base_temp) < 0.7
         if (
             is_retry
+            and needs_temp_bump
             and isinstance(target_llm, BaseChatModel)
             and not isinstance(target_llm, NonCallableMock)
             and model_supports_sampling_params(model_id)

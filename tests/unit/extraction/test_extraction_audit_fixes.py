@@ -1077,3 +1077,32 @@ def test_iupac_compound_id_items_negative_cache_timeout_and_expanded_solvents(mo
     finally:
         chemistry._IUPAC_CACHE.clear()
         chemistry._IUPAC_NEGATIVE_CACHE.clear()
+
+
+def test_apply_retry_temperature_preserves_higher_base_temperature(tmp_path):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.outputs import ChatResult
+
+    class _DummyChatModel(BaseChatModel):
+        model: str = "gemini-3.8-flash"
+        temperature: float = 1.0
+
+        @property
+        def _llm_type(self) -> str:
+            return "dummy"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+            raise NotImplementedError
+
+    llm_t1 = _DummyChatModel(temperature=1.0)
+    graph_t1 = ExtractionGraph(llm=llm_t1, output_model=_RecordOutput, ingestion_dir=tmp_path)
+    runnable = MagicMock()
+    assert graph_t1._apply_retry_temperature(runnable, is_retry=True) is runnable
+    runnable.bind.assert_not_called()
+
+    llm_t0 = _DummyChatModel(temperature=0.0)
+    graph_t0 = ExtractionGraph(llm=llm_t0, output_model=_RecordOutput, ingestion_dir=tmp_path)
+    runnable_0 = MagicMock()
+    res = graph_t0._apply_retry_temperature(runnable_0, is_retry=True)
+    runnable_0.bind.assert_called_once_with(temperature=0.7)
+    assert res is runnable_0.bind.return_value

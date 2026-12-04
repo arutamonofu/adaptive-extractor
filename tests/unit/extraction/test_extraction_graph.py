@@ -2126,3 +2126,183 @@ def test_canonical_dedup_preserves_distinct_phenotypes_with_collection_id():
     assert _record_dedup_key(vre) != _record_dedup_key(plain_ef)
     assert _record_dedup_key(mrsa) != _record_dedup_key(diff_atcc)
     assert _record_dedup_key(no_coll_mrsa) != _record_dedup_key(no_coll_mssa)
+
+
+def test_format_tool_results_section_hides_failed_and_deduplicates_last_write_wins():
+    # 1. Completely failed call is hidden when a later non-failed call of the same tool exists,
+    #    while an un-superseded failed call (no later non-failed call of that tool) is preserved.
+    state_failed: ExtractionState = {
+        "tool_results": [
+            {
+                "tool": "assemble_markush_smiles",
+                "output": json.dumps(
+                    {
+                        "scaffold_smiles": "bad",
+                        "assembled": [],
+                        "errors": [{"compound_id": "?", "error": "Invalid scaffold_smiles"}],
+                    }
+                ),
+            },
+            {
+                "tool": "resolve_iupac_to_smiles",
+                "output": json.dumps(
+                    {"resolved": [], "errors": [{"iupac_name": "unk", "error": "OPSIN failed"}]}
+                ),
+            },
+            {
+                "tool": "assemble_markush_smiles",
+                "output": json.dumps(
+                    {
+                        "scaffold_smiles": "c1ccccc1[*:1]",
+                        "assembled": [
+                            {
+                                "compound_id": "4",
+                                "smiles": "Cc1ccccc1",
+                                "attached_substituents": {"1": "[*:1]C"},
+                            }
+                        ],
+                        "errors": [],
+                    }
+                ),
+            },
+        ]
+    }
+    formatted_failed = ExtractionGraph._format_tool_results_section(state_failed)
+    assert "Invalid scaffold_smiles" not in formatted_failed
+    assert '"compound_id": "4"' in formatted_failed
+    # Different tool's error has no later non-failed call -> preserved
+    assert "OPSIN failed" in formatted_failed
+
+    # 2. Last-write-wins by (tool, compound_id):
+    #    - Retry fixes cid="28" from earlier partial/batch call (keeps independent cid="27", drops stale "28")
+    #    - Earlier single-item call for cid="29" completely superseded -> omitted
+    #    - Unsuperseded partial error cid="30" is preserved
+    #    - Different tool for same cid="28" (resolve_iupac_to_smiles) is NOT overwritten by assemble_markush_smiles
+    #    - Tools without compound_id (resolve_iupac_to_smiles with iupac_names only) are preserved
+    state_lww: ExtractionState = {
+        "tool_results": [
+            {
+                "tool": "assemble_markush_smiles",
+                "output": json.dumps(
+                    {
+                        "scaffold_smiles": "scaf",
+                        "assembled": [
+                            {
+                                "compound_id": "27",
+                                "smiles": "SMILES_27",
+                                "attached_substituents": {"1": "[*:1]C"},
+                            },
+                            {
+                                "compound_id": "28",
+                                "smiles": "WRONG_META_28",
+                                "attached_substituents": {"1": "[*:1]c1cccc(F)c1"},
+                            },
+                        ],
+                        "errors": [
+                            {"compound_id": "28", "error": "stale error for 28"},
+                            {"compound_id": "30", "error": "unsuperseded error for 30"},
+                        ],
+                    }
+                ),
+            },
+            {
+                "tool": "assemble_markush_smiles",
+                "output": json.dumps(
+                    {
+                        "scaffold_smiles": "scaf",
+                        "assembled": [
+                            {
+                                "compound_id": "29",
+                                "smiles": "OLD_29",
+                            }
+                        ],
+                        "errors": [],
+                    }
+                ),
+            },
+            {
+                "tool": "resolve_iupac_to_smiles",
+                "output": json.dumps(
+                    {
+                        "resolved": [
+                            {"compound_id": "28", "iupac_name": "name_28", "smiles": "IUPAC_28"},
+                            {"iupac_name": "ethanol", "smiles": "CCO"},
+                        ],
+                        "errors": [],
+                    }
+                ),
+            },
+            {
+                "tool": "assemble_markush_smiles",
+                "output": json.dumps(
+                    {
+                        "scaffold_smiles": "scaf",
+                        "assembled": [
+                            {
+                                "compound_id": "28",
+                                "smiles": "FIXED_PARA_28",
+                                "attached_substituents": {"1": "[*:1]c1ccc(F)cc1"},
+                            },
+                            {
+                                "compound_id": "29",
+                                "smiles": "NEW_29",
+                            },
+                        ],
+                        "errors": [],
+                    }
+                ),
+            },
+        ]
+    }
+    formatted_lww = ExtractionGraph._format_tool_results_section(state_lww)
+    assert "SMILES_27" in formatted_lww
+    assert "WRONG_META_28" not in formatted_lww
+    assert "stale error for 28" not in formatted_lww
+    assert "unsuperseded error for 30" in formatted_lww
+    assert "OLD_29" not in formatted_lww
+    assert "NEW_29" in formatted_lww
+    assert "FIXED_PARA_28" in formatted_lww
+    # Separate tool for same cid="28" and no-cid call remain intact
+    assert "IUPAC_28" in formatted_lww
+    assert '"iupac_name": "ethanol"' in formatted_lww
+    # The entry that only held OLD_29 should be omitted completely (only 3 tool blocks remain)
+    assert formatted_lww.count("[assemble_markush_smiles]") == 2
+    assert formatted_lww.count("[resolve_iupac_to_smiles]") == 1
+
+    # 3. resolve_iupac_to_smiles last-write-wins by compound_id + plain-text tool preservation
+    state_iupac_and_plain: ExtractionState = {
+        "tool_results": [
+            {
+                "tool": "resolve_iupac_to_smiles",
+                "output": json.dumps(
+                    {
+                        "resolved": [{"compound_id": "5a", "iupac_name": "wrong", "smiles": "OLD_5A"}],
+                        "errors": [{"compound_id": "5b", "iupac_name": "bad", "error": "err_5b"}],
+                    }
+                ),
+            },
+            {
+                "tool": "custom_plain_tool",
+                "output": "Plain text tool result",
+            },
+            {
+                "tool": "resolve_iupac_to_smiles",
+                "output": json.dumps(
+                    {
+                        "resolved": [
+                            {"compound_id": "5a", "iupac_name": "right", "smiles": "NEW_5A"},
+                            {"compound_id": "5b", "iupac_name": "fixed", "smiles": "NEW_5B"},
+                        ],
+                        "errors": [],
+                    }
+                ),
+            },
+        ]
+    }
+    formatted_iupac = ExtractionGraph._format_tool_results_section(state_iupac_and_plain)
+    assert "OLD_5A" not in formatted_iupac
+    assert "err_5b" not in formatted_iupac
+    assert "NEW_5A" in formatted_iupac
+    assert "NEW_5B" in formatted_iupac
+    assert "Plain text tool result" in formatted_iupac
+    assert formatted_iupac.count("[resolve_iupac_to_smiles]") == 1

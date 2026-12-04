@@ -24,7 +24,10 @@ _MARKUSH_POLICY_HINT = (
     "TOOL `assemble_markush_smiles`:\n"
     "- The document contains unexpanded Markush scaffolds or R-group fragments with attachment points (`[*:1]`, `[*:2]`, ...).\n"
     "- NEVER mentally concatenate or manually rewrite SMILES strings with `[*:n]` placeholders.\n"
-    "- Gather the complete core `scaffold_smiles` and each compound's substituent SMILES map (e.g. `{\"1\": \"C[*:1]\"}`), and call `assemble_markush_smiles` once per series in batch.\n"
+    "- Gather the complete core `scaffold_smiles` and each compound's substituent SMILES map (e.g. `{\"1\": \"[*:1]C\"}`, `{\"1\": \"[*:1]c1ccc(Cl)cc1\"}`), and call `assemble_markush_smiles` once per series in batch.\n"
+    "- PREFIX `[*:n]` RULE FOR CYCLES: Always place `[*:n]` as a prefix at the start of the substituent fragment (e.g. `[*:1]c1ccc(F)cc1`). In any cyclic SMILES notation `...1`, the ring-closing digit denotes the *last* atom of the ring, so appending `[*:1]` as a suffix (`c1...c1[*:1]`) shifts the attachment point from C-1 to the last ring atom and silently changes the positional isomer.\n"
+    "- VERIFY `attached_substituents` ECHO: After calling `assemble_markush_smiles`, verify each entry's `attached_substituents` (canonicalized rooted at `[*:n]` = position 1) against the substituent descriptions in the document; if any positional isomer or attachment site mismatches, immediately re-call `assemble_markush_smiles` with the corrected fragment.\n"
+    "- VARIABLE RING & INTRARING POSITIONS: If `Attachment Points` marks a site as `(variable ring position)` (`ring_variable`), the `[*:n]` position in `<visual>` `scaffold_smiles` is provisional — do NOT blindly attach substituents with explicit ring locants (e.g. `2-Me`, `4-Cl`) to it; prefer `resolve_iupac_to_smiles` when prose gives an explicit IUPAC name, or move `[*:n]` to the true ring locant in `scaffold_smiles` before calling `assemble_markush_smiles`. For intraring variable atoms (`degree >= 2`, e.g. `X = CH / N`), which cannot be assembled by terminal dummy substitution, substitute the actual ring atom into `scaffold_smiles` for each sub-series and assemble only terminal (`degree == 1`) substituents via `assemble_markush_smiles`.\n"
     "- CROSS-CHECK VLM BLOCKS AGAINST PROSE/IUPAC: Always cross-check substituent positions, positional isomers, and scaffolds parsed in `<visual>` tables/schemes against explicit IUPAC names and compound descriptions in the document text/experimental section. If a `<visual>` block contradicts unambiguous chemical nomenclature in the prose, the text nomenclature takes precedence.\n"
     "- NO DUMMY CALLS: Never invoke `assemble_markush_smiles` with placeholder/test `compound_id` values (such as `\"test\"`); only call it with real `compound_id`s from the document."
 )
@@ -72,6 +75,44 @@ def _find_dummy_atoms(
     ):
         return all_dummies
     return []
+
+
+def _format_rooted_substituent(sub_str: str, map_num: int) -> Optional[str]:
+    """Return canonical SMILES of ``sub_str`` rooted at its ``[*:map_num]`` dummy, or ``'H'``."""
+    if not isinstance(sub_str, str) or not sub_str.strip():
+        return None
+    cleaned = sub_str.strip()
+    if _is_hydrogen_substituent(cleaned, map_num):
+        return "H"
+    try:
+        from rdkit import Chem, rdBase
+    except ImportError:
+        return None
+
+    rdBase.DisableLog("rdApp.error")
+    rdBase.DisableLog("rdApp.warning")
+
+    sub_mol = Chem.MolFromSmiles(cleaned)
+    if sub_mol is None:
+        return None
+    sub_dummies = _find_dummy_atoms(
+        sub_mol, map_num, allow_single_unmapped_fallback=True
+    )
+    if len(sub_dummies) != 1:
+        return None
+
+    dummy_idx = sub_dummies[0].GetIdx()
+    sub_copy = Chem.Mol(sub_mol)
+    dummy_atom = sub_copy.GetAtomWithIdx(dummy_idx)
+    if dummy_atom.GetAtomMapNum() == 0:
+        dummy_atom.SetAtomMapNum(map_num)
+        dummy_atom.SetIsotope(0)
+    return Chem.MolToSmiles(
+        sub_copy,
+        canonical=True,
+        isomericSmiles=True,
+        rootedAtAtom=dummy_idx,
+    )
 
 
 def assemble_markush_single(
@@ -220,7 +261,7 @@ def assemble_markush_batch(
     items: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Assemble a batch of Markush series items from a shared scaffold and R-group maps."""
-    assembled: List[Dict[str, str]] = []
+    assembled: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
 
     for item in items or []:
@@ -231,7 +272,21 @@ def assemble_markush_batch(
             continue
         smi, err = assemble_markush_single(scaffold_smiles, subs)
         if smi is not None:
-            assembled.append({"compound_id": cid, "smiles": smi})
+            attached_substituents: Dict[str, str] = {}
+            for raw_key, raw_sub in subs.items():
+                map_num = _parse_attachment_map_num(raw_key)
+                if map_num is None or not isinstance(raw_sub, str):
+                    continue
+                rooted = _format_rooted_substituent(raw_sub, map_num)
+                if rooted is not None:
+                    attached_substituents[str(map_num)] = rooted
+            assembled.append(
+                {
+                    "compound_id": cid,
+                    "smiles": smi,
+                    "attached_substituents": attached_substituents,
+                }
+            )
         else:
             errors.append({"compound_id": cid or "?", "error": err or "assembly error"})
 
@@ -272,7 +327,8 @@ class MarkushItemInput(BaseModel):
     substituents: Dict[str, str] = Field(
         description=(
             "Mapping from attachment point index (e.g. '1' or '[*:1]') to substituent SMILES "
-            "fragment (e.g. {'1': 'C[*:1]'} or {'1': 'H'})"
+            "fragment with [*:n] placed as a prefix at the start of the fragment "
+            "(e.g. {'1': '[*:1]C'}, {'1': '[*:1]c1ccc(Cl)cc1'}, or {'1': 'H'})"
         )
     )
 
@@ -336,6 +392,9 @@ _CHEMISTRY_STRUCTURED_HINT = (
     "5-chloro-2-fluorophenyl, 6-methylpyridin-3-yl vs 2-methylpyridin-4-yl), and scaffolds parsed in "
     "`<visual>` tables/registries against explicit IUPAC names and compound descriptions in the document "
     "text/experimental section and any computed tool results (if present).\n"
+    "- For Markush tool results in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---`, verify each item's "
+    "`attached_substituents` echo (canonicalized rooted at `[*:n]` = position 1) against the document's "
+    "substituent descriptions.\n"
     "- If a `<visual>` SMILES contradicts unambiguous chemical nomenclature in the prose or authoritative "
     "computed SMILES in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---` (when provided), the prose IUPAC "
     "nomenclature / computed SMILES takes precedence."

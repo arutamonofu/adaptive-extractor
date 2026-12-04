@@ -229,3 +229,97 @@ class TestMarkushChemistryTool:
         assert "iupac" in hint_lower
         assert "takes precedence" in hint_lower
         assert "compound_id" in hint_lower and '"test"' in hint_lower
+
+    def test_assemble_markush_batch_returns_rooted_attached_substituents(self):
+        pytest.importorskip("rdkit")
+        scaf = "c1([*:1])ccc([*:2])cc1"
+        res = assemble_markush_batch(
+            scaf,
+            [
+                {
+                    "compound_id": "prefix_para",
+                    "substituents": {"1": "[*:1]c1ccc(F)cc1", "2": "H"},
+                },
+                {
+                    "compound_id": "suffix_meta_regression",
+                    "substituents": {"1": "c1ccc(F)cc1[*:1]", "2": "H"},
+                },
+                {
+                    "compound_id": "heterocycle",
+                    "substituents": {"1": "c1ccncc1[*:1]", "2": "H"},
+                },
+                {
+                    "compound_id": "linker",
+                    "substituents": {"1": "Fc1ccc(C[*:1])cc1", "2": "H"},
+                },
+                {
+                    "compound_id": "branched_aliphatic",
+                    "substituents": {"1": "CC(C)[*:1]", "2": "H"},
+                },
+                {
+                    "compound_id": "unmapped_dummy",
+                    "substituents": {"[*:1]": "*c1ccc(F)cc1", "2": "H"},
+                },
+            ],
+        )
+        assert res["errors"] == []
+        by_cid = {item["compound_id"]: item for item in res["assembled"]}
+
+        assert by_cid["prefix_para"]["attached_substituents"] == {
+            "1": "[*:1]c1ccc(F)cc1",
+            "2": "H",
+        }
+        # Suffix placement on 6-membered ring shifts attachment to meta relative to F
+        assert by_cid["suffix_meta_regression"]["attached_substituents"] == {
+            "1": "[*:1]c1cccc(F)c1",
+            "2": "H",
+        }
+        assert (
+            by_cid["suffix_meta_regression"]["attached_substituents"]["1"]
+            != by_cid["prefix_para"]["attached_substituents"]["1"]
+        )
+        assert by_cid["heterocycle"]["attached_substituents"] == {
+            "1": "[*:1]c1cccnc1",
+            "2": "H",
+        }
+        assert by_cid["linker"]["attached_substituents"] == {
+            "1": "[*:1]Cc1ccc(F)cc1",
+            "2": "H",
+        }
+        assert by_cid["branched_aliphatic"]["attached_substituents"] == {
+            "1": "[*:1]C(C)C",
+            "2": "H",
+        }
+        assert by_cid["unmapped_dummy"]["attached_substituents"] == {
+            "1": "[*:1]c1ccc(F)cc1",
+            "2": "H",
+        }
+
+    def test_markush_prefix_guidance_phase1_alignment_and_single_backward_compat(self):
+        from ae.core.schema.domain_tools.chemistry import (
+            MarkushItemInput,
+            _CHEMISTRY_STRUCTURED_HINT,
+            _MARKUSH_POLICY_HINT,
+        )
+
+        # Prefix format & cycle rule in policy hint and field schema (no suffix example)
+        assert '{"1": "[*:1]C"}' in _MARKUSH_POLICY_HINT
+        assert '{"1": "C[*:1]"}' not in _MARKUSH_POLICY_HINT
+        hint_lower = _MARKUSH_POLICY_HINT.lower()
+        assert "prefix" in hint_lower
+        assert "ring-closing" in hint_lower or "closing digit" in hint_lower
+        assert "attached_substituents" in _MARKUSH_POLICY_HINT
+        assert "(variable ring position)" in _MARKUSH_POLICY_HINT
+        assert "degree >= 2" in _MARKUSH_POLICY_HINT
+        assert "attached_substituents" in _CHEMISTRY_STRUCTURED_HINT
+
+        subs_desc = MarkushItemInput.model_fields["substituents"].description or ""
+        assert "[*:1]C" in subs_desc
+        assert "C[*:1]" not in subs_desc
+
+        # Backward compatibility: assemble_markush_single returns a 2-tuple (smiles, error)
+        pytest.importorskip("rdkit")
+        single_res = assemble_markush_single("c1ccccc1[*:1]", {"1": "[*:1]C"})
+        assert isinstance(single_res, tuple) and len(single_res) == 2
+        smi, err = single_res
+        assert err is None and smi == "Cc1ccccc1"
