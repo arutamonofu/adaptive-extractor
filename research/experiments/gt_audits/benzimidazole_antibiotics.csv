@@ -460,3 +460,72 @@ benzimidazole_antibiotics,iter_2,val,s41598-022-21435-6,format,bacteria (4 ст�
 • Проверка PDF (стр. 9): в подписи к Table 6 буквально напечатано с лишней точкой 'S. aureus Staphylococcus. aureus ATCC 25923'.
 • Модель дословно скопировала подпись из Table 6, а GT содержит правильное написание (как в разделе Methods).
 • Рекомендация: GT верен, править не нужно; шум снимается SemanticJudge."
+benzimidazole_antibiotics,test_audit,test,0929867329666220407094430,value,compound_id,"Значение: Сдвиг нумерации для S. aureus: соединения 70, 72, 73, 74 (4 строки)","• 70 (S. aureus, MIC = 0.524 µg/mL)
+• 72 (S. aureus, MIC = 3.91 µg/mL)
+• 73 (S. aureus, MIC = 0.684 µg/mL)
+• 74 (S. aureus, MIC = 4 µg/mL)","Те же значения MIC для S. aureus отнесены к сдвинутым ID:
+• 69 (MIC = 0.524 µg/mL)
+• 70 (MIC = 3.91 µg/mL)
+• 71 (MIC = 0.684 µg/mL)
+• 72 (MIC = 4 µg/mL)",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 13 PDF (журн. 232), Table 3: 69 (S. aureus = 0.524), 70 (E. coli = 1.96, S. aureus = 3.91), 71 (S. aureus = 0.684), 72 (E. coli = 4, S. aureus = 4).
+• Стр. 11 PDF (разд. 2.2.2): подтверждает активность 69 и 71 против S. aureus и 72 (MIC = 4 µg/mL).
+• В GT пропущены 69 и 71 (без данных по E. coli), из-за чего значения S. aureus сдвинулись на 70, 72, 73, 74."
+benzimidazole_antibiotics,test_audit,test,0929867329666220407094430,inclusion,row,"Включение: Соединения 73 и 74 (S. aureus, 2 строки)",Отсутствуют,"Извлечены 2 дополнительные строки (S. aureus):
+• 73: MIC = 1.56 µg/mL
+• 74: MIC = 8-64 µg/mL",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 13 PDF (журн. 232), Table 3: строка 73 — S. aureus = 1.56 µg/mL; строка 74 — S. aureus = 8-64 µg/mL.
+• Стр. 12–13 PDF (разд. 2.2.2–2.2.3): оба соединения — целевые бензимидазольные гибриды, выпали из GT из-за сдвига нумерации."
+benzimidazole_antibiotics,test_audit,test,j.ejmech.2014.06.004,inclusion,row,"Включение: Соединения 2 и 4 (по 2 штамма: E. coli MTCC-443, S. aureus MTCC-96 — всего 4 строки)",Отсутствуют,"Извлечены 4 строки:
+• 2: E. coli (MTCC-443) MIC > 1000 µg/mL; S. aureus (MTCC-96) MIC = 1000 µg/mL
+  SMILES: CC(=NNC(=O)CC#N)c1nc2ccccc2[nH]1
+• 4: E. coli (MTCC-443) MIC = 500 µg/mL; S. aureus (MTCC-96) MIC = 500 µg/mL
+  SMILES: CC(=Nn1c(N)c(C#N)c(-c2ccc([N+](=O)[O-])cc2)c(C#N)c1=O)c1nc2ccccc2[nH]1",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 482 (PDF с. 3), Scheme 1 и разд. 2.2.1: соединения 2 и 4 содержат 1H-бензимидазол-2-ильный фрагмент и прямо указаны как тестированные (не контроли).
+• Стр. 483 (PDF с. 4), Table 1: 2 (Ec >1000, Sa = 1000 µg/mL), 4 (Ec = 500, Sa = 500 µg/mL).
+• SMILES и брутто-формулы (C12H11N5O и C22H14N8O3) полностью верны."
+benzimidazole_antibiotics,test_audit,test,cjoc.202200326,inclusion,row,"Включение: Соединение 5d (все 6 штаммов, 6 строк)",Отсутствует,"Извлечены 6 строк для 5d (SMILES: CCOC(=O)C1=C(Cn2cnc3ccccc32)NC(=O)NC1c1nccs1):
+• Methicillin-Resistant S. aureus N315: 256 µg/mL
+• S. aureus: 128 µg/mL
+• S. aureus 25923: 128 µg/mL
+• S. aureus 29213: 64 µg/mL
+• E. coli: 64 µg/mL
+• E. coli 25922: 64 µg/mL",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 3 PDF (2644), Scheme 1 и стр. 9 (2650), Experimental: 5d (X=S, Y=N, R2=H) — целевой бензимидазол-пиримидинон с 1,3-тиазол-2-илом (HRMS C18H17N5O3S совпадает со SMILES).
+• Стр. 4 PDF (2645), Table 1: MRSA=256, S.a.=128 (E.f.=64), S.a. 25923=128, S.a. 29213=64, E.c.=64, E.c. 25922=64 µg/mL."
+benzimidazole_antibiotics,test_audit,test,j.bmc.2014.09.008,inclusion,row,"Включение: 7 соединений: 28, 29, 30, 31, 32, 43, 44 (по 2 штамма: MRSA и MTCC 3160 — всего 14 строк)","Присутствуют 14 строк (имидазопиридиновое ядро C2=NC3=NC=CC=C3N2 вместо бензимидазола):
+• 28: MRSA=42.18, MTCC 3160=42.18 µM
+• 29: MRSA=10.07, MTCC 3160=20.14 µM
+• 30: MRSA=38.54, MTCC 3160=38.54 µM
+• 31: MRSA=36.94, MTCC 3160=36.94 µM
+• 32: MRSA=9.23, MTCC 3160=4.61 µM
+• 43: MRSA=38.3, MTCC 3160=19.15 µM
+• 44: MRSA=9.12, MTCC 3160=4.55 µM",Отсутствуют,gt_corrected,Принято (исправить GT),"Итог: Строгое правило бензимидазольного ядра — 14 строк имидазопиридинов удалены из GT. (в этих бензимидазолах присутствует пиридиновый азот, я такие собирала, так как это под класс обычных бензимидазолов) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 5973–5975 (разд. 2.1, Table 1, Scheme 1) и 5982–5984 (разд. 4.2): соединения 28–32, 43, 44 (X = N) — имидазо[4,5-b]пиридины, не содержащие бензимидазольного ядра.
+• По жёсткому правилу задачи не-бензимидазолы подлежат исключению."
+benzimidazole_antibiotics,test_audit,test,j.bmc.2014.09.008,value,smiles / smiles_canonical,"Значение: Соединение 11 (MRSA, 1 строка)","Raw: COC(=O)CCCC(=O)NC1=CC=C(C=C1)C1=NC2=CC(C)=CC=C2N1
+Canon: COC(=O)CCCC(=O)Nc1ccc(-c2nc3cc(C)ccc3[nH]2)cc1 (метил -CH3 в бензимидазоле)","Raw: COC(=O)CCCC(=O)Nc1ccc(-c2nc3cc(F)ccc3[nH]2)cc1
+Canon: COC(=O)CCCC(=O)Nc1ccc(-c2nc3cc(F)ccc3[nH]2)cc1 (фтор -F в бензимидазоле)",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 5974, Table 1 (строка 11): R = F, n = 3, X = H, R1 = OCH3.
+• Стр. 5982, разд. 4.2.10.2: «Methyl 5-((4-(5-fluoro-1H-benzo[d]imidazol-2-yl)phenyl)amino)-5-oxopentanoate (11)... C19H18FN3O3»."
+benzimidazole_antibiotics,test_audit,test,j.bmc.2014.09.008,value,target_value,"Значение: Соединение 19 (MTCC 3160, 1 строка)",19.96 (µM),16.96 (µM),gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: Ошибка GT (экстрактор прав).
+• Стр. 5974, Table 1 (строка 19): в столбце MIC (µM)^c (MTCC 3160) указано 16.96 (как и в столбце MRSA MIC^d)."
+benzimidazole_antibiotics,test_audit,test,cjoc.202200326,format,bacteria,"Формат: 3 штамма у всех 18 совпавших соединений: 5a–5c, 6a–6h, 9a–9g (54 строки)","• 'MRSA, Methicillin-Resistant S. aureus N315' (18 строк)
+• 'E. c.' (18 строк)
+• 'E. c. 25922' (18 строк)","• 'Methicillin-Resistant S. aureus N315' (18 строк, без префикса 'MRSA, ')
+• 'E. coli' (18 строк)
+• 'E. coli 25922' (18 строк)",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) (не критично) | Анализ: На согласование (формат).
+• Стр. 4 PDF (2645), сноски Table 1: a) «MRSA, Methicillin-Resistant S. aureus N315; ...»; b) «E. c., E. coli; E. c. 25922, E. coli 25922».
+• По базовой инструкции допустимы оба варианта, но в GT для S.a. сноска раскрыта, а для E.c. — нет; у MRSA скопирован ключ."
+benzimidazole_antibiotics,test_audit,test,j.bmc.2014.09.008,format,bacteria,"Формат: Все 34 совпавших соединения (4–27, 33–42), оба штамма (68 строк)","• 'MTCC 3160' (34 строки)
+• 'MRSA' (34 строки)","• 'S. aureus MTCC 3160' (34 строки)
+• 'S. aureus MRSA 96' (34 строки)",gt_corrected,Принято (исправить GT),"Итог: Принято (исправить GT) | Анализ: На согласование (формат).
+• Стр. 5974 (Table 1, сноски c, d), стр. 5976 (разд. 2.4, Fig. 7), стр. 5985 (разд. 4.3.4): оба штамма относятся к S. aureus — «S. aureus MTCC 3160» и «S. aureus MRSA 96».
+• В GT потеряны видовое название S. aureus и номер штамма 96."
+benzimidazole_antibiotics,test_audit,test,j.bioorg.2019.103252,inclusion,row,"Включение: Соединение 25 (S. aureus, 1 строка)","compound_id = 25, bacteria = S. aureus, MIC = 3.12 µg/mL
+SMILES: ClC1=CC=C2C(N=C(C=3C=CC(OCC=4C=CC=CC4)=CC3)N2C5CCCC5)=C1",Отсутствует,extractor_error,Правка GT не нужна (GT прав),"Итог: Правка GT не нужна (GT прав) | Анализ: Ошибка экстрактора (GT прав).
+• Стр. 3, разд. 2.3 (текст): «...and 5-chloro-2-(4-benzyloxyphenyl)benzimidazoles (25) (Fig. 7) exhibited potent antibacterial activity with MIC = 3.12 µg/mL against S. aureus.»
+• Стр. 5, Fig. 7: структура 25 и SMILES в GT полностью верны."
+benzimidazole_antibiotics,test_audit,test,0929867329666220407094430,value,smiles / smiles_canonical,"Значение: Соединение 73 (E. coli, S. aureus — 2 строки)",CCCCCCN1C2=C(C=CC=C2)N=C1COC3=C4C=[N+](CCC4=CC5=C3OCC6=C5C=C7C(=C6)OCO7)[O-].[Cl-],CCCCCCn1c(COc2c(OC)ccc3cc4[n+](cc23)CCc2cc3c(cc2-4)OCO3)nc2ccccc21.[Cl-],gt_corrected,Принято (исправить GT),"Итог: Принят Вариант B по подписи Fig. 7 (исправлен невалидный N-оксид в GT). Примечание: в самой статье обнаружен циклический сдвиг 72/73/74 между Fig. 7 и текстом/Table 3; для бенчмарка экстракции оставлена привязка к Fig. 7, для QSAR/ML требуется перестановка по [65]–[67]."
+benzimidazole_antibiotics,test_audit,test,0929867329666220407094430,value,smiles / smiles_canonical,Значение: Соединение 69 (S. aureus — 1 строка),O=[N+]([O-])c1ccc2[nH]c(CNc3nncs3)nc2c1,O=[N+]([O-])c1ccc2[nH]c(CNc3nc4ccc(F)cc4s3)nc2c1,gt_corrected,Принято (исправить GT),"Итог: Принят Вариант B (6-фторбензотиазол-2-ил по Fig. 7, mol_69_71). Замещён ошибочный тиадиазольный SMILES из повреждённого прогона 26.11."
+benzimidazole_antibiotics,test_audit,test,0929867329666220407094430,value,smiles / smiles_canonical,Значение: Соединение 71 (S. aureus — 1 строка),Cc1cc(=O)n(CNc2nc3ccc([N+](=O)[O-])cc3[nH]2)[nH]1,CC1=NN(Cc2nc3cc([N+](=O)[O-])ccc3[nH]2)C(=O)C1,gt_corrected,Принято (исправить GT),"Итог: Принят Вариант B (прямая связь C2–CH2–N1 без -NH- по Fig. 7, mol_69_71; M=273.3 точно даёт 2.5/10/20 µM)."

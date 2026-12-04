@@ -23,5 +23,5 @@
 
 ## Аудиты GT и граница хранения
 
-- **Аудиты GT:** [`gt_audits/README.md`](gt_audits/README.md) — [`nanozymes.csv`](gt_audits/nanozymes.csv) (239 кейсов) и [`benzimidazole_antibiotics.csv`](gt_audits/benzimidazole_antibiotics.csv) (70 кейсов).
+- **Аудиты GT:** [`gt_audits/README.md`](gt_audits/README.md) — [`nanozymes.csv`](gt_audits/nanozymes.csv) (239 кейсов) и [`benzimidazole_antibiotics.csv`](gt_audits/benzimidazole_antibiotics.csv) (83 кейсов).
 - **Хранение ([`.gitignore`](../../.gitignore)):** в Git входят `README.md`, `gt_audits/`, `report.md`, `metrics.json`, `tracks/*.json`, `config_snapshot/` и `result/`; буфер `_runtime/`, `logs/` и `raw/` остаются локально.
