@@ -770,3 +770,154 @@ def test_residual_analysis_wraps_workers_in_tier_4a_context(tmp_path: Path):
     assert all(lm is lm_4a for lm in observed_lms.values())
 
 
+def test_residual_fn_column_analysis_runs_when_tp_present_and_no_mismatches(tmp_path: Path):
+    """Documents with tp_rows > 0, fn_rows > 0, and mismatch_pairs == 0 run PositiveColumnAnalysis on a bounded FN sample."""
+    rows = [
+        {
+            "pdf": "doc_fn_sample",
+            "compound_id": "5a",
+            "smiles": "c1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "10",
+            "target_units": "µg/mL",
+            "bacteria": "S. aureus",
+        },
+        {
+            "pdf": "doc_fn_sample",
+            "compound_id": "5a_ec",
+            "smiles": "c1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "15",
+            "target_units": "µg/mL",
+            "bacteria": "E. coli",
+        },
+        {
+            "pdf": "doc_fn_sample",
+            "compound_id": "5b",
+            "smiles": "Cc1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "20",
+            "target_units": "µg/mL",
+            "bacteria": "E. coli",
+        },
+        {
+            "pdf": "doc_fn_sample",
+            "compound_id": "5c",
+            "smiles": "CCc1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "40",
+            "target_units": "µg/mL",
+            "bacteria": "B. subtilis",
+        },
+        {
+            "pdf": "doc_fn_sample",
+            "compound_id": "5d",
+            "smiles": "CCCc1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "80",
+            "target_units": "µg/mL",
+            "bacteria": "P. aeruginosa",
+        },
+    ]
+    ctx = _setup_residual_context(
+        tmp_path,
+        rows,
+        {"doc_fn_sample": "Compounds 5a in Table 1; 5b, 5c, 5d in Section 2.3 prose."},
+        residual_max_fn_rows=8,
+        row_batch_size=5,
+    )
+    ctx.residual_fn_column_sample_size = 2
+
+    # Rows 1-2 (5a, 5a_ec) are TP; rows 3-5 (5b, 5c, 5d) are FN; 0 mismatch pairs; Recall = 2/5 = 0.40 >= 0.35
+    fake_extractor = MagicMock()
+    fake_extractor.forward.return_value = dspy.Prediction(
+        extracted_data={
+            "records": [
+                {
+                    "compound_id": "5a",
+                    "smiles": "c1ccccc1",
+                    "target_type": "MIC",
+                    "target_relation": "=",
+                    "target_value": "10",
+                    "target_units": "µg/mL",
+                    "bacteria": "S. aureus",
+                },
+                {
+                    "compound_id": "5a_ec",
+                    "smiles": "c1ccccc1",
+                    "target_type": "MIC",
+                    "target_relation": "=",
+                    "target_value": "15",
+                    "target_units": "µg/mL",
+                    "bacteria": "E. coli",
+                },
+            ]
+        }
+    )
+    ctx.re_client.create_validation_extractor.return_value = fake_extractor
+
+    pos_col_calls: list[pd.DataFrame] = []
+
+    def fake_predict(sig):
+        sig_name = getattr(sig, "__name__", str(sig))
+
+        def _invoke(**kwargs):
+            if sig_name == "ResidualPositiveRowAnalysis":
+                return MagicMock(
+                    analysis=PositiveRowsOutput(
+                        rows=[
+                            RowAnalysis(
+                                row_id="row_2",
+                                Row_Instantiation_Trigger_class="Single_Entity",
+                                Row_Instantiation_Trigger_description="Prose measurement",
+                                Entity_System_Role_class="Target",
+                                Entity_System_Role_description="Target",
+                                Entity_Filtration_Boundary_class="Exhaustive_Set",
+                                Entity_Filtration_Boundary_description="All",
+                            )
+                        ]
+                    )
+                )
+            if sig_name == "PositiveColumnAnalysis":
+                target_df = pd.read_csv(pd.io.common.StringIO(kwargs["target_gt_row"]))
+                pos_col_calls.append(target_df)
+                fields = [
+                    _field_analysis(str(r["row_id"]), "target_type", "MIC", "MIC")
+                    for _, r in target_df.iterrows()
+                ]
+                return MagicMock(analysis=PositiveColumnsOutput(fields=fields))
+            raise AssertionError(f"Unexpected signature: {sig_name}")
+
+        return _invoke
+
+    with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+        summary = run_residual_analysis(ctx)
+
+    assert summary.residual_doc_ids == ["doc_fn_sample"]
+    report = summary.doc_reports[0]
+    assert report.tp_rows == 2
+    assert report.fn_rows == 3
+    assert report.mismatch_pairs == 0
+    assert len(pos_col_calls) == 1
+    assert len(pos_col_calls[0]) == 2  # bounded by residual_fn_column_sample_size=2
+    assert "rows" in summary.affected_scopes
+    for col in ("compound_id", "smiles", "target_type", "target_relation", "target_value", "target_units", "bacteria"):
+        assert f"column:{col}" in summary.affected_scopes
+    for r_id in pos_col_calls[0]["row_id"].tolist():
+        assert ctx.artifacts.get_path("positive", "columns", f"doc_fn_sample_{r_id}.json").exists()
+
+    # Resume must load from cache cleanly even though analyzed_fn_row_ids (3) > fn_col_sample_size (2)
+    ctx.resume = True
+    ctx.artifacts.resume = True
+    pos_col_calls.clear()
+    with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+        resumed = run_residual_analysis(ctx)
+    assert resumed.residual_doc_ids == ["doc_fn_sample"]
+    assert pos_col_calls == []
+
+

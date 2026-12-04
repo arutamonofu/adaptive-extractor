@@ -490,12 +490,13 @@ def _cached_residual_artifacts_exist(
                 if not pos_col.exists() and not neg_col.exists():
                     return False
         elif report.analyzed_fn_row_ids:
-            for r_id in report.analyzed_fn_row_ids:
-                pos_col = context.artifacts.get_path(
+            if not any(
+                context.artifacts.get_path(
                     "positive", "columns", f"{norm_doc_id}_{r_id}.json", iteration=None
-                )
-                if not pos_col.exists():
-                    return False
+                ).exists()
+                for r_id in report.analyzed_fn_row_ids
+            ):
+                return False
 
     return True
 
@@ -1042,55 +1043,69 @@ def run_residual_analysis(
                     )
                     doc_scopes.add("rows")
 
-                    # Populate column analyses for missed FN rows only when no TP rows exist or column already has mismatches
+                    # Populate column analyses for missed FN rows:
+                    # - when no TP rows exist or mismatched columns exist, analyze sampled_fn_df
+                    #   (restricted to mismatched columns when tp_pairs is non-empty);
+                    # - when tp_pairs is non-empty and mismatched_col_names is empty, still analyze
+                    #   a bounded sample of FN rows across all populated columns.
                     mismatched_col_names = {
                         fname.lower().strip()
                         for p in mismatch_pairs
                         for fname in p.get("mismatched_fields", {}).keys()
                     }
+                    fn_col_sample_size = max(
+                        1,
+                        int(getattr(context, "residual_fn_column_sample_size", 2) or 2),
+                    )
                     if not tp_pairs or mismatched_col_names:
-                        non_empty_fn_indices: list[int] = []
-                        for pos_i in range(len(sampled_fn_df)):
-                            row_slice = sampled_fn_df.iloc[[pos_i]]
-                            pop_cols = [
-                                c
-                                for c in row_slice.columns
-                                if c != "row_id"
-                                and pd.notna(row_slice[c].values[0])
-                                and str(row_slice[c].values[0]).strip() != ""
-                                and (not tp_pairs or c.lower().strip() in mismatched_col_names)
-                            ]
-                            if pop_cols:
-                                non_empty_fn_indices.append(pos_i)
-                                for c in pop_cols:
-                                    doc_scopes.add(f"column:{c}")
+                        fn_col_df = sampled_fn_df
+                        restrict_to_mismatched = bool(tp_pairs)
+                    else:
+                        fn_col_df = sampled_fn_df.iloc[:fn_col_sample_size]
+                        restrict_to_mismatched = False
 
-                        for start_i in range(0, len(non_empty_fn_indices), batch_size):
-                            b_pos = non_empty_fn_indices[start_i : start_i + batch_size]
-                            batch_df = sampled_fn_df.iloc[b_pos]
-                            batch_row_ids = [str(r) for r in batch_df["row_id"].tolist()]
-                            logger.info(
-                                f"Calling PositiveColumnAnalysis for missed FN rows {norm_doc_id} {batch_row_ids}"
+                    non_empty_fn_indices: list[int] = []
+                    for pos_i in range(len(fn_col_df)):
+                        row_slice = fn_col_df.iloc[[pos_i]]
+                        pop_cols = [
+                            c
+                            for c in row_slice.columns
+                            if c != "row_id"
+                            and pd.notna(row_slice[c].values[0])
+                            and str(row_slice[c].values[0]).strip() != ""
+                            and (not restrict_to_mismatched or c.lower().strip() in mismatched_col_names)
+                        ]
+                        if pop_cols:
+                            non_empty_fn_indices.append(pos_i)
+                            for c in pop_cols:
+                                doc_scopes.add(f"column:{c}")
+
+                    for start_i in range(0, len(non_empty_fn_indices), batch_size):
+                        b_pos = non_empty_fn_indices[start_i : start_i + batch_size]
+                        batch_df = fn_col_df.iloc[b_pos]
+                        batch_row_ids = [str(r) for r in batch_df["row_id"].tolist()]
+                        logger.info(
+                            f"Calling PositiveColumnAnalysis for missed FN rows {norm_doc_id} {batch_row_ids}"
+                        )
+                        fn_col_resp = pos_col_pred(
+                            extraction_schema=context.schema,
+                            baseline_prompt=current_prompt,
+                            raw_text=raw_text,
+                            gt_table=gt_table_csv,
+                            target_gt_row=batch_df.to_csv(index=False),
+                        )
+                        partitioned = _partition_items_by_row(
+                            fn_col_resp.analysis.fields, batch_row_ids
+                        )
+                        for r_id in batch_row_ids:
+                            _save_merged_positive_columns(
+                                context,
+                                norm_doc_id,
+                                r_id,
+                                partitioned[r_id],
+                                overwrite_existing=(r_id not in written_pos_rows),
                             )
-                            fn_col_resp = pos_col_pred(
-                                extraction_schema=context.schema,
-                                baseline_prompt=current_prompt,
-                                raw_text=raw_text,
-                                gt_table=gt_table_csv,
-                                target_gt_row=batch_df.to_csv(index=False),
-                            )
-                            partitioned = _partition_items_by_row(
-                                fn_col_resp.analysis.fields, batch_row_ids
-                            )
-                            for r_id in batch_row_ids:
-                                _save_merged_positive_columns(
-                                    context,
-                                    norm_doc_id,
-                                    r_id,
-                                    partitioned[r_id],
-                                    overwrite_existing=(r_id not in written_pos_rows),
-                                )
-                                written_pos_rows.add(r_id)
+                            written_pos_rows.add(r_id)
 
             # B. False Positive Rows -> ResidualNegativeRowAnalysis
             if fp_pairs:

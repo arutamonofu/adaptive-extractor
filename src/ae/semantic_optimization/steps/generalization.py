@@ -22,12 +22,14 @@ from ae.semantic_optimization.models import (
     ConsolidatedRowsOutput,
     GeneralizedColumnsOutput,
     GeneralizedRowsOutput,
+    PromptContradictionAuditOutput,
     REConflict,
     ResidualDocReport,
     RuleAttribution,
 )
 from ae.semantic_optimization.signatures import (
     ColumnGeneralization,
+    PromptContradictionAudit,
     PromptHarmonization,
     RowGeneralization,
 )
@@ -849,8 +851,17 @@ def _compute_col_cache_key(
     field: str,
     pos_field_analyses: list,
     neg_field_candidates: list,
+    global_record_constraints: Optional[str] = None,
 ) -> str:
     """Compute deterministic cache key for columns/{field}.json generalization artifact."""
+    resolved_global_constraints = (
+        global_record_constraints
+        if global_record_constraints is not None
+        else (
+            context.rulings_store.format_rulings_for_prompt("rows", only_policy_rules=True)
+            or "None"
+        )
+    )
     return hashlib.sha256(
         json.dumps(
             {
@@ -860,6 +871,7 @@ def _compute_col_cache_key(
                 "pos_cols": pos_field_analyses,
                 "neg_cols": neg_field_candidates,
                 "expert_rulings": context.rulings_store.format_rulings_for_prompt(f"column:{field}"),
+                "global_record_constraints": resolved_global_constraints,
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -1014,6 +1026,10 @@ def run_generalization(
             pos_str = json.dumps(pos, ensure_ascii=False, indent=2)
             neg_str = json.dumps(neg, ensure_ascii=False, indent=2)
             expert_rulings = context.rulings_store.format_rulings_for_prompt(f"column:{f_name}")
+            curr_global_constraints = (
+                context.rulings_store.format_rulings_for_prompt("rows", only_policy_rules=True)
+                or "None"
+            )
 
             logger.info(f"Calling ColumnGeneralization LLM for field {f_name}")
             response = col_predictor(
@@ -1024,6 +1040,7 @@ def run_generalization(
                 negative_columns_analyses=neg_str,
                 consolidated_policy=pol,
                 expert_rulings=expert_rulings,
+                global_record_constraints=curr_global_constraints,
             )
             return response.generalization
 
@@ -1054,8 +1071,16 @@ def run_generalization(
                     f"Iter {iter_num}: Skipping carry-forward for '{scope_key}' because expert_rulings changed."
                 )
 
+        global_record_constraints = (
+            context.rulings_store.format_rulings_for_prompt("rows", only_policy_rules=True)
+            or "None"
+        )
         col_cache_key = _compute_col_cache_key(
-            context, field, pos_field_analyses, neg_field_candidates
+            context,
+            field,
+            pos_field_analyses,
+            neg_field_candidates,
+            global_record_constraints=global_record_constraints,
         )
         if carried_col_data is not None:
             col_data = context.artifacts.load_or_compute(
@@ -1488,7 +1513,7 @@ def run_generalization(
 
         if cc.Instructions.Column_Inclusion_Instructions:
             field_section += (
-                "Extract ONLY if satisfy:\n"
+                "Include:\n"
                 + "\n".join(f"- {inst}" for inst in cc.Instructions.Column_Inclusion_Instructions)
                 + "\n\n"
             )
@@ -1531,6 +1556,71 @@ def run_generalization(
         fields,
         changed_scopes=changed_scopes,
     )
+
+    if getattr(context, "harmonize_prompt", True):
+        try:
+            audit_cache_key = hashlib.sha256(
+                json.dumps(
+                    {
+                        "draft_prompt": draft_prompt,
+                        "expert_rulings": general_rulings or "None",
+                        "schema": context.schema,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            audit_path = context.artifacts.get_path(
+                "generalization", "", "prompt_contradiction_audit.json", iteration=iter_num
+            )
+
+            def _run_llm_audit():
+                auditor = dspy.Predict(PromptContradictionAudit)
+                audit_resp = auditor(
+                    extraction_schema=context.schema,
+                    expert_rulings=general_rulings or "None",
+                    draft_prompt=draft_prompt,
+                )
+                raw_audit = getattr(audit_resp, "audit", None)
+                if isinstance(raw_audit, PromptContradictionAuditOutput):
+                    return raw_audit
+                if raw_audit is not None:
+                    return PromptContradictionAuditOutput.model_validate(raw_audit)
+                return PromptContradictionAuditOutput()
+
+            audit_out = context.artifacts.load_or_compute(
+                audit_path,
+                _run_llm_audit,
+                PromptContradictionAuditOutput,
+                force_recompute=force_recompute,
+                cache_key=audit_cache_key,
+            )
+            fields_upper = {f.upper() for f in fields}
+            for item in getattr(audit_out, "contradictions", []) or []:
+                sec_a = _clean_header(str(getattr(item, "section_a", "") or ""))
+                sec_b = _clean_header(str(getattr(item, "section_b", "") or ""))
+                summary = str(getattr(item, "conflict_summary", "") or "").strip()
+                guidance = str(getattr(item, "resolution_guidance", "") or "").strip()
+                if not summary:
+                    continue
+                finding = f"CONFLICT [{sec_a or 'GENERAL'} vs {sec_b or 'GENERAL'}]: {summary}"
+                if guidance:
+                    finding += f" Guidance: {guidance}"
+                if finding not in contradictions:
+                    contradictions.append(finding)
+                for raw_sec in (sec_a, sec_b):
+                    if not raw_sec:
+                        continue
+                    if raw_sec in fields_upper or raw_sec in ("EXPERT RULINGS", "RECORD SELECTION"):
+                        contradiction_sections.add(raw_sec)
+                    else:
+                        for tok in re.findall(r"[A-Z0-9_]+", raw_sec):
+                            if tok in fields_upper:
+                                contradiction_sections.add(tok)
+        except Exception as exc:
+            logger.warning(
+                f"PromptContradictionAudit skipped or fell back to deterministic audit: {exc}"
+            )
 
     related_changed_fields = (
         _get_related_changed_fields(fields, changed_scopes)

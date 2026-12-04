@@ -252,6 +252,25 @@ class PromptHarmonizationOutput(BaseModel):
     )
 
 
+class PromptContradictionItem(BaseModel):
+    section_a: str = Field(
+        description="Header key of the first conflicting section (e.g., EXPERT RULINGS, RECORD SELECTION, or FIELD_NAME)"
+    )
+    section_b: str = Field(
+        description="Header key of the second conflicting section (e.g., BACTERIA, TARGET_TYPE)"
+    )
+    conflict_summary: str = Field(
+        description="Concise explanation of the contradiction between the two sections"
+    )
+    resolution_guidance: str = Field(
+        description="Concrete harmonization guidance (e.g., scope separation or specificity precedence)"
+    )
+
+
+class PromptContradictionAuditOutput(BaseModel):
+    contradictions: list[PromptContradictionItem] = Field(default_factory=list)
+
+
 # --- Phase 5: Schema Constraint Inference ---
 
 class FieldConstraintProposal(BaseModel):

@@ -6,6 +6,7 @@ from ae.semantic_optimization.models import (
     ConsolidatedColumnsOutput,
     NegativeColumnsOutput,
     GeneralizedColumnsOutput,
+    PromptContradictionAuditOutput,
     PromptHarmonizationOutput,
 )
 
@@ -315,7 +316,7 @@ Refine and augment the user's baseline prompt while detecting Ground Truth error
 1. Synthesize `Semantic_Core_generalized`, `Analytical_and_Binding_Policy`, and imperative `Column_Inclusion_Instructions`, `Column_Exclusion_Instructions`, and `Transformation_Instructions`.
 2. Honor all human expert rulings as immutable hard constraints.
 3. REFINE & AUGMENT BASELINE PROMPT: Preserve non-conflicting field instructions from `baseline_prompt`. Never drop or contradict conditional/multi-step derivation mechanisms from `baseline_prompt` (such as assembling a field value from a shared template/scaffold and separate modifiers/substituents, unpacking relevant visual diagrams/tables, or invoking declared schema tools) solely because a small training batch did not contain those edge cases or showed canonicalized surface variations. Rules that preserve the raw or canonicalized format of structured records from VLM/table blocks must NOT block cross-checking and correcting obvious OCR/VLM recognition defects against explicit prose, nomenclature, or other sections/tables in the same document (only arbitrary manual rewriting or altering valid representations is prohibited).
-4. BASELINE CONFLICT DETECTION: If empirical Ground Truth values/transformations contradict an explicit instruction in `baseline_prompt` (e.g., `baseline_prompt` specifies one unit, condition, or derivation rule while GT follows another), flag it in `Conflicts` with `conflict_type: "BASELINE_POLICY_CONFLICT"` and provide options for `OVERRIDE_BASELINE` (adopt GT behavior) and `KEEP_BASELINE` (preserve baseline prompt instruction).
+4. BASELINE CONFLICT DETECTION: If empirical Ground Truth values/transformations contradict an explicit instruction in `baseline_prompt` (e.g., `baseline_prompt` specifies one unit, condition, or derivation rule while GT follows another), flag it in `Conflicts` with `conflict_type: "BASELINE_POLICY_CONFLICT"` and provide options for `OVERRIDE_BASELINE` (adopt GT behavior) and `KEEP_BASELINE` (preserve baseline prompt instruction). Do NOT raise a BASELINE_POLICY_CONFLICT for topics already resolved in expert_rulings, or merely because expert_rulings or schema tool declarations specify a concrete runtime tool/mechanism that baseline_prompt leaves unspecified.
 5. If a negative candidate reveals that the Ground Truth cell has an error, typo, or extracted an invalid parameter (e.g. characterization optimum instead of experimental measurement), flag it as a `SUSPECTED_GT_ERROR` conflict.
 6. If a value discrepancy appears caused by an OCR or VLM recognition defect in the ingested .md document, flag it as `TEXT_VS_GT_MISMATCH` or `SUSPECTED_INGESTION_DEFECT` so the user can patch .md or unpack visuals.
 7. Formulate general semantic principles first, placing specific terms/compounds from training texts in parentheses as examples `(e.g., ...)` to prevent overfitting.
@@ -323,6 +324,9 @@ Refine and augment the user's baseline prompt while detecting Ground Truth error
 9. Write every instruction in the imperative mood (e.g., "Extract ...", "Exclude ...", "Convert ...").
 10. Order `options` in each conflict in descending order of recommendation so the most strongly recommended resolution option is always placed first (`options[0]`).
 11. Write all text strictly in English; never include CJK or other foreign-script characters.
+12. EVIDENCE-GROUNDED EXCLUSIONS: Never add prohibitions or exclusions to `Column_Exclusion_Instructions` unless they are explicitly supported by `negative_columns_analyses`, `baseline_prompt`, or `expert_rulings`. Never invent ungrounded exclusions when no negative candidates support them.
+13. MODALITY NEUTRALITY: Never narrow allowed source locations or document modalities (such as restricting extraction to tables only or excluding narrative prose, captions, or figures) merely because observed training examples came from one layout, unless `baseline_prompt`, `expert_rulings`, or `global_record_constraints` explicitly require it.
+14. FORMAT PRECEDENCE VS SOURCE EXCLUSION: Express format-priority or tie-breaking rules for records originating from a specific source as conditional rules inside `Transformation_Instructions`, never as a global source exclusion in `Column_Exclusion_Instructions`.
 </execution_constraints>
 
 <synthesis_directives>
@@ -344,6 +348,7 @@ Refine and augment the user's baseline prompt while detecting Ground Truth error
 4. Schema (.yaml).
 5. Consolidated column policy (.json).
 6. Expert rulings (.txt).
+7. Global record-selection constraints (.txt).
 </input_data>
 
 <output_contract>
@@ -404,8 +409,33 @@ Return response strictly matching the JSON structure below.
     negative_columns_analyses: str = dspy.InputField(desc="JSON array of negative column analyses for a specific field across documents")
     consolidated_policy: str = dspy.InputField(desc="Consolidated column semantic core and policy (.json)")
     expert_rulings: str = dspy.InputField(desc="Authoritative human expert rulings and constraints (.txt)")
+    global_record_constraints: str = dspy.InputField(
+        desc="Read-only global record-selection expert rulings that column rules must not contradict (.txt)"
+    )
 
     generalization: GeneralizedColumnsOutput = dspy.OutputField(desc="Generalized column instructions result")
+
+
+class PromptContradictionAudit(dspy.Signature):
+    """<mission>
+Perform a domain-neutral semantic audit of `draft_prompt` against `extraction_schema` and `expert_rulings` BEFORE prompt harmonization and section locking.
+Identify every cross-section contradiction between `EXPERT RULINGS`, `RECORD SELECTION`, and individual field sections so conflicting sections can be unlocked and harmonized.
+</mission>
+
+<execution_constraints>
+1. Scan `EXPERT RULINGS`, `RECORD SELECTION`, and every field section in `draft_prompt` for:
+   - conflicts between general format-preservation rules (e.g., preserving raw source form without normalization) and local footnote/superscript/caption/legend resolution rules;
+   - conflicts between `RECORD SELECTION` inclusion/scope criteria and individual field inclusion/exclusion rules (including modality or source restrictions that block records permitted by `RECORD SELECTION` or `EXPERT RULINGS`);
+   - source-local format precedence rules phrased as global source exclusions, or field rules that contradict declared schema/tool workflows.
+2. Populate `section_a` and `section_b` using the exact uppercase section header keys from `draft_prompt` (e.g., `EXPERT RULINGS`, `RECORD SELECTION`, or the uppercase `FIELD_NAME`).
+3. Return an empty `contradictions` list if no genuine cross-section contradictions exist. Do not invent speculative conflicts. Specifically, NEVER flag (a) explicit schema or baseline default-value rules (e.g., assigning a default operator or sentinel when omitted in the source), (b) a field-scoped format-preservation ruling against a different, unrelated field, or (c) stripping extraction markup (such as HTML tags, HTML entities, or markdown styling) as contradicting format-preservation rules.
+4. Keep summaries and resolution guidance domain-neutral, concise, and written strictly in English.
+</execution_constraints>"""
+    extraction_schema: str = dspy.InputField(desc="Schema definition (.yaml)")
+    expert_rulings: str = dspy.InputField(desc="Authoritative human expert rulings (.txt)")
+    draft_prompt: str = dspy.InputField(desc="Draft assembled prompt containing all synthesized row and column rules")
+
+    audit: PromptContradictionAuditOutput = dspy.OutputField(desc="Detected cross-section prompt contradictions")
 
 
 class PromptHarmonization(dspy.Signature):
@@ -418,12 +448,13 @@ Detect and resolve cross-section contradictions FIRST, then preserve unaffected 
 1. CONTRADICTION-FIRST SCAN (STEP 1): Before editing or deduplicating text, inspect any `[CONTRADICTION-FIRST AUDIT]` findings and scan all sections (`EXPERT RULINGS`, `RECORD SELECTION`, and each `FIELD` section) for:
    - conflicts between general surface-form preservation rules (e.g., `expert_rulings` stating "no normalization" or "preserve source form") and local resolution rules (e.g., resolving table `footnote`, `superscript`, `caption`, or `legend` mappings);
    - conflicts between `RECORD SELECTION` and individual field inclusion/exclusion rules;
-   - conflicts between `baseline_prompt` tool/assembly mechanisms and field transformation rules.
+   - conflicts between `baseline_prompt` tool/assembly mechanisms and field transformation rules;
+   - modality/source priority conflicts: a local format preference or binding precedence within one modality (e.g., tables, figures, schemes, or charts) applies ONLY to records originating from that source and must NOT block extracting standalone records from other modalities permitted by `RECORD SELECTION` or `EXPERT RULINGS`.
    Apply specificity precedence: a local `footnote`, `superscript`, `caption`, or `legend` mapping explicitly defining an abbreviated header or code takes precedence over any general rule to preserve the raw form of standalone terms; otherwise preserve the source format. Explicitly separate the scopes of conflicting rules and document every resolved contradiction in `harmonization_notes`.
 2. SECTIONAL ISOLATION & MINIMAL-DIFF PRESERVATION (STEP 2): Preserve the plain-text section structure separated by `---` (Preamble, Expert Rulings if present, RECORD SELECTION, each FIELD section in uppercase, and REASONING STYLE only if already present in `draft_prompt`). Keep each section self-contained and do NOT alter, dilute, or reword rules in unaffected/locked column sections that have no cross-section contradiction.
 3. CROSS-COLUMN ALIGNMENT: Ensure dependent fields (e.g. a measurement value and its unit/relation, or an entity ID and its structure) explicitly reference each other consistently without mutating unrelated columns.
 4. BASELINE PRESERVATION: Integrate the domain persona, scope, and non-conflicting extraction guidelines from `baseline_prompt` into the appropriate sections of the prompt, explicitly retaining conditional assembly/derivation workflows (e.g., combining templates/scaffolds with separate modifiers or identifiers across figures/tables), visual-inspection directives, and usage rules for any tools declared in `extraction_schema`, while stripping external wrapper syntax (e.g., XML tags, code assignments, or raw JSON schema dumps) or conflicting output-format examples.
-5. Do NOT dilute or delete specific Inclusion, Exclusion, or Transformation rules discovered for individual columns; only deduplicate verbatim redundancy and harmonize terminology where needed.
+5. Do NOT dilute, make conditional, or delete explicit schema/baseline default-value rules (e.g., default relation operator or missing-value sentinel) or specific Inclusion, Exclusion, or Transformation rules discovered for individual columns; only deduplicate verbatim redundancy and harmonize genuine contradictions.
 6. GENERALIZE MECHANISMS: When rules mention resolving abbreviations or labels via table footnotes, superscripts, legends, or captions, keep the mechanism general (any footnote/superscript/index marker) rather than overfitting to one marker style.
 7. Write the final harmonized prompt strictly in clean English; strip any accidental CJK or other foreign-script characters.
 </execution_constraints>"""

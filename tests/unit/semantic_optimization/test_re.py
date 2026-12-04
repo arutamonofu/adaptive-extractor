@@ -701,7 +701,7 @@ def test_select_representative_rows_stratified_sampling():
 def test_generalization_unsectioned_baseline_uses_neutral_preamble_and_delegates_to_harmonizer(
     temp_dir: Path, mock_lm
 ):
-    from ae.semantic_optimization.models import PromptHarmonizationOutput
+    from ae.semantic_optimization.models import PromptContradictionAuditOutput, PromptHarmonizationOutput
     from ae.semantic_optimization.steps.generalization import run_generalization
 
     gt_path = temp_dir / "gt.csv"
@@ -1134,7 +1134,7 @@ def test_are_field_values_equivalent_and_negative_candidate_filtering():
 
 def test_generalization_carry_forward_and_resume_prompt_cache(temp_dir: Path, mock_lm):
     """Unchanged scopes carry forward from iter_{k-1} without LLM calls, and resume reuses cached candidate_prompt.txt."""
-    from ae.semantic_optimization.models import PromptHarmonizationOutput
+    from ae.semantic_optimization.models import PromptContradictionAuditOutput, PromptHarmonizationOutput
     from ae.semantic_optimization.steps.generalization import run_generalization
 
     gt_path = temp_dir / "gt.csv"
@@ -1212,6 +1212,10 @@ def test_generalization_carry_forward_and_resume_prompt_cache(temp_dir: Path, mo
                         Instructions=ColumnInstructions(Column_Inclusion_Instructions=["Keep updated B"]),
                     )
                 )
+            if name == "PromptContradictionAudit":
+                return MagicMock(
+                    audit=PromptContradictionAuditOutput(contradictions=[])
+                )
             if name == "PromptHarmonization":
                 return MagicMock(
                     harmonization=PromptHarmonizationOutput(
@@ -1225,8 +1229,12 @@ def test_generalization_carry_forward_and_resume_prompt_cache(temp_dir: Path, mo
     with patch("ae.semantic_optimization.steps.generalization.dspy.Predict", side_effect=fake_predict):
         run_generalization(ctx, changed_scopes={"column:field_b"})
 
-    # Only column:field_b and PromptHarmonization should have invoked LLM; rows & field_a carried forward!
-    assert called_sigs == ["ColumnGeneralization:field_b", "PromptHarmonization:"]
+    # Only column:field_b, PromptContradictionAudit, and PromptHarmonization should have invoked LLM; rows & field_a carried forward!
+    assert called_sigs == [
+        "ColumnGeneralization:field_b",
+        "PromptContradictionAudit:",
+        "PromptHarmonization:",
+    ]
     iter2_gen = ctx.artifacts.get_phase_dir("generalization", iteration=2)
     assert "Iter 1 row trigger" in (iter2_gen / "rows.json").read_text(encoding="utf-8")
     assert "Iter 1 field_a" in (iter2_gen / "columns" / "field_a.json").read_text(encoding="utf-8")
@@ -1279,6 +1287,10 @@ def test_generalization_carry_forward_and_resume_prompt_cache(temp_dir: Path, mo
                         Semantic_Core_generalized=f"Iter 3 {kwargs.get('field_name')}",
                         Instructions=ColumnInstructions(Column_Inclusion_Instructions=["Updated rule"]),
                     )
+                )
+            if name == "PromptContradictionAudit":
+                return MagicMock(
+                    audit=PromptContradictionAuditOutput(contradictions=[])
                 )
             if name == "PromptHarmonization":
                 return MagicMock(
@@ -1563,6 +1575,7 @@ def test_re_signatures_and_visual_prep_are_domain_clean_and_harmonized():
         ColumnGeneralization,
         NegativeColumnAnalysis,
         PositiveColumnAnalysis,
+        PromptContradictionAudit,
         PromptHarmonization,
     )
     from ae.semantic_optimization.signatures.residual import ResidualNegativeRowAnalysis
@@ -1582,6 +1595,7 @@ def test_re_signatures_and_visual_prep_are_domain_clean_and_harmonized():
         ColumnConsolidation.__doc__ or "",
         NegativeColumnAnalysis.__doc__ or "",
         ColumnGeneralization.__doc__ or "",
+        PromptContradictionAudit.__doc__ or "",
         PromptHarmonization.__doc__ or "",
         RowConsolidation.__doc__ or "",
         NegativeRowAnalysis.__doc__ or "",
@@ -2054,7 +2068,7 @@ def test_visual_prep_prefers_tier_4a_and_validation_chat_model(temp_dir):
 
 def test_coupled_fields_not_locked_when_related_scope_changes(temp_dir: Path, mock_lm):
     """When target_value is in changed_scopes, related target_units/target_relation are not locked."""
-    from ae.semantic_optimization.models import PromptHarmonizationOutput
+    from ae.semantic_optimization.models import PromptContradictionAuditOutput, PromptHarmonizationOutput
     from ae.semantic_optimization.steps.generalization import run_generalization
 
     gt_path = temp_dir / "gt.csv"
@@ -2218,6 +2232,239 @@ def test_visual_prep_retries_with_backoff_and_logs_error_on_exhaustion(temp_dir,
     assert mock_bound.invoke.call_count == 3
     assert [c.args[0] for c in mock_sleep.call_args_list] == [1.0, 2.0]
     assert any("Contrastive visual preparation failed" in r.message for r in caplog.records)
+
+
+def test_column_generalization_global_record_constraints_include_header_and_audit_unlocks_sections(
+    temp_dir: Path, mock_lm
+):
+    """ColumnGeneralization receives global_record_constraints, prompt uses Include:, and PromptContradictionAudit unlocks conflicting sections (with fallback)."""
+    from ae.semantic_optimization.models import (
+        ExpertRuling,
+        PromptContradictionAuditOutput,
+        PromptContradictionItem,
+        PromptHarmonizationOutput,
+    )
+    from ae.semantic_optimization.steps.generalization import (
+        _scope_rulings_hash,
+        run_generalization,
+    )
+
+    gt_path = temp_dir / "gt.csv"
+    pd.DataFrame(
+        {
+            "pdf": ["doc1", "doc2"],
+            "target_type": ["MIC", "MIC"],
+            "bacteria": ["S. aureus", "E. coli"],
+        }
+    ).to_csv(gt_path, index=False)
+
+    baseline_path = temp_dir / "baseline.txt"
+    baseline_path.write_text("Base prompt", encoding="utf-8")
+
+    schema_path = temp_dir / "schema.yaml"
+    schema_path.write_text(
+        "name: test\nfields:\n  target_type:\n    type: str\n  bacteria:\n    type: str\n"
+        "compare_fields:\n  - target_type\n  - bacteria\n",
+        encoding="utf-8",
+    )
+    ingest_dir = temp_dir / "ingest"
+    ingest_dir.mkdir(parents=True, exist_ok=True)
+    gen_prompt_path = temp_dir / "generated_prompt.txt"
+
+    ctx = RunContext(
+        task_name="test",
+        doc_ids=["doc1", "doc2"],
+        gt_path=gt_path,
+        ingestion_dir=ingest_dir,
+        baseline_prompt_path=baseline_path,
+        schema_path=schema_path,
+        teacher_lm=mock_lm,
+        artifacts_dir=temp_dir / "artifacts",
+        generated_prompt_path=gen_prompt_path,
+        generated_schema_path=temp_dir / "generated_schema.yaml",
+        interactive=False,
+        harmonize_prompt=True,
+        infer_schema_constraints=False,
+    )
+
+    # Verify rows policy ruling is passed as global_record_constraints without polluting column _scope_rulings_hash
+    col_hash_before = _scope_rulings_hash(ctx, "column:target_type")
+    ctx.rulings_store.add_ruling(
+        ExpertRuling(
+            conflict_id="r_rows_policy",
+            scope="rows",
+            conflict_type="BASELINE_POLICY_CONFLICT",
+            action_type="OVERRIDE_BASELINE",
+            decision_text="Extract measurements from both tables and narrative prose.",
+            document_id="doc1",
+            row_id="row_1",
+        )
+    )
+    assert _scope_rulings_hash(ctx, "column:target_type") == col_hash_before
+
+    # Seed iter_1 so iter_2 exercises locked_sections + PromptContradictionAudit unlocking
+    iter1_gen = ctx.artifacts.get_phase_dir("generalization", iteration=1)
+    (iter1_gen / "columns").mkdir(parents=True, exist_ok=True)
+    (iter1_gen / "rows.json").write_text(
+        GeneralizedRowsOutput(
+            Row_Instantiation_Trigger_generalized="One row per measurement",
+            Instructions=RowInstructions(Row_Inclusion_Instructions=["Include table and prose records."]),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    (iter1_gen / "columns" / "target_type.json").write_text(
+        GeneralizedColumnsOutput(
+            Semantic_Core_generalized="Assay type",
+            Instructions=ColumnInstructions(
+                Column_Inclusion_Instructions=["Extract assay type."],
+                Column_Exclusion_Instructions=["Exclude narrative prose."],
+            ),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    (iter1_gen / "columns" / "bacteria.json").write_text(
+        GeneralizedColumnsOutput(
+            Semantic_Core_generalized="Organism",
+            Instructions=ColumnInstructions(Column_Inclusion_Instructions=["Extract organism name."]),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    (iter1_gen / "candidate_prompt.txt").write_text(
+        "Preamble\n\n---\n\nRECORD SELECTION\n\nInclude ONLY records satisfying:\n- Include table and prose records.\n\n---\n\n"
+        "TARGET_TYPE\n\nInclude:\n- Extract assay type.\n\nDO NOT extract:\n- Exclude narrative prose.\n\n---\n\n"
+        "BACTERIA\n\nInclude:\n- Extract organism name.\n",
+        encoding="utf-8",
+    )
+
+    # Force column:bacteria recompute so ColumnGeneralization runs and we inspect its inputs
+    ctx.current_iteration = 2
+    captured_col_kwargs: dict[str, dict] = {}
+    captured_harm_kwargs: dict[str, str] = {}
+
+    def fake_predict(sig):
+        name = getattr(sig, "__name__", str(sig))
+
+        def _call(**kwargs):
+            if name == "RowGeneralization":
+                return MagicMock(
+                    generalization=GeneralizedRowsOutput(
+                        Row_Instantiation_Trigger_generalized="One row per measurement",
+                        Instructions=RowInstructions(
+                            Row_Inclusion_Instructions=["Include table and prose records."]
+                        ),
+                    )
+                )
+            if name == "ColumnGeneralization":
+                captured_col_kwargs[kwargs["field_name"]] = kwargs
+                return MagicMock(
+                    generalization=GeneralizedColumnsOutput(
+                        Semantic_Core_generalized="Organism updated",
+                        Instructions=ColumnInstructions(
+                            Column_Inclusion_Instructions=["Extract organism name."]
+                        ),
+                    )
+                )
+            if name == "PromptContradictionAudit":
+                return MagicMock(
+                    audit=PromptContradictionAuditOutput(
+                        contradictions=[
+                            PromptContradictionItem(
+                                section_a="RECORD SELECTION",
+                                section_b="target_type",
+                                conflict_summary="TARGET_TYPE excludes narrative prose allowed by RECORD SELECTION.",
+                                resolution_guidance="Remove global prose exclusion from TARGET_TYPE.",
+                            )
+                        ]
+                    )
+                )
+            if name == "PromptHarmonization":
+                captured_harm_kwargs.update(kwargs)
+                return MagicMock(
+                    harmonization=PromptHarmonizationOutput(
+                        harmonized_prompt=(
+                            "Preamble\n\n---\n\nRECORD SELECTION\n\nInclude ONLY records satisfying:\n"
+                            "- Include table and prose records.\n\n---\n\n"
+                            "TARGET_TYPE\n\nInclude:\n- Extract assay type from tables and prose.\n\n---\n\n"
+                            "BACTERIA\n\nInclude:\n- Mutated bacteria.\n"
+                        ),
+                        harmonization_notes=["Unlocked and harmonized TARGET_TYPE"],
+                    )
+                )
+            raise AssertionError(f"Unexpected call: {name}")
+
+        return _call
+
+    # changed_scopes only touches column:bacteria; TARGET_TYPE would be locked unless PromptContradictionAudit unlocks it!
+    with patch("ae.semantic_optimization.steps.generalization.dspy.Predict", side_effect=fake_predict):
+        run_generalization(ctx, changed_scopes={"column:bacteria"})
+
+    assert "bacteria" in captured_col_kwargs
+    assert "Extract measurements from both tables and narrative prose." in captured_col_kwargs["bacteria"][
+        "global_record_constraints"
+    ]
+    assert "Include:\n- Extract organism name." in captured_harm_kwargs["draft_prompt"]
+    assert "Extract ONLY if satisfy:" not in captured_harm_kwargs["draft_prompt"]
+    assert "[CONTRADICTION-FIRST AUDIT" in captured_harm_kwargs["expert_rulings"]
+    assert "TARGET_TYPE excludes narrative prose" in captured_harm_kwargs["expert_rulings"]
+    # TARGET_TYPE must NOT be in LOCKED UNCHANGED SECTIONS because PromptContradictionAudit unlocked it!
+    assert "LOCKED UNCHANGED SECTIONS" not in captured_harm_kwargs["expert_rulings"]
+
+    out_prompt = gen_prompt_path.read_text(encoding="utf-8")
+    assert "Extract assay type from tables and prose." in out_prompt
+    assert "Exclude narrative prose." not in out_prompt
+
+    # Fallback branch: if PromptContradictionAudit raises, run_generalization falls back cleanly to deterministic audit
+    captured_harm_kwargs.clear()
+    ctx.current_iteration = 2
+    ctx.resume = False
+    ctx.artifacts.resume = False
+
+    def fake_predict_fallback(sig):
+        name = getattr(sig, "__name__", str(sig))
+
+        def _call(**kwargs):
+            if name == "RowGeneralization":
+                return MagicMock(
+                    generalization=GeneralizedRowsOutput(
+                        Row_Instantiation_Trigger_generalized="One row per measurement",
+                        Instructions=RowInstructions(
+                            Row_Inclusion_Instructions=["Include table and prose records."]
+                        ),
+                    )
+                )
+            if name == "ColumnGeneralization":
+                return MagicMock(
+                    generalization=GeneralizedColumnsOutput(
+                        Semantic_Core_generalized="Organism fallback",
+                        Instructions=ColumnInstructions(
+                            Column_Inclusion_Instructions=["Extract organism name."]
+                        ),
+                    )
+                )
+            if name == "PromptContradictionAudit":
+                raise RuntimeError("Audit LLM unavailable")
+            if name == "PromptHarmonization":
+                captured_harm_kwargs.update(kwargs)
+                return MagicMock(
+                    harmonization=PromptHarmonizationOutput(
+                        harmonized_prompt=kwargs["draft_prompt"],
+                        harmonization_notes=["fallback ok"],
+                    )
+                )
+            raise AssertionError(f"Unexpected call: {name}")
+
+        return _call
+
+    with patch(
+        "ae.semantic_optimization.steps.generalization.dspy.Predict",
+        side_effect=fake_predict_fallback,
+    ):
+        run_generalization(ctx, changed_scopes={"column:bacteria"})
+
+    # Without LLM audit unlocking TARGET_TYPE, TARGET_TYPE stays locked while BACTERIA is unlocked
+    assert "Sections unchanged since iter_1: TARGET_TYPE" in captured_harm_kwargs["expert_rulings"]
+    assert "Include:\n- Extract organism name." in gen_prompt_path.read_text(encoding="utf-8")
+    assert "Extract ONLY if satisfy:" not in gen_prompt_path.read_text(encoding="utf-8")
 
 
 

@@ -12,6 +12,7 @@ from .columns import (
     ColumnConsolidation,
     NegativeColumnAnalysis,
     ColumnGeneralization,
+    PromptContradictionAudit,
     PromptHarmonization,
 )
 from .schema import SchemaConstraintInference
@@ -30,6 +31,7 @@ __all__ = [
     "NegativeColumnAnalysis",
     "RowGeneralization",
     "ColumnGeneralization",
+    "PromptContradictionAudit",
     "PromptHarmonization",
     "SchemaConstraintInference",
     "ResidualPositiveRowAnalysis",
