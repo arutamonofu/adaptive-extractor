@@ -959,3 +959,24 @@ compute_validators:
             assert parsed.value == pytest.approx(expected)
             assert validate_numeric_quantity(expr).valid is True
         assert compare_numeric_quantity_values("1.5 × 10^⁻³", "0.0015") == (True, None)
+
+    def test_labeled_relation_and_negative_lgk_quantities(self):
+        from ae.core.schema.quantity_validators import (
+            parse_numeric_quantity,
+            validate_numeric_quantity,
+        )
+
+        for expr, expected_rel, expected_val in (
+            ("lgK = -1.5", "=", -1.5),
+            ("lg K = −1.5", "=", -1.5),
+            ("pKa < 4.5", "<", 4.5),
+        ):
+            parsed, err = parse_numeric_quantity(expr)
+            assert err is None and parsed is not None
+            assert parsed.relation == expected_rel
+            assert parsed.value == pytest.approx(expected_val)
+            assert validate_numeric_quantity(expr).valid is True
+
+        assert validate_numeric_quantity("lgK = abc").valid is False
+        assert validate_numeric_quantity("lgK = -1.5", allow_inequality=True).valid is True
+        assert validate_numeric_quantity("lgK < -1.5", allow_inequality=False).valid is False

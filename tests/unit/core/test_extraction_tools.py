@@ -494,3 +494,36 @@ class TestMarkushChemistryTool:
         finally:
             chemistry._IUPAC_CACHE.clear()
             chemistry._IUPAC_NEGATIVE_CACHE.clear()
+
+    def test_resolve_iupac_batch_lru_eviction_bounds_positive_and_negative_caches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import sys
+        import types
+        from collections import OrderedDict
+
+        from ae.core.schema.domain_tools import chemistry
+
+        calls: list[list[str]] = []
+
+        def _fake_py2opsin(names, tmp_fpath=None):
+            calls.append(list(names))
+            # Non-SMILES tokens exercise negative cache path even with RDKit installed
+            return [f"NOT_SMILES_{n}" for n in names]
+
+        monkeypatch.setattr(
+            "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+        )
+        monkeypatch.setitem(
+            sys.modules, "py2opsin", types.SimpleNamespace(py2opsin=_fake_py2opsin)
+        )
+        monkeypatch.setattr(chemistry, "_IUPAC_CACHE_MAX_SIZE", 2)
+        monkeypatch.setattr(chemistry, "_IUPAC_CACHE", OrderedDict())
+        monkeypatch.setattr(chemistry, "_IUPAC_NEGATIVE_CACHE", OrderedDict())
+
+        chemistry.resolve_iupac_batch(["item_a"])
+        chemistry.resolve_iupac_batch(["item_b"])
+        chemistry.resolve_iupac_batch(["item_c"])
+        assert len(calls) == 3
+        chemistry.resolve_iupac_batch(["item_a"])
+        assert len(calls) == 4

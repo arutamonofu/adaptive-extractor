@@ -82,6 +82,46 @@ class Settings(BaseSettings):
         description="Configuration directory path used to load these settings",
     )
     _base_paths: Optional[PathsConfig] = PrivateAttr(default=None)
+    _profile_from_schema: bool = PrivateAttr(default=False)
+
+    def _sync_visual_domain_profile_from_schema(self) -> None:
+        """Propagate visual_domain_profile from paths.schema_file to ingestion."""
+        if self.ingestion is None or self.paths is None:
+            return
+        if (
+            self.ingestion.visual_domain_profile is not None
+            and not self._profile_from_schema
+        ):
+            return
+
+        schema_file = self.paths.schema_file
+        raw_profile: Any = None
+        if schema_file is not None and Path(schema_file).is_file():
+            try:
+                import yaml
+
+                loaded = yaml.safe_load(
+                    Path(schema_file).read_text(encoding="utf-8")
+                )
+                if isinstance(loaded, dict):
+                    raw_profile = loaded.get("visual_domain_profile")
+            except Exception as exc:
+                logger.warning(
+                    "Could not read visual_domain_profile from %s: %s",
+                    schema_file,
+                    exc,
+                )
+
+        if raw_profile is not None:
+            from ae.core.schema.config import resolve_visual_domain_profile
+
+            self.ingestion.visual_domain_profile = resolve_visual_domain_profile(
+                raw_profile
+            )
+            self._profile_from_schema = True
+        elif self._profile_from_schema:
+            self.ingestion.visual_domain_profile = None
+            self._profile_from_schema = False
 
     @model_validator(mode="after")
     def sync_settings(self) -> "Settings":
@@ -91,12 +131,14 @@ class Settings(BaseSettings):
 
         if self.paths and (self.paths.dataset is not None or self.paths.dataset_root is not None):
             self.apply_dataset()
-        elif (
-            self.ingestion
-            and self.paths
-            and getattr(self.ingestion, "ingestion_dir", None) is None
-        ):
-            self.ingestion.ingestion_dir = self.paths.ingestion_dir
+        else:
+            if (
+                self.ingestion
+                and self.paths
+                and getattr(self.ingestion, "ingestion_dir", None) is None
+            ):
+                self.ingestion.ingestion_dir = self.paths.ingestion_dir
+            self._sync_visual_domain_profile_from_schema()
 
         # Sync llm between root and syntactic_optimization.llm for backward compatibility
         if self.syntactic_optimization and getattr(self.syntactic_optimization, "llm", None) is not None:
@@ -138,11 +180,13 @@ class Settings(BaseSettings):
                 base_dir=base_dir,
             )
         if resolved.dataset is None and resolved.dataset_root is None:
+            self._sync_visual_domain_profile_from_schema()
             return self
 
         self.paths = resolved
         if self.ingestion is not None:
             self.ingestion.ingestion_dir = resolved.ingestion_dir
+        self._sync_visual_domain_profile_from_schema()
         if (
             self.semantic_optimization is not None
             and self.semantic_optimization.execution is not None

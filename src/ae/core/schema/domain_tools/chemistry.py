@@ -662,6 +662,7 @@ def resolve_iupac_batch(
     name_to_key = {name: _normalize_iupac_cache_key(name) for _, name in entries}
     keys_and_names = [(key, key) for key in dict.fromkeys(name_to_key.values())]
     effective_timeout = _OPSIN_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    effective_neg_max = min(_IUPAC_NEGATIVE_CACHE_MAX_SIZE, _IUPAC_CACHE_MAX_SIZE)
 
     batch_res = opsin_runner.resolve_names_via_py2opsin(
         keys_and_names,
@@ -669,7 +670,7 @@ def resolve_iupac_batch(
         cache_lock=_OPSIN_LOCK,
         max_cache_size=_IUPAC_CACHE_MAX_SIZE,
         negative_cache=_IUPAC_NEGATIVE_CACHE,
-        max_negative_cache_size=_IUPAC_NEGATIVE_CACHE_MAX_SIZE,
+        max_negative_cache_size=effective_neg_max,
         cache_none_on_miss=False,
         timeout_s=effective_timeout,
         semaphore=_OPSIN_SEMAPHORE,

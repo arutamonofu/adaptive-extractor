@@ -694,3 +694,27 @@ class TestDynamicModelValidation:
         assert any("visual_domain_profile" in e for e in errs)
         assert any("dedup_key_fields" in e for e in errs)
         assert any("unit_pairs" in e for e in errs)
+
+    def test_visual_profile_flag_validation_and_unit_pairs_dedup(self):
+        from ae.core.schema.config import VisualDomainProfileConfig
+
+        with pytest.raises(ValueError, match="must be a bool"):
+            VisualDomainProfileConfig(enable_ocsr="not_a_bool")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="must be a bool"):
+            VisualDomainProfileConfig(keep_microscopy=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="conflicts with keep_microscopy=False"):
+            VisualDomainProfileConfig(default_visual_type="microscopy", keep_microscopy=False)
+
+        dup_cfg = SchemaConfig(
+            name="dup_pairs_unit",
+            fields={
+                "val": FieldSpec(type=str, description="V"),
+                "unit": FieldSpec(type=str, description="U"),
+                "temp": FieldSpec(type=str, description="T"),
+                "temp_unit": FieldSpec(type=str, description="TU"),
+            },
+            compare_fields=["val", "unit"],
+            unit_pairs=[("val", "unit"), ("val", "unit"), ("temp", "temp_unit")],
+        )
+        assert dup_cfg.unit_pairs == [("val", "unit"), ("temp", "temp_unit")]
+        assert dup_cfg.validate() == []

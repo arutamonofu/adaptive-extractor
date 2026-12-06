@@ -132,6 +132,7 @@ def lru_cache_put(
 ) -> None:
     """Insert/update ``key`` in an OrderedDict/dict cache with bounded eviction."""
     if max_size <= 0:
+        cache.clear()
         return
     cache[key] = value
     if hasattr(cache, "move_to_end"):

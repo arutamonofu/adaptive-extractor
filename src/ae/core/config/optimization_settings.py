@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Dict, Literal, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
@@ -12,6 +12,7 @@ from ae.core.config.llm_settings import (
     LLMInstanceConfig,
     StageApiClientConfig,
 )
+from ae.core.schema.config import VisualDomainProfileConfig, resolve_visual_domain_profile
 
 logger = logging.getLogger(__name__)
 
@@ -490,6 +491,21 @@ class IngestionConfig(BaseModel):
         default=None,
         description="Directory for ingested/parsed document outputs",
     )
+    visual_domain_profile: Optional[
+        Union[str, Dict[str, Any], VisualDomainProfileConfig]
+    ] = Field(
+        default=None,
+        description="Optional visual domain isolation profile (ADR-003)",
+    )
+
+    @field_validator("visual_domain_profile", mode="before")
+    @classmethod
+    def _validate_visual_domain_profile(
+        cls, v: Any
+    ) -> Optional[VisualDomainProfileConfig]:
+        if v is None:
+            return None
+        return resolve_visual_domain_profile(v)
 
     @model_validator(mode="before")
     @classmethod

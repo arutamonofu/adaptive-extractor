@@ -390,3 +390,77 @@ circuit_breaker:
         assert mol_val.chembl_exempt_macrocycles is False
         assert mol_val.chembl_exempt_carbenes is False
 
+    def test_visual_domain_profile_propagation_and_dataset_switching(self, tmp_path: Path):
+        from ae.core.config.optimization_settings import IngestionConfig
+        from ae.core.schema.config import VisualDomainProfileConfig
+
+        assert IngestionConfig().visual_domain_profile is None
+        nano_ing = IngestionConfig(visual_domain_profile="nanomaterials")
+        assert isinstance(nano_ing.visual_domain_profile, VisualDomainProfileConfig)
+        assert nano_ing.visual_domain_profile.keep_microscopy is True
+        with pytest.raises(ValueError, match="Unknown visual_domain_profile"):
+            IngestionConfig(visual_domain_profile="unknown_profile_xyz")
+
+        # Settings.load propagates schema.visual_domain_profile and resets across apply_dataset
+        import yaml
+
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        base_cfg = Path("config")
+        for fname in (
+            "ingestion.yaml",
+            "extraction.yaml",
+            "syntactic_optimization.yaml",
+            "semantic_optimization.yaml",
+        ):
+            (cfg_dir / fname).write_text((base_cfg / fname).read_text(encoding="utf-8"))
+        core_data = yaml.safe_load((base_cfg / "core.yaml").read_text(encoding="utf-8"))
+        core_data["paths"] = {
+            "schema_file": str(cfg_dir / "schema.yaml"),
+            "baseline_prompt_file": str(cfg_dir / "baseline_instruction.txt"),
+            "pdf_dir": str(tmp_path / "data" / "raw" / "pdf"),
+            "ground_truth_file": str(tmp_path / "data" / "raw" / "gt.csv"),
+            "splits_file": str(tmp_path / "data" / "raw" / "splits.json"),
+            "ingestion_dir": str(tmp_path / "data" / "interim" / "ingestion"),
+            "generated_prompt_file": str(
+                tmp_path / "data" / "interim" / "semopt" / "generated_instruction.txt"
+            ),
+            "agents_dir": str(tmp_path / "data" / "processed" / "agents"),
+            "extracted_dir": str(tmp_path / "data" / "processed" / "extracted"),
+        }
+        (cfg_dir / "core.yaml").write_text(yaml.safe_dump(core_data), encoding="utf-8")
+        (cfg_dir / "baseline_instruction.txt").write_text("Baseline", encoding="utf-8")
+        (cfg_dir / "schema.yaml").write_text(
+            "name: s0\nfields:\n  id:\n    type: str\ncompare_fields:\n  - id\n"
+            "float_tolerance: 0.05\nvisual_domain_profile: organic_molecules\n",
+            encoding="utf-8",
+        )
+
+        s = Settings.load(config_path=cfg_dir, load_env_file=False)
+        assert isinstance(s.ingestion.visual_domain_profile, VisualDomainProfileConfig)
+        assert s.ingestion.visual_domain_profile.name == "organic_molecules"
+        assert s.ingestion.visual_domain_profile.keep_microscopy is False
+
+        ds_nano = tmp_path / "ds_nano"
+        ds_plain = tmp_path / "ds_plain"
+        ds_nano.mkdir()
+        ds_plain.mkdir()
+        (ds_nano / "schema.yaml").write_text(
+            "name: s1\nfields:\n  id:\n    type: str\ncompare_fields:\n  - id\n"
+            "float_tolerance: 0.05\nvisual_domain_profile: nanomaterials\n",
+            encoding="utf-8",
+        )
+        (ds_plain / "schema.yaml").write_text(
+            "name: s2\nfields:\n  id:\n    type: str\ncompare_fields:\n  - id\n"
+            "float_tolerance: 0.05\n",
+            encoding="utf-8",
+        )
+
+        s.apply_dataset(dataset_root=ds_nano)
+        assert s.ingestion.visual_domain_profile is not None
+        assert s.ingestion.visual_domain_profile.name == "nanomaterials"
+        assert s.ingestion.visual_domain_profile.keep_microscopy is True
+
+        s.apply_dataset(dataset_root=ds_plain)
+        assert s.ingestion.visual_domain_profile is None
+

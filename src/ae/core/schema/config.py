@@ -206,6 +206,25 @@ class VisualDomainProfileConfig:
                 "VisualDomainProfileConfig.default_visual_type must be a non-empty string"
             )
         self.default_visual_type = self.default_visual_type.strip()
+        for flag_name in (
+            "enable_ocsr",
+            "enable_rdkit",
+            "enable_markush",
+            "enable_chemistry_callouts",
+            "keep_microscopy",
+            "allow_coordination_complexes",
+        ):
+            val = getattr(self, flag_name)
+            if not isinstance(val, bool):
+                raise ValueError(
+                    f"VisualDomainProfileConfig.{flag_name} must be a bool, "
+                    f"got {type(val).__name__}"
+                )
+        if self.default_visual_type.lower() == "microscopy" and not self.keep_microscopy:
+            raise ValueError(
+                "VisualDomainProfileConfig.default_visual_type='microscopy' "
+                "conflicts with keep_microscopy=False"
+            )
 
 
 VISUAL_DOMAIN_PRESETS: Dict[str, VisualDomainProfileConfig] = {
@@ -628,7 +647,7 @@ class SchemaConfig:
                 if val_f == unit_f:
                     raise ValueError(f"unit_pairs entry {pair!r} cannot pair a field with itself")
                 normalized_pairs.append((val_f, unit_f))
-            self.unit_pairs = normalized_pairs
+            self.unit_pairs = list(dict.fromkeys(normalized_pairs))
 
         if self.tools is None:
             self.tools = []

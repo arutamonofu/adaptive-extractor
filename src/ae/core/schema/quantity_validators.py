@@ -64,6 +64,9 @@ _UNIT_POS_EXP_RE = re.compile(rf"\b({'|'.join(_KNOWN_POS_EXP_UNITS)})(\d+)\b")
 _MCG_WORD_RE = re.compile(r"\bmcg\b", re.IGNORECASE)
 
 _REL_PREFIX_RE = re.compile(r"^\s*(>=|<=|≥|≤|>|<|=|~|≈)\s*(.+)$")
+_LABELED_REL_PREFIX_RE = re.compile(
+    r"^\s*[A-Za-z][A-Za-z0-9_.\- ]{0,24}?\s*(>=|<=|≥|≤|>|<|=|~|≈)\s*(.+)$"
+)
 _STD_SPLIT_RE = re.compile(r"^(.+?)\s*(?:±|\+/-|\+-)\s*(.+)$")
 _NUM_TOKEN = r"[+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?"
 _THOUSANDS_COMMA_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:[eE][+-]?\d+)?$")
@@ -314,7 +317,12 @@ def _parse_decimal_number(
     """Parse numeric token with thousands separators, sci notation, and decimal commas."""
     if thousands_sep is None and decimal_separator == ",":
         thousands_sep = False
-    s = _normalize_scientific_notation(token.strip()).replace(" ", "").replace("\u00a0", "")
+    s = (
+        _normalize_scientific_notation(token.strip())
+        .replace("\u2212", "-")
+        .replace(" ", "")
+        .replace("\u00a0", "")
+    )
     if not s:
         return None
     if "," in s and "." in s:
@@ -378,7 +386,7 @@ def parse_numeric_quantity(
         return None, "empty numeric quantity"
 
     relation = "="
-    rel_match = _REL_PREFIX_RE.match(text)
+    rel_match = _REL_PREFIX_RE.match(text) or _LABELED_REL_PREFIX_RE.match(text)
     if rel_match:
         raw_rel, body = rel_match.group(1), rel_match.group(2).strip()
         relation = {"≥": ">=", "≤": "<=", "≈": "~"}.get(raw_rel, raw_rel)
