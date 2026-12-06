@@ -69,15 +69,16 @@ python scripts/patch_dspy_none_type.py
 
 ### Сводная таблица CLI-команд
 
-Все 4 точки входа объявлены в [`pyproject.toml`](../pyproject.toml) и поддерживают `--config <DIR>` (по умолчанию `config/`):
+Все 5 точек входа объявлены в [`pyproject.toml`](../pyproject.toml) и поддерживают `--config <DIR>` (по умолчанию `config/`), а также изоляцию датасетов через `--dataset <NAME>` (читает `data/datasets/<NAME>/`, пишет в `data/interim/<NAME>/` и `data/processed/<NAME>/`) или `--dataset-root <DIR>` (при отсутствии обоих флагов сохраняется полная обратная совместимость со стандартными путями [`config/core.yaml`](../config/core.yaml)):
 
 | Команда | Скрипт-обёртка | Основные флаги | Назначение |
 | :--- | :--- | :--- | :--- |
-| `ae-ingest` | `scripts/ingest.py` | `--config`, `--overwrite`, `--from-stage`, `--output-dir`, `--split`, `--document-ids`, `--dry-run`, `[paths ...]` | Оцифровка PDF в Markdown с манифестами иллюстраций; `--output-dir` переопределяет `paths.ingestion_dir` (изоляция экспериментальных прогонов). |
-| `ae-optimize-semantic run` | — | `--config`, `--steps`, `--resume`, `--non-interactive`, `--dry-run` | Выведение правил домена и ограничений схемы с опциональным HITL. |
-| `ae-optimize-semantic status` | — | `--config` | Статус артефактов всех фаз семантической оптимизации. |
-| `ae-optimize-syntactic` *(опц.)* | `scripts/optimize.py` | `--config`, `--run-name`, `--no-mlflow`, `--dry-run` | Тюнинг инструкций и `few-shot` (DSPy MIPROv2), сохранение агента. |
-| `ae-extract` | `scripts/extract.py` | `--agent` *(обяз.)*, `--config`, `--split`, `--document-ids`, `--dry-run` | Пакетное извлечение сохранённым агентом в `paths.extracted_dir`. |
+| `ae-ingest` | `scripts/ingest.py` | `--config`, `--dataset`, `--dataset-root`, `--overwrite`, `--from-stage`, `--output-dir`, `--split`, `--document-ids`, `--dry-run`, `[paths ...]` | Оцифровка PDF в Markdown с манифестами иллюстраций; `--output-dir` переопределяет `paths.ingestion_dir`. |
+| `ae-optimize-semantic run` | — | `--config`, `--dataset`, `--dataset-root`, `--steps`, `--resume`, `--non-interactive`, `--dry-run` | Выведение правил домена и ограничений схемы с опциональным HITL. |
+| `ae-optimize-semantic status` | — | `--config`, `--dataset`, `--dataset-root` | Статус артефактов всех фаз семантической оптимизации. |
+| `ae-optimize-syntactic` *(опц.)* | `scripts/optimize.py` | `--config`, `--dataset`, `--dataset-root`, `--run-name`, `--no-mlflow`, `--dry-run` | Тюнинг инструкций и `few-shot` (DSPy MIPROv2), сохранение агента. |
+| `ae-extract` | `scripts/extract.py` | `--agent` *(обяз.)*, `--config`, `--dataset`, `--dataset-root`, `--split`, `--document-ids`, `--dry-run` | Пакетное извлечение сохранённым агентом в `paths.extracted_dir`. |
+| `ae-evaluate` | — | `--config`, `--dataset`, `--dataset-root`, `--extracted-dir`, `--schema`, `--splits-file`, `--split`, `--gt-variant`, `--slice`, `--slices-file`, `--instruction`, `--agent`, `--output-json`, `--output-markdown`, `--no-semantic-judge`, `--allow-cache`, `--no-diagnostics` | Двухметрическая оценка (`Strict` + `Semantic F1`), срезы, варианты GT и телеметрия судьи. |
 
 ### Примеры запуска по этапам
 
@@ -132,13 +133,13 @@ ae-extract --agent data/processed/agents/agent_20261103_201253.json --split test
 
 | Файл | Назначение и ключевые секции |
 | :--- | :--- |
-| [`config/core.yaml`](../config/core.yaml) | Основные пути (`paths.*` — PDF, GT, `splits.json`, папка ингеста, промпты, агенты, выходы), лимиты дискового и RAM-кэша (`cache`), настройки `circuit_breaker`. |
-| [`config/schema.yaml`](../config/schema.yaml) | Описание целевой таблицы: `name`, `fields` (тип, описание, `required`, `choices`, диапазоны, `validators`), `compare_fields`, `float_tolerance`, доменные `tools`. |
+| [`config/core.yaml`](../config/core.yaml) | Основные пути (`paths.*` — PDF, GT, `splits.json`, папка ингеста, промпты, агенты, выходы; поддерживают изоляцию через `--dataset` / `--dataset-root`), лимиты дискового и RAM-кэша (`cache`), настройки `circuit_breaker`. |
+| [`config/schema.yaml`](../config/schema.yaml) | Описание целевой таблицы: `name`, `visual_domain_profile`, `fields` (тип `str`/`float`/`int`/`bool`/`list`/`dict`/`SubRecord`, описание, `required`, `choices`, диапазоны, `validators`), `compare_fields`, `dedup_key_fields`, `unit_pairs`, `float_tolerance`, доменные `tools`. |
 | [`config/baseline_instruction.txt`](../config/baseline_instruction.txt) | Базовая системная инструкция задачи (до оптимизации). |
-| [`config/ingestion.yaml`](../config/ingestion.yaml) | Настройки `GeminiParser`: параллелизм (`max_documents`, `max_requests_per_document`), флаги быстрого прохода `execution.*` (`use_inline_pdf`, `merge_t3_t4`, `use_batch_api`, `silent_error_guard`, `adaptive_table_thinking`), `render_page_max_size: 768` (`classify`), `page_dpi: 150` (`localize`), `thinking_level` и `max_output_tokens` по стадиям (`localize: 16384`, `decompose: 32768`), векторный кроп (`crop`, `padding_ratio: 0.05`), валидация SMILES и OCSR-оракул (`molecule.validation`: `validate_rdkit`, `enable_ocsr_oracle`, `max_retries`). |
-| [`config/semantic_optimization.yaml`](../config/semantic_optimization.yaml) | Параметры `Anchor + Residual` (`initial_docs`, `step_size`, `f1_threshold`, `residual_enabled`, пороги `residual_skip_f1` и `residual_fallback_threshold`), `interactive` (HITL), `enable_semantic_judge`, защитные параметры (`min_enum_doc_support: 4`, `pareto_regression_threshold: 0.01`, `harmonize_prompt: true`), модель Teacher (OpenRouter без `fp8`-провайдеров в `priority_order`) и опциональная `tier_4a_model` для воркеров. |
+| [`config/ingestion.yaml`](../config/ingestion.yaml) | Настройки `GeminiParser`: параллелизм (`max_documents`, `max_requests_per_document`), флаги быстрого прохода `execution.*` (`use_inline_pdf`, `merge_t3_t4`, `use_batch_api`, `silent_error_guard`, `adaptive_table_thinking`, `parse_visuals_subdir`), `render_page_max_size: 768` (`classify`), `page_dpi: 150` (`localize`), `thinking_level` и `max_output_tokens` по стадиям (`localize: 16384`, `decompose: 32768`), векторный кроп (`crop`, `padding_ratio: 0.05`), валидация SMILES и OCSR-оракул (`molecule.validation`: `validate_rdkit`, `enable_ocsr_oracle`, `max_retries`, `enable_chembl_checks`, `chembl_severity_threshold`, `chembl_exempt_macrocycles`, `chembl_exempt_carbenes`). |
+| [`config/semantic_optimization.yaml`](../config/semantic_optimization.yaml) | Параметры `Anchor + Residual` (`initial_docs`, `step_size`, `f1_threshold`, `min_train_docs: 6`, `strict_f1_threshold: 0.90`, `column_batch_size: 10`, `residual_enabled`, пороги `residual_skip_f1`, `residual_min_col_f1`, `residual_fallback_threshold`, лимиты `residual_max_*`), `interactive` (HITL), `enable_semantic_judge`, защитные параметры (`min_enum_doc_support: 4`, `pareto_regression_threshold: 0.01`, `harmonize_prompt: true`), модель Teacher (OpenRouter без `fp8`-провайдеров в `priority_order`) и опциональная `tier_4a_model` для воркеров. |
 | [`config/syntactic_optimization.yaml`](../config/syntactic_optimization.yaml) | Параметры DSPy MIPROv2 (`num_candidates`, `num_trials`, `max_bootstrapped_demos`, `max_labeled_demos`, `minibatch`, `random_seed`) и модели `llm.student` / `llm.teacher` (и опциональный слот `llm.semantic_judge`). |
-| [`config/extraction.yaml`](../config/extraction.yaml) | Лимит шагов ReAct (`max_tool_iterations`), `agent_thinking_level` (`low`), пакетный вывод (`structured_output_batch_size`), каноническая пост-дедупликация (`enable_record_dedup: true`) и рабочая модель (`enable_sanity_checks: true` задаётся дефолтом Pydantic). |
+| [`config/extraction.yaml`](../config/extraction.yaml) | Лимит шагов ReAct (`max_tool_iterations`), `agent_thinking_level` (`medium`), опциональные `agent_llm` и `repair_llm`, пакетный вывод (`structured_output_batch_size`, `max_structured_output_batches: 50`), каноническая пост-дедупликация (`enable_record_dedup: true`) и рабочая модель (`enable_sanity_checks: true` задаётся дефолтом Pydantic). |
 
 ### Рекомендуемый стек моделей по модулям
 
@@ -166,10 +167,11 @@ ae-extract --agent data/processed/agents/agent_20261103_201253.json --split test
 
 ### Новая схема задачи (`config/schema.yaml`)
 
-Задайте поля (`str`, `float`, `int`, `bool`), ограничения значений, `compare_fields` и подключаемые `validators`/`tools` (контракт описан в [`src/ae/core/schema/config.py`](../src/ae/core/schema/config.py)):
+Задайте `visual_domain_profile` (пресеты `generic`, `organic_molecules`, `coordination_complexes`, `nanomaterials`, `multicomponent` или словарь), поля (`str`, `float`, `int`, `bool`, `list`, `dict`, `SubRecord`, `list[SubRecord]`, `dict[str, SubRecord]`), ограничения значений, `compare_fields`, `dedup_key_fields`, `unit_pairs`, `float_tolerance` и подключаемые `validators`/`tools` (контракт описан в [`src/ae/core/schema/config.py`](../src/ae/core/schema/config.py)):
 
 ```yaml
 name: catalytic_reactions
+visual_domain_profile: coordination_complexes
 fields:
   catalyst:
     type: str
@@ -184,17 +186,20 @@ fields:
     required: false
     validators:
       - name: smiles
+        allow_coordination_complexes: true
         on_error: retry
 compare_fields: ["catalyst", "yield_percent", "smiles"]
+dedup_key_fields: ["catalyst", "smiles"]
 float_tolerance: 0.05
 tools:
   - name: assemble_markush_smiles
+  - name: resolve_iupac_to_smiles
 ```
 
 ### Декларативные валидаторы полей (`FieldValidatorRegistry`)
 
 Подключаются через `format: "<name>"` или список `validators:` с политиками `on_error: retry | nullify | warn` ([`validators.py`](../src/ae/core/schema/validators.py)):
-- **Встроенные правила:** `regex`, `not_regex`, `forbidden_substrings`, `non_empty`, `length`, а также лениво загружаемый химический валидатор `smiles` ([`chemistry.py`](../src/ae/core/schema/domain_validators/chemistry.py)).
+- **Встроенные правила:** `regex`, `not_regex`, `forbidden_substrings`, `non_empty`, `length`, доменно-независимые количественные валидаторы (`unit`, `numeric_quantity`, `compute` с поддержкой `decimal_separator`, `× 10^n`, `%`, `lgK`, `CFU/mL`), а также лениво загружаемые химические валидаторы `smiles` (включая `allow_coordination_complexes`), `inchi` и `inchikey` (с `same_connectivity` fallback) ([`chemistry.py`](../src/ae/core/schema/domain_validators/chemistry.py)).
 - **Свой валидатор и логика сравнения:** реализуйте функцию с возвратом `FieldValidationResult(valid, value, error)`, при желании добавьте `compare_values(val_a, val_b, **params)` для оценки в `RecordMatcher` и зарегистрируйте в `DEFAULT_VALIDATOR_REGISTRY` (или укажите `callable: "pkg.mod:fn"` в YAML).
 
 ### Доменные инструменты (`ExtractionToolRegistry`)
@@ -223,8 +228,9 @@ tools:
   - [`patch_dspy_mipro_zero_bootstrap.py`](../scripts/patch_dspy_mipro_zero_bootstrap.py), [`patch_dspy_none_type.py`](../scripts/patch_dspy_none_type.py) — патчи DSPy;
   - [`slaunch_optimize_pilot.sh`](../scripts/slaunch_optimize_pilot.sh), [`slaunch_optimize_re.sh`](../scripts/slaunch_optimize_re.sh) — шаблоны SLURM-задач (перед использованием адаптируйте кластерные пути).
 - **Тесты и статический анализ** (настройки в [`pyproject.toml`](../pyproject.toml)):
+  Оффлайн E2E-набор расположен в [`tests/unit/e2e_offline/`](../tests/unit/e2e_offline) (Tiers 1–5: конфигурация/схема/химия, ингестия/экстракция, семантическая оптимизация/оценка, граничные случаи, кросс-фичи, реальные многодокументные сценарии и adversarial-проверки). Для работы `py2opsin` / JRE 21 добавьте `~/.local/bin` в `PATH`; актуальный статус — `1039 passed`:
   ```bash
-  pytest tests/unit -q
+  PATH="/home/arutamonofu/.local/bin:$PATH" pytest tests/unit -q
   pytest tests/integration -q
   pytest -m "not slow"
   ruff check src tests

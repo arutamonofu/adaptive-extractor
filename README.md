@@ -19,10 +19,11 @@ flowchart LR
     S3 --> S4
 ```
 
-1. **Ингестия (`ae-ingest`)** — оцифровывает текст PDF в Markdown и заменяет иллюстрации адресными заглушками без лишнего вызова VLM для нерелевантных рисунков.
-2. **Семантическая оптимизация (`ae-optimize-semantic`)** — итеративно выводит скрытые правила домена и уточняет ограничения схемы по эталонной таблице с подключением эксперта (HITL) на спорных кейсах.
+1. **Ингестия (`ae-ingest`)** — оцифровывает текст PDF в Markdown и заменяет иллюстрации адресными заглушками без лишнего вызова VLM для нерелевантных рисунков, с изоляцией домена через `visual_domain_profile`.
+2. **Семантическая оптимизация (`ae-optimize-semantic`)** — итеративно выводит скрытые правила домена и уточняет ограничения схемы по эталонной таблице с подключением эксперта (HITL) на спорных кейсах, защитой от переобучения и батчингом до 64+ колонок.
 3. **Синтаксический тюнинг (`ae-optimize-syntactic`, опционально)** — подбирает формулировки и `few-shot`-примеры через байесовский поиск DSPy MIPROv2 под выбранную модель.
-4. **Пакетная экстракция (`ae-extract`)** — запускает ReAct-агента, который точечно распознаёт только нужные таблицы, графики и молекулы (`parse_visuals`, RDKit-валидация с OCSR-оракулом) и формирует валидированный JSON.
+4. **Пакетная экстракция (`ae-extract`)** — запускает ReAct-агента, который точечно распознаёт только нужные таблицы, графики и молекулы (`parse_visuals`, RDKit-валидация с OCSR-оракулом и `resolve_iupac_to_smiles`) и формирует валидированный JSON с авто-батчингом и локальным ремонтом полей.
+5. **Оценка качества (`ae-evaluate`)** — строит двухметрический отчёт (`Strict` + `Semantic F1`) по сохранённым предсказаниям с парным сопоставлением `(value, unit)` и телеметрией судьи.
 
 ## Быстрый запуск
 
@@ -35,11 +36,13 @@ uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e ".[chemistry,development]"
 cp .env.example .env   # Укажите GEMINI_API_KEY и OPENROUTER_API_KEY
 
-ae-ingest
-ae-optimize-semantic run
-ae-extract --agent data/processed/agents/agent_<timestamp>.json --split test
+ae-ingest --dataset <name>
+ae-optimize-semantic run --dataset <name>
+ae-extract --agent data/processed/<name>/agents/agent_<timestamp>.json --dataset <name> --split test
+ae-evaluate --dataset <name> --split test
 
-pytest tests/unit -q
+# Для py2opsin / JRE 21 добавьте ~/.local/bin в PATH:
+PATH="/home/arutamonofu/.local/bin:$PATH" pytest tests/unit -q
 ```
 
 ## Структура проекта
@@ -48,7 +51,7 @@ pytest tests/unit -q
 adaptive-extractor/
 ├── config/          # YAML-конфиги стадий и схема/инструкция текущей задачи
 ├── src/ae/          # Доменно-независимое ядро и предметные плагины
-├── tests/           # Unit-, integration- и e2e-тесты
+├── tests/           # Unit-, integration- и оффлайн E2E-тесты (e2e_offline/ Tiers 1–5)
 ├── scripts/         # CLI-обёртки, патчи DSPy и утилиты работы с GT
 ├── docs/            # Документация, методология, журнал R&D и литобзор
 ├── research/        # Эксперименты (experiments/), ноутбуки (notebooks/) и PDF-библиотека (references/)

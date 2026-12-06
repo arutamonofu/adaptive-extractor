@@ -88,7 +88,7 @@ research/experiments/
 
 - **Префиксы коммитов:** `feat:`, `fix:`, `refactor:`, `exp:`, `docs:`, `chore:`. Крупные рефакторинги ядра и ручные правки датасетов разделяются на отдельные коммиты.
 - **Definition of Done перед коммитом:**
-  1. Пройдены модульные тесты (`pytest tests/unit -q`) и линтер (`ruff check src tests`).
+  1. Пройдены модульные и оффлайн E2E-тесты (`PATH="/home/arutamonofu/.local/bin:$PATH" pytest tests/unit -q`, включая `tests/unit/e2e_offline/` Tiers 1–5) и линтер (`ruff check src tests`).
   2. Изменены CLI-флаг, переменная `.env` или параметр YAML → обновлена таблица в [`docs/guide.md`](guide.md).
   3. Изменены граф, узел или контракт оценки/хранилища → обновлено описание в [`docs/architecture.md`](architecture.md).
   4. Проверено отсутствие битых относительных ссылок в `README.md`, `docs/` и `research/experiments/`.
