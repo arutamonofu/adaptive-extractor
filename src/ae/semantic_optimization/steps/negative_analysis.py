@@ -4,17 +4,15 @@
 import contextlib
 import json
 import logging
-import re
-from pathlib import Path
-import pandas as pd
+
 import dspy
+import pandas as pd
 
 from ae.core.storage.documents import DocumentRepository
 from ae.core.utils import normalize_document_key
 from ae.semantic_optimization.context import RunContext
+from ae.semantic_optimization.hitl import _get_id_column
 from ae.semantic_optimization.models import (
-    ConsolidatedColumnsOutput,
-    ConsolidatedRowsOutput,
     NegativeColumnsOutput,
     NegativeRowsOutput,
     PositiveColumnsOutput,
@@ -23,11 +21,11 @@ from ae.semantic_optimization.models import (
 from ae.semantic_optimization.signatures import NegativeColumnAnalysis, NegativeRowAnalysis
 from ae.semantic_optimization.steps.positive_analysis import (
     are_field_values_equivalent,
+    partition_items_by_row,
     prepare_prompt_table,
     select_representative_rows,
 )
 from ae.semantic_optimization.steps.visual_prep import prepare_document_visuals
-from ae.semantic_optimization.hitl import _get_id_column
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +214,13 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
     target_doc_ids = force_doc_ids if force_doc_ids is not None else context.doc_ids
     raw_batch_size = getattr(context, "row_batch_size", 5)
     batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+    raw_col_batch_size = getattr(context, "column_batch_size", 10)
+    col_batch_size = max(
+        1,
+        raw_col_batch_size
+        if isinstance(raw_col_batch_size, int) and raw_col_batch_size >= 1
+        else 10,
+    )
     raw_max_rows = getattr(context, "max_rows_per_doc", 20)
     max_rows = raw_max_rows if isinstance(raw_max_rows, int) and raw_max_rows >= 0 else 20
 
@@ -306,85 +311,79 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 else:
                     pending_positions.append(pos_idx)
 
+            try:
+                cores_dict = json.loads(generalized_cores_str)
+                if not isinstance(cores_dict, dict):
+                    cores_dict = {}
+            except Exception:
+                cores_dict = {}
+
             for start_idx in range(0, len(pending_positions), batch_size):
                 batch_positions = pending_positions[start_idx : start_idx + batch_size]
                 batch_df = sampled_cols_df.iloc[batch_positions]
                 batch_row_ids = [str(r) for r in batch_df["row_id"].tolist()]
-                target_gt_rows_csv = batch_df.to_csv(index=False)
+                active_cols = [c for c in batch_df.columns if c != "row_id"]
+                col_batches = [
+                    active_cols[c_i : c_i + col_batch_size]
+                    for c_i in range(0, len(active_cols), col_batch_size)
+                ]
+                if not col_batches:
+                    continue
 
-                if len(batch_positions) == 1:
-                    single_row_id = batch_row_ids[0]
-                    col_artifact_path = context.artifacts.get_path(
-                        "negative", "columns", f"{norm_doc_id}_{single_row_id}.json", iteration=None
-                    )
+                fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
+                fields_by_row: dict[str, list] = {r_id: [] for r_id in batch_row_ids}
 
-                    def compute_single_negative_column(
-                        t_row=target_gt_rows_csv, r_id=single_row_id, g_cores=generalized_cores_str
-                    ):
-                        fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
-                        logger.info(f"Calling NegativeColumnAnalysis LLM for {norm_doc_id} {r_id}")
-                        response = col_predictor(
-                            extraction_schema=context.schema,
-                            baseline_prompt=context.baseline_prompt,
-                            raw_text=fresh_col_text,
-                            gt_table=gt_table_csv,
-                            generalized_core=g_cores,
-                            target_gt_row=t_row,
+                for col_chunk in col_batches:
+                    chunk_df = batch_df[["row_id", *col_chunk]]
+                    target_gt_rows_csv = chunk_df.to_csv(index=False)
+                    chunk_cores_str = (
+                        json.dumps(
+                            {c: cores_dict[c] for c in col_chunk if c in cores_dict},
+                            ensure_ascii=False,
+                            indent=2,
                         )
-                        return filter_equivalent_negative_candidates(response.analysis, context.schema)
-
-                    context.artifacts.load_or_compute(
-                        col_artifact_path,
-                        compute_single_negative_column,
-                        NegativeColumnsOutput,
-                        force_recompute=True,
+                        if cores_dict
+                        else generalized_cores_str
                     )
-                else:
-                    fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
                     logger.info(
-                        f"Calling NegativeColumnAnalysis LLM for {norm_doc_id} batch {batch_row_ids}"
+                        f"Calling NegativeColumnAnalysis LLM for {norm_doc_id} "
+                        f"rows={batch_row_ids} cols={len(col_chunk)}"
                     )
                     response = col_predictor(
                         extraction_schema=context.schema,
                         baseline_prompt=context.baseline_prompt,
                         raw_text=fresh_col_text,
                         gt_table=gt_table_csv,
-                        generalized_core=generalized_cores_str,
+                        generalized_core=chunk_cores_str,
                         target_gt_row=target_gt_rows_csv,
                     )
                     batch_neg_output: NegativeColumnsOutput = filter_equivalent_negative_candidates(
                         response.analysis, context.schema
                     )
+                    if len(batch_row_ids) == 1:
+                        single_row_id = batch_row_ids[0]
+                        for nf in batch_neg_output.fields:
+                            raw_r_id = str(getattr(nf, "row_id", "") or "").strip()
+                            if raw_r_id and raw_r_id != single_row_id:
+                                partition_items_by_row([nf], batch_row_ids)
+                            elif hasattr(nf, "row_id"):
+                                nf.row_id = single_row_id
+                            fields_by_row[single_row_id].append(nf)
+                    else:
+                        partitioned = partition_items_by_row(batch_neg_output.fields, batch_row_ids)
+                        for r_id in batch_row_ids:
+                            fields_by_row[r_id].extend(partitioned[r_id])
 
-                    fields_by_row: dict[str, list] = {r_id: [] for r_id in batch_row_ids}
-                    for nf in batch_neg_output.fields:
-                        raw_r_id = getattr(nf, "row_id", "") or ""
-                        if raw_r_id in fields_by_row:
-                            target_r_id = raw_r_id
-                        else:
-                            m = re.search(r"(\d+)", str(raw_r_id))
-                            if m:
-                                idx = int(m.group(1))
-                                if f"row_{idx}" in fields_by_row:
-                                    target_r_id = f"row_{idx}"
-                                elif 1 <= idx <= len(batch_row_ids):
-                                    target_r_id = batch_row_ids[idx - 1]
-                                else:
-                                    target_r_id = batch_row_ids[0]
-                            else:
-                                target_r_id = batch_row_ids[0]
-                        fields_by_row[target_r_id].append(nf)
-
-                    for r_id in batch_row_ids:
-                        col_artifact_path = context.artifacts.get_path(
-                            "negative", "columns", f"{norm_doc_id}_{r_id}.json", iteration=None
-                        )
-                        row_neg_output = NegativeColumnsOutput(fields=fields_by_row[r_id])
-                        context.artifacts.load_or_compute(
-                            col_artifact_path,
-                            lambda out=row_neg_output: out,
-                            NegativeColumnsOutput,
-                            force_recompute=True,
-                        )
+                for r_id in batch_row_ids:
+                    col_artifact_path = context.artifacts.get_path(
+                        "negative", "columns", f"{norm_doc_id}_{r_id}.json", iteration=None
+                    )
+                    row_neg_output = NegativeColumnsOutput(fields=fields_by_row[r_id])
+                    context.artifacts.load_or_compute(
+                        col_artifact_path,
+                        lambda out=row_neg_output: out,
+                        NegativeColumnsOutput,
+                        force_recompute=True,
+                    )
 
     logger.info("Finished Negative Analysis")

@@ -124,7 +124,10 @@ class RunContext:
         pdf_dir: Optional[Path] = None,
         initial_docs: int = 2,
         step_size: int = 2,
+        min_train_docs: int = 6,
+        strict_f1_threshold: float = 0.90,
         row_batch_size: int = 5,
+        column_batch_size: int = 10,
         max_rows_per_doc: int = 20,
         harmonize_prompt: bool = True,
         max_tool_iterations: int = 5,
@@ -137,6 +140,7 @@ class RunContext:
         residual_enabled: bool = True,
         residual_fallback_threshold: float = 0.35,
         residual_skip_f1: float = 0.98,
+        residual_min_col_f1: float = 0.90,
         residual_max_examples_per_sig: int = 3,
         residual_max_fn_rows: int = 8,
         residual_max_fp_rows: int = 10,
@@ -154,7 +158,10 @@ class RunContext:
         self.config_path = Path(config_path) if config_path else None
         self.initial_docs = initial_docs
         self.step_size = step_size
+        self.min_train_docs = max(1, int(min_train_docs))
+        self.strict_f1_threshold = float(strict_f1_threshold)
         self.row_batch_size = row_batch_size
+        self.column_batch_size = max(1, int(column_batch_size))
         self.max_rows_per_doc = max_rows_per_doc
         self.harmonize_prompt = harmonize_prompt
         self.max_tool_iterations = max_tool_iterations
@@ -165,6 +172,7 @@ class RunContext:
         self.residual_enabled = residual_enabled
         self.residual_fallback_threshold = residual_fallback_threshold
         self.residual_skip_f1 = residual_skip_f1
+        self.residual_min_col_f1 = float(residual_min_col_f1)
         self.residual_max_examples_per_sig = residual_max_examples_per_sig
         self.residual_max_fn_rows = residual_max_fn_rows
         self.residual_max_fp_rows = residual_max_fp_rows

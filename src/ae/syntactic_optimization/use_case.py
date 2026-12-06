@@ -8,23 +8,23 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple
 
 import dspy
 
 from ae.core.evaluation import TaskMetric
 from ae.core.exceptions import UseCaseExecutionError
-from ae.core.llm import LMProvider, DSPyLMAdapter
+from ae.core.llm import DSPyLMAdapter, LMProvider
 from ae.core.llm.history_logger import save_optimization_history
 from ae.core.llm.provider import TeacherWrapper
-from ae.core.storage import GroundTruthRepository, DataSplitRepository
 from ae.core.schema import ExtractionBundle
+from ae.core.storage import DataSplitRepository, GroundTruthRepository
 from ae.extraction.agent import BaseAgent
 from ae.extraction.manager import AgentManager
-from ae.syntactic_optimization.dataset_builder import DatasetBuilder
 from ae.syntactic_optimization.data_validator import DataValidator
+from ae.syntactic_optimization.dataset_builder import DatasetBuilder
+from ae.syntactic_optimization.mipro import CheckpointingMIPROv2
 from ae.syntactic_optimization.tracking import ExperimentTracker
-from ae.syntactic_optimization.mipro import CheckpointingMIPROv2, GracefulExit
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,9 @@ class OptimizeAgentRequest:
     enable_semantic_judge: bool = True
     semantic_judge_lm: Optional[LMProvider] = None
     config_path: Optional[Path] = None
+    ingestion_dir: Optional[Path] = None
+    agents_dir: Optional[Path] = None
+    history_dir: Optional[Path] = None
 
 
 @dataclass
@@ -153,7 +156,7 @@ class SyntacticOptimizationUseCase:
             validator: Optional data validator for pre-flight checks.
             enable_preflight_check: Whether to run pre-flight validation (default: True).
         """
-        from ae.core.storage import GroundTruthRepository, DataSplitRepository
+        from ae.core.storage import DataSplitRepository, GroundTruthRepository
         self.dataset_builder = dataset_builder
         self.agent_manager = agent_manager
         self.gt_repo = gt_repo or GroundTruthRepository()
@@ -227,17 +230,17 @@ class SyntacticOptimizationUseCase:
             if request.dry_run:
                 train_val_res = self.validator.validate_dataset(trainset, request.train_split_name)
                 val_val_res = self.validator.validate_dataset(valset, request.val_split_name)
-                
+
                 self.validator.log_validation_result(train_val_res, "Train Dataset Validation")
                 self.validator.log_validation_result(val_val_res, "Validation Dataset Validation")
-                
+
                 if not train_val_res.success or not val_val_res.success:
                     errors = train_val_res.errors + val_val_res.errors
                     error_msg = f"Dataset dry run validation failed with {len(errors)} error(s):\n"
                     for i, error in enumerate(errors, 1):
                         error_msg += f"  {i}. {error}\n"
                     raise UseCaseExecutionError("OptimizeAgent (Dry Run)", error_msg)
-                
+
                 logger.info("✓ Dry run dataset checks completed successfully. All datasets are valid.")
                 return OptimizeAgentResponse(
                     success=True,
@@ -297,7 +300,12 @@ class SyntacticOptimizationUseCase:
                 )
 
             # Remove checkpoint after successful completion
-            checkpoint_path = Path(f"data/processed/agents/{request.task.config.name}_checkpoint.json")
+            agents_dir = (
+                request.agents_dir
+                or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
+                or Path("data/processed/agents")
+            )
+            checkpoint_path = Path(agents_dir) / f"{request.task.config.name}_checkpoint.json"
             if checkpoint_path.exists():
                 try:
                     checkpoint_path.unlink()
@@ -417,6 +425,7 @@ class SyntacticOptimizationUseCase:
     ) -> BaseAgent:
         """Create the base agent to optimize."""
         from langchain_core.language_models.chat_models import BaseChatModel
+
         from ae.core.config.llm_settings import LLMInstanceConfig
         from ae.extraction.agent import UniversalExtractor
         from ae.extraction.client import ExtractionClient
@@ -437,6 +446,7 @@ class SyntacticOptimizationUseCase:
             signature_class=signature_class,
             client=client,
             chat_model=chat_model,
+            ingestion_dir=getattr(request, "ingestion_dir", None),
             config_path=getattr(request, "config_path", None),
         )
 
@@ -460,6 +470,11 @@ class SyntacticOptimizationUseCase:
         )
 
         # Configure MIPROv2
+        agents_dir = (
+            request.agents_dir
+            or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
+            or Path("data/processed/agents")
+        )
         teleprompter = CheckpointingMIPROv2(
             metric=metric,
             prompt_model=teacher_lm_adapter,
@@ -477,6 +492,7 @@ class SyntacticOptimizationUseCase:
             max_errors=request.max_errors,
             task_name=request.task.config.name,
             cancel_event=request.cancel_event,
+            checkpoint_dir=Path(agents_dir),
         )
 
         try:
@@ -525,6 +541,7 @@ class SyntacticOptimizationUseCase:
                     max_errors=request.max_errors,
                     task_name=request.task.config.name,
                     cancel_event=request.cancel_event,
+                    checkpoint_dir=Path(agents_dir),
                 )
                 with dspy.context(
                     lm=student_lm_adapter,
@@ -567,6 +584,7 @@ class SyntacticOptimizationUseCase:
                     max_errors=request.max_errors,
                     task_name=request.task.config.name,
                     cancel_event=request.cancel_event,
+                    checkpoint_dir=Path(agents_dir),
                 )
                 with dspy.context(
                     lm=student_lm_adapter,
@@ -590,7 +608,10 @@ class SyntacticOptimizationUseCase:
 
         # Save LLM history after optimization
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        history_dir = Path("research/experiments/_runtime/logs/llm/syntactic_optimization")
+        history_dir = (
+            request.history_dir
+            or (Path(agents_dir).parent / "logs" / "llm" / "syntactic_optimization")
+        )
         history_counts = save_optimization_history(
             student_lm=request.student_lm,
             teacher_lm=request.teacher_lm,

@@ -1,12 +1,12 @@
 """Unit tests for SemanticOptimizationGraph (Iterative LangGraph for Semantic Prompt Engineering)."""
 
+from typing import Any
 from unittest.mock import MagicMock, patch
-from pathlib import Path
-import pytest
-import json
 
-from ae.semantic_optimization.graph import SemanticOptimizationGraph, SemanticOptimizationState
+import pytest
+
 from ae.semantic_optimization.context import RunContext
+from ae.semantic_optimization.graph import SemanticOptimizationGraph, SemanticOptimizationState
 
 
 @pytest.fixture
@@ -33,20 +33,49 @@ def mock_context(tmp_path):
 
 
 def test_re_graph_early_stopping(mock_context, tmp_path):
-    # At iteration 1: evaluate returns f1 = 0.95 (>= 0.90 threshold) -> should early stop!
+    # F3: Default min_train_docs=6 prevents early stopping at iter 1 when fewer than 6 docs active
+    mock_context.min_train_docs = 6
+    mock_context.strict_f1_threshold = 0.90
+    eval_calls = []
+
     def eval_side_effect(state: SemanticOptimizationState):
+        iter_num = state["current_iteration"]
+        eval_calls.append(iter_num)
         return {
             "val_f1_history": state["val_f1_history"] + [0.95],
+            "val_strict_f1_history": state.get("val_strict_f1_history", []) + [0.95],
             "best_f1": 0.95,
-            "best_prompt": "prompt_iteration_1",
+            "best_strict_f1": 0.95,
+            "best_prompt": f"prompt_iteration_{iter_num}",
         }
 
     # Patch phase runners to avoid LLM calls
     with patch("ae.semantic_optimization.graph.run_positive_analysis"), \
          patch("ae.semantic_optimization.graph.run_negative_analysis"), \
+         patch(
+             "ae.semantic_optimization.graph.run_residual_analysis",
+             return_value=MagicMock(fallback_doc_ids=[], is_zero_delta=True),
+         ), \
          patch("ae.semantic_optimization.graph.run_generalization", return_value=False), \
          patch.object(SemanticOptimizationGraph, "_evaluate_val", side_effect=eval_side_effect):
 
+        # 1. With 8 train docs (initial=2, step=3) and min_train_docs=6, do not stop early
+        #    at iter 1 or 2; stop at iter 3 once active_docs=8 >= min_train_docs=6.
+        graph_gated = SemanticOptimizationGraph(
+            context=mock_context,
+            train_doc_ids=[f"doc_{i}" for i in range(1, 9)],
+            val_doc_ids=["val_1"],
+            f1_threshold=0.90,
+            initial_docs=2,
+            step_size=3,
+        )
+        gated_state = graph_gated.run()
+        assert gated_state["current_iteration"] == 3
+        assert len(gated_state["active_doc_ids"]) == 8
+        assert gated_state["early_stopped"] is True
+
+        # 2. With explicit min_train_docs=1, iter 1 (F1=0.95, strict=0.95) early stops immediately.
+        mock_context.min_train_docs = 1
         graph = SemanticOptimizationGraph(
             context=mock_context,
             train_doc_ids=["doc_1", "doc_2", "doc_3"],
@@ -106,8 +135,20 @@ def test_re_graph_configurable_batching(mock_context, tmp_path):
 
     eval_mock = MagicMock(
         side_effect=[
-            {"val_f1_history": [0.60], "best_f1": 0.60, "best_prompt": "p1", "best_iteration": 1},
-            {"val_f1_history": [0.60, 0.92], "best_f1": 0.92, "best_prompt": "p2", "best_iteration": 2},
+            {
+                "val_f1_history": [0.60],
+                "best_f1": 0.60,
+                "best_strict_f1": 0.60,
+                "best_prompt": "p1",
+                "best_iteration": 1,
+            },
+            {
+                "val_f1_history": [0.60, 0.92],
+                "best_f1": 0.92,
+                "best_strict_f1": 0.92,
+                "best_prompt": "p2",
+                "best_iteration": 2,
+            },
         ]
     )
 
@@ -213,7 +254,7 @@ def test_evaluate_val_nan_handling_and_doc_id_matching(mock_context, tmp_path):
     with patch("ae.core.schema.load_schema_complete", return_value=mock_task), \
          patch("ae.core.evaluation.TaskMetric", return_value=MagicMock(return_value=1.0)), \
          patch("ae.extraction.agent.UniversalExtractor.forward", return_value=MagicMock()):
-        res = graph._evaluate_val(state)
+        graph._evaluate_val(state)
 
     assert len(captured_records) == 1
     # pandas NaN must be converted to None!
@@ -324,7 +365,9 @@ def test_re_graph_hybrid_anchor_to_residual_zero_delta_and_fallback(tmp_path):
         score = 0.70 if state["current_iteration"] == 1 else 0.95
         return {
             "val_f1_history": state["val_f1_history"] + [score],
+            "val_strict_f1_history": state.get("val_strict_f1_history", []) + [score],
             "best_f1": score,
+            "best_strict_f1": score,
             "best_prompt": f"prompt_iter_{state['current_iteration']}",
             "best_iteration": state["current_iteration"],
         }
@@ -362,6 +405,7 @@ def test_re_graph_hybrid_anchor_to_residual_zero_delta_and_fallback(tmp_path):
 def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path):
     """_evaluate_val must parse GT using base schema (unseen choices safety) and wire student_llm + judge."""
     import pandas as pd
+
     from ae.semantic_optimization.context import ArtifactManager
 
     base_schema = tmp_path / "base_schema.yaml"
@@ -442,6 +486,7 @@ def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path)
 def test_evaluate_val_invokes_semantic_judge_end_to_end(tmp_path):
     """_evaluate_val must invoke student_llm Semantic Judge end-to-end with real TaskMetric and task_name."""
     import pandas as pd
+
     from ae.semantic_optimization.context import ArtifactManager
 
     base_schema = tmp_path / "base_schema.yaml"
@@ -520,8 +565,9 @@ def test_evaluate_val_invokes_semantic_judge_end_to_end(tmp_path):
 
 def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
     """Simulate resuming from completed Iter 1 artifacts (including resolved stale conflict IDs) into Iter 2 Residual."""
-    import pandas as pd
     import dspy
+    import pandas as pd
+
     from ae.semantic_optimization.models import (
         ColumnInstructions,
         ExpertRuling,
@@ -651,13 +697,13 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
     gen_prompt_path.write_text("Cached Iter 1 Prompt\n", encoding="utf-8")
 
     # Populate .sha256 sidecars matching iter_1 artifacts as produced by run_generalization
+
     from ae.semantic_optimization.steps.generalization import (
         _compute_col_cache_key,
         _compute_row_cache_key,
         _scope_rulings_hash,
         _write_rulings_hash,
     )
-    import hashlib, json
     (iter1_gen / "rows.json.sha256").write_text(
         _compute_row_cache_key(ctx, [], []), encoding="utf-8"
     )
@@ -674,22 +720,7 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
     _write_rulings_hash(
         iter1_gen / "columns" / "target_relation.json", _scope_rulings_hash(ctx, "column:target_relation")
     )
-    # Match candidate_prompt.txt.sha256
-    prompt_cache_payload = {
-        "draft_prompt": (
-            "Base prompt\n\n---\n\n"
-            + (ctx.rulings_store.format_rulings_for_prompt("all", only_policy_rules=True) or "")
-        ),
-        "general_rulings": ctx.rulings_store.format_rulings_for_prompt("all", only_policy_rules=True) or "",
-        "schema": ctx.schema,
-        "baseline_prompt": ctx.baseline_prompt,
-        "harmonize_prompt": True,
-    }
-    # Use run_generalization's exact prompt_cache_key by setting harmonize_prompt=False or matching hash;
-    # here we disable harmonize_prompt in this resume test so candidate_prompt.txt is not re-harmonized,
-    # or write the exact hash. Let's check: ctx.harmonize_prompt is True by default, so we can set it False
-    # or let's just set ctx.harmonize_prompt = False? No, test checks PromptHarmonization is not called!
-    # We'll compute the exact draft_prompt or set ctx.harmonize_prompt = False.
+    # Disable harmonize_prompt in this resume test so candidate_prompt.txt is not re-harmonized.
     ctx.harmonize_prompt = False
 
     # Extractor returns exact match for doc_2 (Zero-Delta in Iter 2!) and 0.5 F1 on val_1 so Iter 2 executes
@@ -755,7 +786,6 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
 
 
 def test_route_after_generalization_in_residual_mode_routes_to_residual(mock_context, tmp_path):
-    import dspy
     from ae.semantic_optimization.context import ArtifactManager
     from ae.semantic_optimization.graph import SemanticOptimizationGraph
     from ae.semantic_optimization.steps.consolidation import _invalidate_doc_artifacts
@@ -789,7 +819,7 @@ def test_route_after_generalization_in_residual_mode_routes_to_residual(mock_con
 def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_path):
     """val_metrics.json cache on --resume uses canonical manifest text and ignores in-place {doc}.md edits."""
     import dspy
-    from ae.semantic_optimization.context import ArtifactManager
+
     from ae.semantic_optimization.graph import SemanticOptimizationGraph
 
     ingest_dir = tmp_path / "ingestion"
@@ -1713,10 +1743,11 @@ def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
 
 def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_guards(tmp_path):
     """Covers consolidation rollback, adaptive field threshold, raw_val_f1_history, cache key fields, and error/strict base drift sync."""
-    from ae.core.config.llm_settings import GeminiInstanceConfig, LLMConfig, LLMInstanceConfig
+    from pydantic import SecretStr
+
+    from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
     from ae.core.config.optimization_settings import ExtractionConfig
     from ae.semantic_optimization.context import ArtifactManager
-    from pydantic import SecretStr
 
     ingest_dir = tmp_path / "ingestion"
     ingest_dir.mkdir(parents=True, exist_ok=True)

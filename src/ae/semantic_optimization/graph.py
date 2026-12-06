@@ -41,6 +41,8 @@ class SemanticOptimizationState(TypedDict, total=False):
 
     context: Any  # RunContext
     f1_threshold: float
+    min_train_docs: int
+    strict_f1_threshold: Optional[float]
     max_tool_iterations: int
 
     # Hybrid Anchor + Residual tracking
@@ -52,6 +54,7 @@ class SemanticOptimizationState(TypedDict, total=False):
     # Metrics
     val_f1_history: list[float]
     raw_val_f1_history: list[float]
+    val_strict_f1_history: list[float]
     val_per_field_history: list[dict[str, float]]
     best_f1: float
     best_per_field_f1: dict[str, float]
@@ -78,6 +81,8 @@ class SemanticOptimizationGraph:
         initial_docs: Optional[int] = None,
         step_size: Optional[int] = None,
         pareto_regression_threshold: Optional[float] = None,
+        min_train_docs: Optional[int] = None,
+        strict_f1_threshold: Optional[float] = None,
     ) -> None:
         self.context = context
         self.train_doc_ids = train_doc_ids
@@ -88,6 +93,8 @@ class SemanticOptimizationGraph:
         ctx_init = getattr(context, "initial_docs", None)
         ctx_step = getattr(context, "step_size", None)
         ctx_pareto = getattr(context, "pareto_regression_threshold", None)
+        ctx_min_train = getattr(context, "min_train_docs", None)
+        ctx_strict_thresh = getattr(context, "strict_f1_threshold", None)
         self.initial_docs = (
             initial_docs
             if initial_docs is not None
@@ -97,6 +104,25 @@ class SemanticOptimizationGraph:
             step_size
             if step_size is not None
             else (ctx_step if isinstance(ctx_step, int) and ctx_step >= 1 else 1)
+        )
+        self.min_train_docs = (
+            max(1, int(min_train_docs))
+            if min_train_docs is not None
+            else (
+                max(1, ctx_min_train)
+                if isinstance(ctx_min_train, int) and not isinstance(ctx_min_train, bool)
+                else 6
+            )
+        )
+        self.strict_f1_threshold: Optional[float] = (
+            float(strict_f1_threshold)
+            if strict_f1_threshold is not None
+            else (
+                float(ctx_strict_thresh)
+                if isinstance(ctx_strict_thresh, (int, float))
+                and not isinstance(ctx_strict_thresh, bool)
+                else 0.90
+            )
         )
         self.pareto_regression_threshold = (
             float(pareto_regression_threshold)
@@ -259,6 +285,7 @@ class SemanticOptimizationGraph:
             }
 
         if summary.is_zero_delta:
+            ctx.doc_ids = list(state.get("active_doc_ids") or self.train_doc_ids)
             logger.info(
                 f"Iteration {state['current_iteration']}: Zero-Delta Fast-Forward — skipping rule synthesis and validation."
             )
@@ -398,11 +425,12 @@ class SemanticOptimizationGraph:
         enable_judge: bool,
     ) -> dict[str, Any]:
         """Run extraction + evaluation on val_ids and return micro/macro/per-field metrics."""
+        import dspy
+
         from ae.core.evaluation import TaskMetric
         from ae.core.schema import load_schema_complete
         from ae.core.schema.loader import create_row_converter, load_schema_with_models
         from ae.extraction.agent import UniversalExtractor
-        import dspy
 
         cfg_path_raw = getattr(ctx, "config_path", None)
         cfg_path = cfg_path_raw if isinstance(cfg_path_raw, (str, Path)) else None
@@ -965,8 +993,14 @@ class SemanticOptimizationGraph:
         if state.get("zero_delta_iteration"):
             val_history = state.get("val_f1_history", [])
             raw_val_history = list(state.get("raw_val_f1_history", val_history))
+            val_strict_history = list(state.get("val_strict_f1_history", []))
             val_pf_history = state.get("val_per_field_history", [])
             prev_f1 = val_history[-1] if val_history else float(state.get("best_f1", 0.0))
+            prev_strict_f1 = (
+                val_strict_history[-1]
+                if val_strict_history
+                else float(state.get("best_strict_f1", prev_f1))
+            )
             prev_pf = (
                 dict(val_pf_history[-1])
                 if val_pf_history
@@ -979,6 +1013,7 @@ class SemanticOptimizationGraph:
             return {
                 "val_f1_history": val_history + [prev_f1],
                 "raw_val_f1_history": raw_val_history + [prev_f1],
+                "val_strict_f1_history": val_strict_history + [prev_strict_f1],
                 "val_per_field_history": val_pf_history + [prev_pf],
                 "best_f1": state.get("best_f1", prev_f1),
                 "best_per_field_f1": state.get("best_per_field_f1", prev_pf),
@@ -1000,6 +1035,7 @@ class SemanticOptimizationGraph:
             return {
                 "val_f1_history": state["val_f1_history"] + [0.0],
                 "raw_val_f1_history": list(state.get("raw_val_f1_history", state["val_f1_history"])) + [0.0],
+                "val_strict_f1_history": list(state.get("val_strict_f1_history", [])) + [0.0],
                 "val_per_field_history": state.get("val_per_field_history", []) + [{}],
                 "best_prompt": current_prompt or state["best_prompt"],
                 "best_iteration": state["current_iteration"],
@@ -1583,6 +1619,7 @@ class SemanticOptimizationGraph:
         new_raw_history = list(state.get("raw_val_f1_history", state["val_f1_history"])) + [
             raw_f1_score
         ]
+        new_strict_history = list(state.get("val_strict_f1_history", [])) + [strict_f1_score]
         new_pf_history = state.get("val_per_field_history", []) + [per_field_f1]
 
         if not reverted_to_best and _is_candidate_better(
@@ -1607,6 +1644,7 @@ class SemanticOptimizationGraph:
         return {
             "val_f1_history": new_history,
             "raw_val_f1_history": new_raw_history,
+            "val_strict_f1_history": new_strict_history,
             "val_per_field_history": new_pf_history,
             "best_f1": best_f1,
             "best_per_field_f1": best_per_field_f1,
@@ -1617,14 +1655,57 @@ class SemanticOptimizationGraph:
             "pareto_rollback_history": pareto_history,
         }
 
+    def _early_stop_criteria_met(self, state: SemanticOptimizationState) -> bool:
+        """Return True iff F1 threshold, min_train_docs, and strict_f1_threshold are all met."""
+        val_history = state.get("val_f1_history", [])
+        current_f1 = float(val_history[-1]) if val_history else 0.0
+        f1_thresh = float(state.get("f1_threshold", self.f1_threshold))
+        if current_f1 < f1_thresh:
+            return False
+
+        ctx = state.get("context", self.context)
+        raw_min_docs = state.get("min_train_docs", None)
+        if not isinstance(raw_min_docs, int) or isinstance(raw_min_docs, bool):
+            ctx_min_docs = getattr(ctx, "min_train_docs", None)
+            raw_min_docs = (
+                ctx_min_docs
+                if isinstance(ctx_min_docs, int) and not isinstance(ctx_min_docs, bool)
+                else self.min_train_docs
+            )
+        train_docs = state.get("train_doc_ids", [])
+        active_docs = state.get("active_doc_ids", [])
+        required_docs = min(raw_min_docs, len(train_docs)) if train_docs else raw_min_docs
+        if len(active_docs) < required_docs:
+            return False
+
+        raw_strict_thresh = state.get("strict_f1_threshold", None)
+        if not isinstance(raw_strict_thresh, (int, float)) or isinstance(raw_strict_thresh, bool):
+            ctx_strict = getattr(ctx, "strict_f1_threshold", None)
+            raw_strict_thresh = (
+                float(ctx_strict)
+                if isinstance(ctx_strict, (int, float)) and not isinstance(ctx_strict, bool)
+                else self.strict_f1_threshold
+            )
+
+        if raw_strict_thresh is not None:
+            val_strict_history = state.get("val_strict_f1_history", [])
+            if val_strict_history:
+                current_strict_f1 = float(val_strict_history[-1])
+            else:
+                current_strict_f1 = float(state.get("best_strict_f1", 0.0) or 0.0)
+            if current_strict_f1 < float(raw_strict_thresh):
+                return False
+
+        return True
+
     def _should_continue(self, state: SemanticOptimizationState) -> str:
         """Route to early stop, next iteration, or finalize."""
-        val_history = state.get("val_f1_history", [])
-        current_f1 = val_history[-1] if val_history else 0.0
-
-        if current_f1 >= state["f1_threshold"]:
+        if self._early_stop_criteria_met(state):
+            val_history = state.get("val_f1_history", [])
+            current_f1 = float(val_history[-1]) if val_history else 0.0
             logger.info(
-                f"Early stopping threshold reached: F1 {current_f1:.4f} >= {state['f1_threshold']}"
+                f"Early stopping thresholds reached: F1 {current_f1:.4f} >= {state['f1_threshold']} "
+                f"(active_docs={len(state.get('active_doc_ids', []))})"
             )
             return "early_stop"
 
@@ -1642,9 +1723,7 @@ class SemanticOptimizationGraph:
 
     def _finalize(self, state: SemanticOptimizationState) -> dict[str, Any]:
         """Save final prompt, best iteration artifacts, and metrics summary."""
-        val_history = state.get("val_f1_history", [])
-        current_f1 = val_history[-1] if val_history else 0.0
-        early_stopped = current_f1 >= state["f1_threshold"]
+        early_stopped = self._early_stop_criteria_met(state)
 
         comp_dir = state["context"].artifacts.get_phase_dir("compilation")
         comp_dir.mkdir(parents=True, exist_ok=True)
@@ -1672,6 +1751,7 @@ class SemanticOptimizationGraph:
 
         # Copy best iteration artifacts to root consolidation and generalization directories
         ctx: RunContext = state["context"]
+        ctx.doc_ids = list(state.get("active_doc_ids") or self.train_doc_ids)
         best_cons = ctx.artifacts.get_phase_dir("consolidation", iteration=best_k)
         root_cons = ctx.artifacts.get_phase_dir("consolidation", iteration=None)
         if best_cons.exists() and best_cons != root_cons:
@@ -1725,9 +1805,12 @@ class SemanticOptimizationGraph:
             "zero_delta_iteration": False,
             "context": self.context,
             "f1_threshold": self.f1_threshold,
+            "min_train_docs": self.min_train_docs,
+            "strict_f1_threshold": self.strict_f1_threshold,
             "max_tool_iterations": self.max_tool_iterations,
             "val_f1_history": [],
             "raw_val_f1_history": [],
+            "val_strict_f1_history": [],
             "val_per_field_history": [],
             "best_f1": 0.0,
             "best_per_field_f1": {},

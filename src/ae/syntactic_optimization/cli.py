@@ -11,18 +11,22 @@ import threading
 from pathlib import Path
 from typing import List, Optional
 
+from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
 from ae.core.storage import (
     AgentRepository,
+    DataSplitRepository,
     DocumentRepository,
     GroundTruthRepository,
-    DataSplitRepository,
 )
 from ae.extraction.manager import AgentManager
 from ae.syntactic_optimization.dataset_builder import DatasetBuilder
-from ae.syntactic_optimization.use_case import OptimizeAgentRequest, SyntacticOptimizationUseCase, OptimizeAgentResponse
 from ae.syntactic_optimization.tracking import ExperimentTracker
-from ae.core.cli import run_cli_use_case
+from ae.syntactic_optimization.use_case import (
+    OptimizeAgentRequest,
+    OptimizeAgentResponse,
+    SyntacticOptimizationUseCase,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +64,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run pre-flight validation checks on datasets and configurations without starting optimization",
     )
+    add_dataset_arguments(parser)
 
     return parser
 
@@ -244,6 +249,9 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             dry_run=args.dry_run,
             enable_semantic_judge=getattr(settings.syntactic_optimization, "enable_semantic_judge", True),
             config_path=args.config,
+            ingestion_dir=settings.paths.ingestion_dir,
+            agents_dir=settings.paths.agents_dir,
+            history_dir=settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization",
         )
 
     def execute_use_case(request: OptimizeAgentRequest) -> OptimizeAgentResponse:
@@ -295,7 +303,10 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
                 teacher_lm = teacher_lm_container.get("lm")
                 if student_lm is not None:
                     from ae.core.llm.history_logger import save_optimization_history
-                    history_dir = Path("research/experiments/_runtime/logs/llm/syntactic_optimization")
+                    history_dir = (
+                        request.history_dir
+                        or (settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization")
+                    )
                     save_optimization_history(student_lm, teacher_lm, history_dir)
 
     def format_response(response: OptimizeAgentResponse) -> int:

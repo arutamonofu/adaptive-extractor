@@ -1,11 +1,12 @@
 """DSPy Signatures for Column-related reverse engineering tasks."""
 
 import dspy
+
 from ae.semantic_optimization.models import (
-    PositiveColumnsOutput,
     ConsolidatedColumnsOutput,
-    NegativeColumnsOutput,
     GeneralizedColumnsOutput,
+    NegativeColumnsOutput,
+    PositiveColumnsOutput,
     PromptContradictionAuditOutput,
     PromptHarmonizationOutput,
 )
@@ -327,6 +328,7 @@ Refine and augment the user's baseline prompt while detecting Ground Truth error
 12. EVIDENCE-GROUNDED EXCLUSIONS: Never add prohibitions or exclusions to `Column_Exclusion_Instructions` unless they are explicitly supported by `negative_columns_analyses`, `baseline_prompt`, or `expert_rulings`. Never invent ungrounded exclusions when no negative candidates support them.
 13. MODALITY NEUTRALITY: Never narrow allowed source locations or document modalities (such as restricting extraction to tables only or excluding narrative prose, captions, or figures) merely because observed training examples came from one layout, unless `baseline_prompt`, `expert_rulings`, or `global_record_constraints` explicitly require it.
 14. FORMAT PRECEDENCE VS SOURCE EXCLUSION: Express format-priority or tie-breaking rules for records originating from a specific source as conditional rules inside `Transformation_Instructions`, never as a global source exclusion in `Column_Exclusion_Instructions`.
+15. GLOBAL CONSTRAINT ISOLATION: `global_record_constraints` is strictly read-only context for consistency. NEVER copy, repeat, or duplicate row-level inclusion/exclusion rules from `global_record_constraints` into `Column_Inclusion_Instructions` or `Column_Exclusion_Instructions`.
 </execution_constraints>
 
 <synthesis_directives>
@@ -410,7 +412,7 @@ Return response strictly matching the JSON structure below.
     consolidated_policy: str = dspy.InputField(desc="Consolidated column semantic core and policy (.json)")
     expert_rulings: str = dspy.InputField(desc="Authoritative human expert rulings and constraints (.txt)")
     global_record_constraints: str = dspy.InputField(
-        desc="Read-only global record-selection expert rulings that column rules must not contradict (.txt)"
+        desc="Read-only global record-selection expert rulings that column rules must not contradict or copy (.txt)"
     )
 
     generalization: GeneralizedColumnsOutput = dspy.OutputField(desc="Generalized column instructions result")
@@ -440,8 +442,8 @@ Identify every cross-section contradiction between `EXPERT RULINGS`, `RECORD SEL
 
 class PromptHarmonization(dspy.Signature):
     """<mission>
-Perform Contradiction-First Sectional Harmonization of the assembled extraction prompt across all record-selection and column-specific sections.
-Detect and resolve cross-section contradictions FIRST, then preserve unaffected column sections with minimal-diff isolation while seamlessly integrating non-conflicting baseline rules and authoritative expert rulings.
+Perform Contradiction-First Sectional Patch Harmonization of the active/unlocked extraction prompt sections (`draft_prompt`).
+Detect and resolve cross-section contradictions FIRST, then emit ONLY modified/patched sections (preserving `---` separators and uppercase `FIELD_NAME` headers) without duplicating global rules across column sections or re-emitting unaffected sections.
 </mission>
 
 <execution_constraints>
@@ -451,16 +453,16 @@ Detect and resolve cross-section contradictions FIRST, then preserve unaffected 
    - conflicts between `baseline_prompt` tool/assembly mechanisms and field transformation rules;
    - modality/source priority conflicts: a local format preference or binding precedence within one modality (e.g., tables, figures, schemes, or charts) applies ONLY to records originating from that source and must NOT block extracting standalone records from other modalities permitted by `RECORD SELECTION` or `EXPERT RULINGS`.
    Apply specificity precedence: a local `footnote`, `superscript`, `caption`, or `legend` mapping explicitly defining an abbreviated header or code takes precedence over any general rule to preserve the raw form of standalone terms; otherwise preserve the source format. Explicitly separate the scopes of conflicting rules and document every resolved contradiction in `harmonization_notes`.
-2. SECTIONAL ISOLATION & MINIMAL-DIFF PRESERVATION (STEP 2): Preserve the plain-text section structure separated by `---` (Preamble, Expert Rulings if present, RECORD SELECTION, each FIELD section in uppercase, and REASONING STYLE only if already present in `draft_prompt`). Keep each section self-contained and do NOT alter, dilute, or reword rules in unaffected/locked column sections that have no cross-section contradiction.
+2. SECTIONAL PATCH HARMONIZATION & MINIMAL-DIFF ISOLATION (STEP 2): Preserve the plain-text section structure separated by `---` (Preamble, EXPERT RULINGS if present, RECORD SELECTION, each FIELD section in uppercase, and REASONING STYLE only if already present in `draft_prompt`). Emit ONLY patched/modified sections (via `patches`, `updated_sections`, or `harmonized_prompt` containing only the changed/conflicting sections separated by `---`). Do NOT copy or multiply global constraints from `EXPERT RULINGS` or `RECORD SELECTION` into individual column sections, and do NOT re-emit or alter unaffected/locked column sections.
 3. CROSS-COLUMN ALIGNMENT: Ensure dependent fields (e.g. a measurement value and its unit/relation, or an entity ID and its structure) explicitly reference each other consistently without mutating unrelated columns.
 4. BASELINE PRESERVATION: Integrate the domain persona, scope, and non-conflicting extraction guidelines from `baseline_prompt` into the appropriate sections of the prompt, explicitly retaining conditional assembly/derivation workflows (e.g., combining templates/scaffolds with separate modifiers or identifiers across figures/tables), visual-inspection directives, and usage rules for any tools declared in `extraction_schema`, while stripping external wrapper syntax (e.g., XML tags, code assignments, or raw JSON schema dumps) or conflicting output-format examples.
-5. Do NOT dilute, make conditional, or delete explicit schema/baseline default-value rules (e.g., default relation operator or missing-value sentinel) or specific Inclusion, Exclusion, or Transformation rules discovered for individual columns; only deduplicate verbatim redundancy and harmonize genuine contradictions.
+5. Do NOT dilute, make conditional, or delete explicit schema/baseline default-value rules (e.g., default relation operator or missing-value sentinel) or specific Inclusion, Exclusion, or Transformation rules discovered for individual columns; deduplicate cross-section repetition of global constraints and harmonize genuine contradictions without multiplying rules across columns.
 6. GENERALIZE MECHANISMS: When rules mention resolving abbreviations or labels via table footnotes, superscripts, legends, or captions, keep the mechanism general (any footnote/superscript/index marker) rather than overfitting to one marker style.
-7. Write the final harmonized prompt strictly in clean English; strip any accidental CJK or other foreign-script characters.
+7. Write the final harmonized sections strictly in clean English; strip any accidental CJK or other foreign-script characters.
 </execution_constraints>"""
     extraction_schema: str = dspy.InputField(desc="Schema definition (.yaml)")
     baseline_prompt: str = dspy.InputField(desc="Original user baseline prompt (.txt)")
     expert_rulings: str = dspy.InputField(desc="Authoritative human expert rulings (.txt)")
-    draft_prompt: str = dspy.InputField(desc="Draft assembled prompt containing all synthesized row and column rules")
+    draft_prompt: str = dspy.InputField(desc="Draft prompt containing active/unlocked sections requiring harmonization")
 
-    harmonization: PromptHarmonizationOutput = dspy.OutputField(desc="Harmonized final prompt and notes")
+    harmonization: PromptHarmonizationOutput = dspy.OutputField(desc="Sectional harmonization patches or modified sections and notes")

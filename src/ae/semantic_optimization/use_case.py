@@ -4,16 +4,17 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional
+
 import dspy
 
-from ae.core.llm import LMProvider, DSPyLMAdapter
+from ae.core.llm import DSPyLMAdapter
 from ae.semantic_optimization.context import RunContext
 from ae.semantic_optimization.steps import (
-    run_positive_analysis,
     run_consolidation,
-    run_negative_analysis,
     run_generalization,
+    run_negative_analysis,
+    run_positive_analysis,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,10 +33,13 @@ class SemanticOptimizationRequest:
     re_client: Optional[Any] = None   # Dedicated SemanticOptimizationClient
     val_doc_ids: Optional[List[str]] = None
     f1_threshold: float = 0.95
+    min_train_docs: int = 6
+    strict_f1_threshold: float = 0.90
     max_tool_iterations: int = 5
     initial_docs: int = 2
     step_size: int = 2
     row_batch_size: int = 5
+    column_batch_size: int = 10
     max_rows_per_doc: int = 20
     harmonize_prompt: bool = True
     resume: bool = False          # resume from cache
@@ -51,6 +55,7 @@ class SemanticOptimizationRequest:
     residual_enabled: bool = True
     residual_fallback_threshold: float = 0.35
     residual_skip_f1: float = 0.98
+    residual_min_col_f1: float = 0.90
     residual_max_examples_per_sig: int = 3
     residual_max_fn_rows: int = 8
     residual_max_fp_rows: int = 10
@@ -105,7 +110,10 @@ class SemanticOptimizationUseCase:
             pdf_dir=request.pdf_dir,
             initial_docs=request.initial_docs,
             step_size=request.step_size,
+            min_train_docs=request.min_train_docs,
+            strict_f1_threshold=request.strict_f1_threshold,
             row_batch_size=request.row_batch_size,
+            column_batch_size=request.column_batch_size,
             max_rows_per_doc=request.max_rows_per_doc,
             harmonize_prompt=request.harmonize_prompt,
             max_tool_iterations=request.max_tool_iterations,
@@ -118,6 +126,7 @@ class SemanticOptimizationUseCase:
             residual_enabled=request.residual_enabled,
             residual_fallback_threshold=request.residual_fallback_threshold,
             residual_skip_f1=request.residual_skip_f1,
+            residual_min_col_f1=request.residual_min_col_f1,
             residual_max_examples_per_sig=request.residual_max_examples_per_sig,
             residual_max_fn_rows=request.residual_max_fn_rows,
             residual_max_fp_rows=request.residual_max_fp_rows,

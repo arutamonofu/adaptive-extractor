@@ -9,7 +9,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import dspy
 import pandas as pd
@@ -47,6 +47,7 @@ from ae.semantic_optimization.steps.positive_analysis import (
     _is_numeric_like,
     _normalize_cell_for_match,
     are_field_values_equivalent,
+    partition_items_by_row,
     prepare_prompt_table,
     sanitize_positive_columns_output,
     select_representative_rows,
@@ -428,30 +429,8 @@ def _partition_items_by_row(
     items: list[Any],
     batch_row_ids: list[str],
 ) -> dict[str, list[Any]]:
-    """Partition DSPy output items by row_id into buckets keyed by batch_row_ids."""
-    by_row: dict[str, list[Any]] = {r_id: [] for r_id in batch_row_ids}
-    if not batch_row_ids:
-        return by_row
-    for item in items:
-        raw_r_id = getattr(item, "row_id", "") or ""
-        if raw_r_id in by_row:
-            target_r_id = raw_r_id
-        else:
-            m = re.search(r"(\d+)", str(raw_r_id))
-            if m:
-                idx = int(m.group(1))
-                if f"row_{idx}" in by_row:
-                    target_r_id = f"row_{idx}"
-                elif 1 <= idx <= len(batch_row_ids):
-                    target_r_id = batch_row_ids[idx - 1]
-                else:
-                    target_r_id = batch_row_ids[0]
-            else:
-                target_r_id = batch_row_ids[0]
-        if hasattr(item, "row_id"):
-            item.row_id = target_r_id
-        by_row[target_r_id].append(item)
-    return by_row
+    """Partition DSPy output items by row_id into buckets keyed strictly by batch_row_ids."""
+    return partition_items_by_row(items, batch_row_ids)
 
 
 def _cached_residual_artifacts_exist(
@@ -745,11 +724,24 @@ def run_residual_analysis(
 
     fallback_thresh = float(getattr(context, "residual_fallback_threshold", 0.35))
     skip_f1 = float(getattr(context, "residual_skip_f1", 0.98))
+    raw_min_col_f1 = getattr(context, "residual_min_col_f1", 0.90)
+    min_col_f1 = (
+        float(raw_min_col_f1)
+        if isinstance(raw_min_col_f1, (int, float)) and not isinstance(raw_min_col_f1, bool)
+        else 0.90
+    )
     max_per_sig = int(getattr(context, "residual_max_examples_per_sig", 3))
     max_fn_rows = int(getattr(context, "residual_max_fn_rows", 8))
     max_fp_rows = int(getattr(context, "residual_max_fp_rows", 10))
     raw_batch_size = getattr(context, "row_batch_size", 5)
     batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+    raw_col_batch_size = getattr(context, "column_batch_size", 10)
+    col_batch_size = max(
+        1,
+        raw_col_batch_size
+        if isinstance(raw_col_batch_size, int) and raw_col_batch_size >= 1
+        else 10,
+    )
 
     def _equiv_fn(field_name: str, pred_val: Any, gt_val: Any) -> bool:
         return are_field_values_equivalent(
@@ -778,12 +770,39 @@ def run_residual_analysis(
         df_doc_with_id = prepare_prompt_table(df_doc, schema_fields)
         gt_table_csv = df_doc_with_id.to_csv(index=False)
 
+        def _safe_prim(v: Any, default: Any = None) -> Any:
+            return v if isinstance(v, (str, int, float, bool, type(None))) else default
+
         canonical_text = doc_repo.get_canonical_manifest_text(norm_doc_id) or raw_text
         ext_model_id = ""
+        agent_thinking_level = None
+        structured_output_batch_size = 0
+        judge_thinking_level = None
         re_client = getattr(context, "re_client", None)
         ext_cfg = getattr(re_client, "extraction_config", None) if re_client is not None else None
         if ext_cfg is not None:
             ext_model_id = str(getattr(ext_cfg, "model", ""))
+            agent_thinking_level = _safe_prim(getattr(ext_cfg, "agent_thinking_level", None))
+            structured_output_batch_size = _safe_prim(
+                getattr(ext_cfg, "structured_output_batch_size", 0), 0
+            )
+            ext_model_spec = getattr(ext_cfg, "model", None)
+            judge_thinking_level = _safe_prim(
+                getattr(getattr(ext_model_spec, "gemini", None), "thinking_level", None)
+            )
+        try:
+            llm_cfg_opt = getattr(settings, "llm", None) or getattr(
+                getattr(settings, "syntactic_optimization", None), "llm", None
+            )
+            judge_cfg_opt = getattr(llm_cfg_opt, "semantic_judge", None)
+            student_cfg_opt = getattr(llm_cfg_opt, "student", None)
+            if judge_cfg_opt is not None and judge_cfg_opt != student_cfg_opt:
+                judge_thinking_level = _safe_prim(
+                    getattr(getattr(judge_cfg_opt, "gemini", None), "thinking_level", None),
+                    judge_thinking_level,
+                )
+        except Exception:
+            pass
 
         doc_input_hash = hashlib.sha256(
             json.dumps(
@@ -798,6 +817,15 @@ def run_residual_analysis(
                     "ext_model": ext_model_id,
                     "fallback_thresh": float(fallback_thresh),
                     "skip_f1": float(skip_f1),
+                    "min_col_f1": float(min_col_f1),
+                    "max_per_sig": int(max_per_sig),
+                    "max_fn_rows": int(max_fn_rows),
+                    "max_fp_rows": int(max_fp_rows),
+                    "row_batch_size": int(batch_size),
+                    "column_batch_size": int(col_batch_size),
+                    "agent_thinking_level": agent_thinking_level,
+                    "structured_output_batch_size": structured_output_batch_size,
+                    "judge_thinking_level": judge_thinking_level,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -941,11 +969,20 @@ def run_residual_analysis(
             summary.fallback_doc_ids.append(doc_id)
             continue
 
-        # Guardrail 2: Zero-Delta Fast-Forward
+        # Guardrail 2: Zero-Delta Fast-Forward (requires BOTH doc F1 and per-column F1 floor)
+        field_scores = eval_res.get("field_scores") or eval_res.get("fields") or {}
+        field_totals = eval_res.get("field_total") or {}
+        evaluated_col_scores = [
+            float(score)
+            for fname, score in field_scores.items()
+            if (not field_totals or field_totals.get(fname, 0) > 0)
+        ]
+        min_observed_col_f1 = min(evaluated_col_scores) if evaluated_col_scores else 1.0
         no_discrepancies = not fn_pairs and not fp_pairs and not mismatch_pairs
-        if no_discrepancies or doc_f1 >= skip_f1:
+        if no_discrepancies or (doc_f1 >= skip_f1 and min_observed_col_f1 >= min_col_f1):
             logger.info(
-                f"Zero-Delta Fast-Forward for {norm_doc_id}: F1={doc_f1:.3f} "
+                f"Zero-Delta Fast-Forward for {norm_doc_id}: F1={doc_f1:.3f}, "
+                f"min_col_F1={min_observed_col_f1:.3f} "
                 f"(TP={len(tp_pairs)}, FN={len(fn_pairs)}, FP={len(fp_pairs)}, Mismatch={len(mismatch_pairs)}). "
                 "Skipping reasoning LLM calls."
             )
@@ -1084,28 +1121,43 @@ def run_residual_analysis(
                         b_pos = non_empty_fn_indices[start_i : start_i + batch_size]
                         batch_df = fn_col_df.iloc[b_pos]
                         batch_row_ids = [str(r) for r in batch_df["row_id"].tolist()]
-                        logger.info(
-                            f"Calling PositiveColumnAnalysis for missed FN rows {norm_doc_id} {batch_row_ids}"
-                        )
-                        fn_col_resp = pos_col_pred(
-                            extraction_schema=context.schema,
-                            baseline_prompt=current_prompt,
-                            raw_text=raw_text,
-                            gt_table=gt_table_csv,
-                            target_gt_row=batch_df.to_csv(index=False),
-                        )
-                        partitioned = _partition_items_by_row(
-                            fn_col_resp.analysis.fields, batch_row_ids
-                        )
-                        for r_id in batch_row_ids:
-                            _save_merged_positive_columns(
-                                context,
-                                norm_doc_id,
-                                r_id,
-                                partitioned[r_id],
-                                overwrite_existing=(r_id not in written_pos_rows),
+                        active_fn_cols = [
+                            c
+                            for c in batch_df.columns
+                            if c != "row_id"
+                            and (not restrict_to_mismatched or c.lower().strip() in mismatched_col_names)
+                            and any(pd.notna(v) and str(v).strip() != "" for v in batch_df[c].tolist())
+                        ]
+                        fn_col_batches = [
+                            active_fn_cols[c_i : c_i + col_batch_size]
+                            for c_i in range(0, len(active_fn_cols), col_batch_size)
+                        ]
+                        for col_chunk in fn_col_batches:
+                            chunk_df = batch_df[["row_id", *col_chunk]]
+                            logger.info(
+                                f"Calling PositiveColumnAnalysis for missed FN rows {norm_doc_id} "
+                                f"rows={batch_row_ids} cols={len(col_chunk)}"
                             )
-                            written_pos_rows.add(r_id)
+                            fn_col_resp = pos_col_pred(
+                                extraction_schema=context.schema,
+                                baseline_prompt=current_prompt,
+                                raw_text=raw_text,
+                                gt_table=gt_table_csv,
+                                target_gt_row=chunk_df.to_csv(index=False),
+                            )
+                            partitioned = _partition_items_by_row(
+                                fn_col_resp.analysis.fields, batch_row_ids
+                            )
+                            for r_id in batch_row_ids:
+                                if partitioned[r_id]:
+                                    _save_merged_positive_columns(
+                                        context,
+                                        norm_doc_id,
+                                        r_id,
+                                        partitioned[r_id],
+                                        overwrite_existing=(r_id not in written_pos_rows),
+                                    )
+                                    written_pos_rows.add(r_id)
 
             # B. False Positive Rows -> ResidualNegativeRowAnalysis
             if fp_pairs:
@@ -1166,71 +1218,96 @@ def run_residual_analysis(
                 for start_i in range(0, len(selected_mismatches), batch_size):
                     batch_items = selected_mismatches[start_i : start_i + batch_size]
                     batch_row_ids = [item["row_id"] for item in batch_items]
-                    payload = []
-                    for item in batch_items:
-                        occ = item["occurrence_count_in_doc"]
-                        m_list = [
-                            {
-                                "field_name": fname,
-                                "predicted_value": (
-                                    None
-                                    if _is_value_na(info["pred"])
-                                    else str(info["pred"]).strip()
-                                ),
-                                "gt_value": (
-                                    None
-                                    if _is_value_na(info["gold"])
-                                    else str(info["gold"]).strip()
-                                ),
-                                "mismatch_type": _classify_field_mismatch(
-                                    info["pred"], info["gold"], info.get("reason")
-                                ),
-                                "occurrence_count_in_doc": occ,
-                            }
-                            for fname, info in sorted(item["mismatched_fields"].items())
-                        ]
-                        payload.append(
-                            {
-                                "row_id": item["row_id"],
-                                "row_context": item["row_context"],
-                                "mismatches": m_list,
-                            }
+                    batch_mismatched_cols = sorted(
+                        {
+                            fname
+                            for item in batch_items
+                            for fname in item["mismatched_fields"].keys()
+                        }
+                    )
+                    res_col_batches = [
+                        batch_mismatched_cols[c_i : c_i + col_batch_size]
+                        for c_i in range(0, len(batch_mismatched_cols), col_batch_size)
+                    ]
+                    for col_chunk in res_col_batches:
+                        col_chunk_set = set(col_chunk)
+                        payload = []
+                        active_batch_row_ids: list[str] = []
+                        for item in batch_items:
+                            occ = item["occurrence_count_in_doc"]
+                            m_list = [
+                                {
+                                    "field_name": fname,
+                                    "predicted_value": (
+                                        None
+                                        if _is_value_na(info["pred"])
+                                        else str(info["pred"]).strip()
+                                    ),
+                                    "gt_value": (
+                                        None
+                                        if _is_value_na(info["gold"])
+                                        else str(info["gold"]).strip()
+                                    ),
+                                    "mismatch_type": _classify_field_mismatch(
+                                        info["pred"], info["gold"], info.get("reason")
+                                    ),
+                                    "occurrence_count_in_doc": occ,
+                                }
+                                for fname, info in sorted(item["mismatched_fields"].items())
+                                if fname in col_chunk_set
+                            ]
+                            if not m_list:
+                                continue
+                            active_batch_row_ids.append(item["row_id"])
+                            payload.append(
+                                {
+                                    "row_id": item["row_id"],
+                                    "row_context": item["row_context"],
+                                    "mismatches": m_list,
+                                }
+                            )
+                        if not payload:
+                            continue
+
+                        logger.info(
+                            f"Calling ResidualColumnAnalysis for {norm_doc_id} "
+                            f"rows={active_batch_row_ids} cols={len(col_chunk)}"
+                        )
+                        col_resp = res_col_pred(
+                            extraction_schema=context.schema,
+                            current_prompt=current_prompt,
+                            raw_text=raw_text,
+                            gt_table=gt_table_csv,
+                            mismatched_rows_context=json.dumps(payload, ensure_ascii=False, indent=2),
+                        )
+                        res_out: ResidualColumnsOutput = col_resp.analysis
+
+                        pos_by_row = _partition_items_by_row(
+                            res_out.positive_fields, active_batch_row_ids
+                        )
+                        neg_by_row = _partition_items_by_row(
+                            res_out.negative_fields, active_batch_row_ids
                         )
 
-                    logger.info(
-                        f"Calling ResidualColumnAnalysis for {norm_doc_id} batch {batch_row_ids}"
-                    )
-                    col_resp = res_col_pred(
-                        extraction_schema=context.schema,
-                        current_prompt=current_prompt,
-                        raw_text=raw_text,
-                        gt_table=gt_table_csv,
-                        mismatched_rows_context=json.dumps(payload, ensure_ascii=False, indent=2),
-                    )
-                    res_out: ResidualColumnsOutput = col_resp.analysis
-
-                    pos_by_row = _partition_items_by_row(res_out.positive_fields, batch_row_ids)
-                    neg_by_row = _partition_items_by_row(res_out.negative_fields, batch_row_ids)
-
-                    for r_id in batch_row_ids:
-                        if pos_by_row[r_id]:
-                            _save_merged_positive_columns(
-                                context,
-                                norm_doc_id,
-                                r_id,
-                                pos_by_row[r_id],
-                                overwrite_existing=(r_id not in written_pos_rows),
-                            )
-                            written_pos_rows.add(r_id)
-                        if neg_by_row[r_id]:
-                            _save_merged_negative_columns(
-                                context,
-                                norm_doc_id,
-                                r_id,
-                                neg_by_row[r_id],
-                                overwrite_existing=(r_id not in written_neg_rows),
-                            )
-                            written_neg_rows.add(r_id)
+                        for r_id in active_batch_row_ids:
+                            if pos_by_row[r_id]:
+                                _save_merged_positive_columns(
+                                    context,
+                                    norm_doc_id,
+                                    r_id,
+                                    pos_by_row[r_id],
+                                    overwrite_existing=(r_id not in written_pos_rows),
+                                )
+                                written_pos_rows.add(r_id)
+                            if neg_by_row[r_id]:
+                                _save_merged_negative_columns(
+                                    context,
+                                    norm_doc_id,
+                                    r_id,
+                                    neg_by_row[r_id],
+                                    overwrite_existing=(r_id not in written_neg_rows),
+                                )
+                                written_neg_rows.add(r_id)
 
         doc_report = ResidualDocReport(
             doc_id=norm_doc_id,

@@ -5,9 +5,10 @@ import contextlib
 import logging
 import math
 import re
-from pathlib import Path
-import pandas as pd
+from typing import Any
+
 import dspy
+import pandas as pd
 import yaml
 
 from ae.core.schema.validators import (
@@ -16,12 +17,12 @@ from ae.core.schema.validators import (
     normalize_validator_spec,
     supports_value_comparison,
 )
-from ae.core.utils import normalize_document_key
 from ae.core.storage.documents import DocumentRepository
+from ae.core.utils import normalize_document_key
 from ae.semantic_optimization.context import RunContext
-from ae.semantic_optimization.models import PositiveRowsOutput, PositiveColumnsOutput, REConflict
-from ae.semantic_optimization.signatures import PositiveRowAnalysis, PositiveColumnAnalysis
 from ae.semantic_optimization.hitl import _get_id_column
+from ae.semantic_optimization.models import PositiveColumnsOutput, PositiveRowsOutput, REConflict
+from ae.semantic_optimization.signatures import PositiveColumnAnalysis, PositiveRowAnalysis
 from ae.semantic_optimization.steps.visual_prep import prepare_document_visuals
 
 logger = logging.getLogger(__name__)
@@ -528,6 +529,41 @@ def select_representative_rows(
     return df_doc_with_id.iloc[sorted(selected)].copy()
 
 
+def partition_items_by_row(
+    items: list[Any],
+    batch_row_ids: list[str],
+) -> dict[str, list[Any]]:
+    """Partition DSPy output items by row_id into buckets keyed strictly by batch_row_ids."""
+    by_row: dict[str, list[Any]] = {r_id: [] for r_id in batch_row_ids}
+    if not batch_row_ids:
+        return by_row
+    for item in items:
+        raw_r_id = str(getattr(item, "row_id", "") or "").strip()
+        if raw_r_id in by_row:
+            target_r_id = raw_r_id
+        else:
+            m = re.fullmatch(r"(?:row_)?(\d+)", raw_r_id, re.IGNORECASE)
+            if m:
+                idx = int(m.group(1))
+                cand_id = f"row_{idx}"
+                if cand_id in by_row:
+                    target_r_id = cand_id
+                elif not raw_r_id.lower().startswith("row_") and 1 <= idx <= len(batch_row_ids):
+                    target_r_id = batch_row_ids[idx - 1]
+                else:
+                    raise ValueError(
+                        f"Invalid or out-of-batch row_id {raw_r_id!r}; expected one of {batch_row_ids}"
+                    )
+            else:
+                raise ValueError(
+                    f"Invalid or missing row_id {raw_r_id!r}; expected one of {batch_row_ids}"
+                )
+        if hasattr(item, "row_id"):
+            item.row_id = target_r_id
+        by_row[target_r_id].append(item)
+    return by_row
+
+
 def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None = None) -> None:
     """Execute Phase 1.1 and 1.2 Positive Analysis for train documents."""
     logger.info("Starting Phase 1: Positive Analysis")
@@ -612,7 +648,7 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 )
                 return response.analysis
 
-            row_analysis = context.artifacts.load_or_compute(
+            context.artifacts.load_or_compute(
                 row_artifact_path,
                 compute_rows,
                 PositiveRowsOutput,
@@ -645,6 +681,13 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
 
             raw_batch_size = getattr(context, "row_batch_size", 5)
             batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+            raw_col_batch_size = getattr(context, "column_batch_size", 10)
+            col_batch_size = max(
+                1,
+                raw_col_batch_size
+                if isinstance(raw_col_batch_size, int) and raw_col_batch_size >= 1
+                else 10,
+            )
 
             # Collect sampled row positions that have populated fields and require computation
             pending_positions: list[int] = []
@@ -675,41 +718,33 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 else:
                     pending_positions.append(pos_idx)
 
-            # Process pending rows in batches of `batch_size`
+            # Process pending rows in batches of `batch_size` and columns in batches of `col_batch_size`
             for start_idx in range(0, len(pending_positions), batch_size):
                 batch_positions = pending_positions[start_idx : start_idx + batch_size]
                 batch_df = sampled_cols_df.iloc[batch_positions]
                 batch_row_ids = [str(r) for r in batch_df["row_id"].tolist()]
-                target_gt_rows_csv = batch_df.to_csv(index=False)
+                active_cols = [
+                    c
+                    for c in batch_df.columns
+                    if c != "row_id"
+                    and any(pd.notna(v) and str(v).strip() != "" for v in batch_df[c].tolist())
+                ]
+                col_batches = [
+                    active_cols[c_i : c_i + col_batch_size]
+                    for c_i in range(0, len(active_cols), col_batch_size)
+                ]
+                if not col_batches:
+                    continue
 
-                if len(batch_positions) == 1:
-                    single_row_id = batch_row_ids[0]
-                    col_artifact_path = context.artifacts.get_path(
-                        "positive", "columns", f"{norm_doc_id}_{single_row_id}.json", iteration=None
-                    )
+                fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
+                fields_by_row: dict[str, list] = {r_id: [] for r_id in batch_row_ids}
 
-                    def compute_single_column(t_row=target_gt_rows_csv, r_id=single_row_id):
-                        fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
-                        logger.info(f"Calling PositiveColumnAnalysis LLM for {norm_doc_id} {r_id}")
-                        response = col_predictor(
-                            extraction_schema=context.schema,
-                            baseline_prompt=context.baseline_prompt,
-                            raw_text=fresh_col_text,
-                            gt_table=gt_table_csv,
-                            target_gt_row=t_row,
-                        )
-                        return sanitize_positive_columns_output(response.analysis, context.schema)
-
-                    context.artifacts.load_or_compute(
-                        col_artifact_path,
-                        compute_single_column,
-                        PositiveColumnsOutput,
-                        force_recompute=True,
-                    )
-                else:
-                    fresh_col_text = doc_repo.get(norm_doc_id) or raw_text
+                for col_chunk in col_batches:
+                    chunk_df = batch_df[["row_id", *col_chunk]]
+                    target_gt_rows_csv = chunk_df.to_csv(index=False)
                     logger.info(
-                        f"Calling PositiveColumnAnalysis LLM for {norm_doc_id} batch {batch_row_ids}"
+                        f"Calling PositiveColumnAnalysis LLM for {norm_doc_id} "
+                        f"rows={batch_row_ids} cols={len(col_chunk)}"
                     )
                     response = col_predictor(
                         extraction_schema=context.schema,
@@ -721,37 +756,30 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     batch_analysis: PositiveColumnsOutput = sanitize_positive_columns_output(
                         response.analysis, context.schema
                     )
+                    if len(batch_row_ids) == 1:
+                        single_row_id = batch_row_ids[0]
+                        for f_item in batch_analysis.fields:
+                            raw_r_id = str(getattr(f_item, "row_id", "") or "").strip()
+                            if raw_r_id and raw_r_id != single_row_id:
+                                partition_items_by_row([f_item], batch_row_ids)
+                            elif hasattr(f_item, "row_id"):
+                                f_item.row_id = single_row_id
+                            fields_by_row[single_row_id].append(f_item)
+                    else:
+                        partitioned = partition_items_by_row(batch_analysis.fields, batch_row_ids)
+                        for r_id in batch_row_ids:
+                            fields_by_row[r_id].extend(partitioned[r_id])
 
-                    # Partition fields by row_id and save per-row artifacts
-                    fields_by_row: dict[str, list] = {r_id: [] for r_id in batch_row_ids}
-                    for f_item in batch_analysis.fields:
-                        raw_r_id = getattr(f_item, "row_id", "") or ""
-                        if raw_r_id in fields_by_row:
-                            target_r_id = raw_r_id
-                        else:
-                            m = re.search(r"(\d+)", str(raw_r_id))
-                            if m:
-                                idx = int(m.group(1))
-                                if f"row_{idx}" in fields_by_row:
-                                    target_r_id = f"row_{idx}"
-                                elif 1 <= idx <= len(batch_row_ids):
-                                    target_r_id = batch_row_ids[idx - 1]
-                                else:
-                                    target_r_id = batch_row_ids[0]
-                            else:
-                                target_r_id = batch_row_ids[0]
-                        fields_by_row[target_r_id].append(f_item)
-
-                    for r_id in batch_row_ids:
-                        col_artifact_path = context.artifacts.get_path(
-                            "positive", "columns", f"{norm_doc_id}_{r_id}.json", iteration=None
-                        )
-                        row_output = PositiveColumnsOutput(fields=fields_by_row[r_id])
-                        context.artifacts.load_or_compute(
-                            col_artifact_path,
-                            lambda out=row_output: out,
-                            PositiveColumnsOutput,
-                            force_recompute=True,
-                        )
+                for r_id in batch_row_ids:
+                    col_artifact_path = context.artifacts.get_path(
+                        "positive", "columns", f"{norm_doc_id}_{r_id}.json", iteration=None
+                    )
+                    row_output = PositiveColumnsOutput(fields=fields_by_row[r_id])
+                    context.artifacts.load_or_compute(
+                        col_artifact_path,
+                        lambda out=row_output: out,
+                        PositiveColumnsOutput,
+                        force_recompute=True,
+                    )
 
     logger.info("Finished Phase 1: Positive Analysis")

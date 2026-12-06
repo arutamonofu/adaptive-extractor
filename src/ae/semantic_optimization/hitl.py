@@ -9,11 +9,11 @@ Manages:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import logging
 import re
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -332,6 +332,28 @@ _TOPIC_STOPWORDS = frozenset(
 )
 
 
+_CONCRETE_UNIT_VAL_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:[µuμnmkp]?(?:g|l|m|mol)|iu|cfu)(?:/[µuμnmk]?[gl]|/h|/min)?\b",
+    re.IGNORECASE,
+)
+_ROW_LITERAL_RE = re.compile(r"\b(?:gap_)?row_\d+\b", re.IGNORECASE)
+_DOC_LITERAL_RE = re.compile(r"\bdoc(?:ument)?[_-]?\d+\b", re.IGNORECASE)
+_TABLE_FIG_LITERAL_RE = re.compile(r"\b(?:table|fig(?:ure)?|scheme)\s+\d+\b", re.IGNORECASE)
+_INSTANCE_PATCH_LITERAL_RE = re.compile(
+    r"(?:\bfor\s+(?:compound|entry|sample|record)\s+[A-Za-z0-9_-]{1,12}\b"
+    r"|\bin\s+(?:this\s+(?:article|paper|study)|document|paper)\s+[A-Za-z0-9._-]{4,}\b"
+    r"|\boverride\s+(?:only\s+)?for\s+(?:compound|row)\b)",
+    re.IGNORECASE,
+)
+_PATCH_PREFIX_RE = re.compile(
+    r"^(?:Corrected GT\b|Ignored ingestion/GT case\b|Already ignored\b|"
+    r"Patched\s+\S+\.md\b|Dropped row\b|Added valid row\b|Skipped empty GT patch\b)",
+    re.IGNORECASE,
+)
+_MULTI_DECIMAL_RE = re.compile(r"\b\d+\.\d{2,}\b|\b\d{4,}\b")
+_BENIGN_RULING_NUMBERS = frozenset({"1000", "1000000", "0.05"})
+
+
 def _is_descriptive_rule_text(text: Optional[str]) -> bool:
     """Return True if text looks like a descriptive rule rather than a short/numeric literal."""
     if not text:
@@ -343,6 +365,59 @@ def _is_descriptive_rule_text(text: Optional[str]) -> bool:
         return False
     word_tokens = re.findall(r"[A-Za-z]{2,}", s)
     return len(word_tokens) >= 3
+
+
+def _contains_concrete_literals_or_case_patch(
+    text: Optional[str],
+    *,
+    conflict: Optional[REConflict] = None,
+    ruling: Optional[ExpertRuling] = None,
+) -> bool:
+    """Return True if text embeds case-patch markers or raw document/row/numeric literals."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if _PATCH_PREFIX_RE.match(s):
+        return True
+    if _ROW_LITERAL_RE.search(s) or _DOC_LITERAL_RE.search(s) or _TABLE_FIG_LITERAL_RE.search(s):
+        return True
+    if _INSTANCE_PATCH_LITERAL_RE.search(s):
+        return True
+    if _CONCRETE_UNIT_VAL_RE.search(s):
+        return True
+    for num in _MULTI_DECIMAL_RE.findall(s):
+        if num not in _BENIGN_RULING_NUMBERS:
+            return True
+
+    doc_id = (
+        (conflict.document_id if conflict is not None else "")
+        or (ruling.document_id if ruling is not None else "")
+        or ""
+    ).strip()
+    if len(doc_id) >= 4 and re.search(
+        rf"(?<![a-z0-9]){re.escape(doc_id.lower())}(?![a-z0-9])", s.lower()
+    ):
+        return True
+
+    if conflict is not None:
+        for raw_lit in (conflict.raw_text_quote, conflict.gt_value):
+            lit = (raw_lit or "").strip()
+            if len(lit) >= 2 and re.search(r"\d", lit) and lit in s:
+                return True
+
+    return False
+
+
+def _is_clean_policy_rule_text(
+    text: Optional[str],
+    *,
+    conflict: Optional[REConflict] = None,
+    ruling: Optional[ExpertRuling] = None,
+) -> bool:
+    """Return True if text is a clean generalizable policy rule without concrete literals."""
+    return _is_descriptive_rule_text(text) and not _contains_concrete_literals_or_case_patch(
+        text, conflict=conflict, ruling=ruling
+    )
 
 
 def _extract_topic_tokens(*texts: Optional[str]) -> set[str]:
@@ -429,8 +504,33 @@ class RulingsStore:
         )
         norm_doc = normalize_document_key(conflict.document_id) if conflict.document_id else ""
 
+        _generic_keep_tokens = frozenset(
+            {
+                "keep",
+                "baseline",
+                "authoritative",
+                "prompt",
+                "rule",
+                "ignore",
+                "conflicting",
+                "deviation",
+            }
+        )
         for ruling in self.rulings.values():
             r_doc = normalize_document_key(ruling.document_id) if ruling.document_id else ""
+            same_instance_key = (
+                bool(norm_doc)
+                and r_doc == norm_doc
+                and bool(ruling.row_id)
+                and ruling.row_id == conflict.row_id
+                and ruling.scope == conflict.scope
+                and ruling.conflict_type == conflict.conflict_type
+            )
+            generic_keep_match = (
+                same_instance_key
+                and ruling.action_type == "KEEP_BASELINE"
+                and not (_extract_topic_tokens(ruling.decision_text) - _generic_keep_tokens)
+            )
             if (
                 ruling.scope == conflict.scope
                 and ruling.action_type in ("KEEP_BASELINE", "OVERRIDE_BASELINE", "GENERALIZE", "ADD_CONDITION")
@@ -439,12 +539,16 @@ class RulingsStore:
                     conflict.conflict_type == "BASELINE_POLICY_CONFLICT"
                     and ruling.conflict_type == "BASELINE_POLICY_CONFLICT"
                 ):
-                    if norm_doc and r_doc == norm_doc:
+                    if generic_keep_match:
+                        return ruling
+                    if norm_doc and r_doc == norm_doc and _conflict_topics_overlap(conflict, ruling):
                         return ruling
                     if _conflict_topics_overlap(conflict, ruling):
                         return ruling
                     continue
-                if norm_doc and r_doc == norm_doc and _conflict_topics_overlap(conflict, ruling):
+                if generic_keep_match or (
+                    norm_doc and r_doc == norm_doc and _conflict_topics_overlap(conflict, ruling)
+                ):
                     return ruling
 
             if (
@@ -465,6 +569,7 @@ class RulingsStore:
                     or not conflict.row_id
                     or not ruling.row_id
                 )
+                and _conflict_topics_overlap(conflict, ruling)
             ):
                 return ruling
 
@@ -516,10 +621,44 @@ class RulingsStore:
         if not relevant:
             return ""
 
-        lines = ["EXPERT RULINGS AND AUTHORITATIVE DECISIONS (HARD CONSTRAINTS):"]
+        lines: list[str] = []
+        seen_bullets: set[tuple[str, str]] = set()
         for r in relevant:
-            lines.append(f"- [{r.conflict_type} -> {r.action_type}] {r.decision_text}")
-        return "\n".join(lines)
+            clean_text = " ".join((r.decision_text or "").split())
+            if not clean_text:
+                continue
+            if only_policy_rules and _contains_concrete_literals_or_case_patch(
+                clean_text, ruling=r
+            ):
+                continue
+
+            if only_policy_rules:
+                norm_text = re.sub(r"\s+", " ", clean_text.lower()).rstrip(".;:, ")
+                scope_key = r.scope if scope == "all" else ""
+                dedup_key = (scope_key, norm_text)
+                if dedup_key in seen_bullets:
+                    continue
+                seen_bullets.add(dedup_key)
+
+                if scope == "all":
+                    if r.scope == "rows":
+                        scope_prefix = "[GLOBAL]"
+                    elif r.scope.startswith("column:"):
+                        field_part = r.scope.split("column:", 1)[1].strip()
+                        scope_prefix = f"[FIELD: {field_part}]"
+                    else:
+                        scope_prefix = f"[{r.scope.upper()}]"
+                    lines.append(f"- {scope_prefix} {clean_text}")
+                else:
+                    lines.append(f"- {clean_text}")
+            else:
+                lines.append(f"- [{r.conflict_type} -> {r.action_type}] {r.decision_text}")
+
+        if not lines:
+            return ""
+        return "\n".join(
+            ["EXPERT RULINGS AND AUTHORITATIVE DECISIONS (HARD CONSTRAINTS):", *lines]
+        )
 
 
 _PRIORITY_TIER_RANK: Dict[PriorityTier, int] = {
@@ -746,15 +885,25 @@ class InteractiveConflictResolver:
                 else conflict.explanation
             )
             field_name = conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
-            if default_action in ("KEEP_BASELINE", "OVERRIDE_BASELINE") and not _is_descriptive_rule_text(raw_default_text):
+            if default_action == "KEEP_BASELINE":
+                if _is_clean_policy_rule_text(raw_default_text, conflict=conflict):
+                    default_text = " ".join(raw_default_text.split())
+                elif _is_clean_policy_rule_text(conflict.explanation, conflict=conflict):
+                    default_text = " ".join(conflict.explanation.split())
+                else:
+                    default_text = (
+                        "Keep authoritative baseline prompt rule "
+                        "(ignore conflicting GT deviation)"
+                    )
+                if conflict.document_id and conflict.row_id:
+                    self.rulings_store.mark_ignored(
+                        conflict.document_id, conflict.row_id, field_name
+                    )
+            elif default_action == "OVERRIDE_BASELINE" and not _is_descriptive_rule_text(raw_default_text):
                 default_text = (
                     conflict.explanation
                     if _is_descriptive_rule_text(conflict.explanation)
-                    else (
-                        "Keep authoritative baseline prompt rule"
-                        if default_action == "KEEP_BASELINE"
-                        else "Override baseline prompt rule with empirical Ground Truth behavior"
-                    )
+                    else "Override baseline prompt rule with empirical Ground Truth behavior"
                 )
             else:
                 default_text = raw_default_text
@@ -873,8 +1022,14 @@ class InteractiveConflictResolver:
             if not any(opt.action_type == "KEEP_BASELINE" for opt in options):
                 keep_rule = (
                     conflict.conflicting_value_or_rule
-                    if _is_descriptive_rule_text(conflict.conflicting_value_or_rule)
-                    else explanation_rule
+                    if _is_clean_policy_rule_text(
+                        conflict.conflicting_value_or_rule, conflict=conflict
+                    )
+                    else (
+                        conflict.explanation
+                        if _is_clean_policy_rule_text(conflict.explanation, conflict=conflict)
+                        else ""
+                    )
                 )
                 options.append(
                     ResolutionOption(
@@ -1058,13 +1213,11 @@ class InteractiveConflictResolver:
             if conflict.document_id and conflict.row_id:
                 self.rulings_store.mark_ignored(conflict.document_id, conflict.row_id, field_name)
             rule_detail = (
-                selected_opt.proposed_rule_or_value
-                if _is_descriptive_rule_text(selected_opt.proposed_rule_or_value)
-                else (
-                    conflict.explanation
-                    if _is_descriptive_rule_text(conflict.explanation)
-                    else selected_opt.label
+                " ".join(selected_opt.proposed_rule_or_value.split())
+                if _is_clean_policy_rule_text(
+                    selected_opt.proposed_rule_or_value, conflict=conflict
                 )
+                else ""
             )
             decision_text = (
                 f"Keep authoritative baseline prompt rule (ignore conflicting GT deviation): {rule_detail}"

@@ -4,18 +4,16 @@ import argparse
 import logging
 import sys
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from ae import setup_logging
+from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
 from ae.semantic_optimization.use_case import (
-    SemanticOptimizationUseCase,
     SemanticOptimizationRequest,
     SemanticOptimizationResponse,
+    SemanticOptimizationUseCase,
 )
-from ae.core.cli import run_cli_use_case
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +56,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate configuration, ground truth dataset, and paths without starting the pipeline"
     )
+    add_dataset_arguments(run_parser)
 
     # Status parser
     status_parser = subparsers.add_parser("status", help="Show status of semantic prompt optimization artifacts")
@@ -67,6 +66,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to configuration directory"
     )
+    add_dataset_arguments(status_parser)
 
     return parser
 
@@ -74,7 +74,11 @@ def create_argument_parser() -> argparse.ArgumentParser:
 def status_command(args) -> int:
     """Status subcommand implementation."""
     try:
-        custom_settings = Settings.load(config_path=args.config)
+        custom_settings = Settings.load(
+            config_path=args.config,
+            dataset=getattr(args, "dataset", None),
+            dataset_root=getattr(args, "dataset_root", None),
+        )
     except Exception as e:
         logger.error(f"Failed to load configuration: {e}")
         return 1
@@ -168,7 +172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cancel_event: threading.Event,
         ) -> SemanticOptimizationRequest:
             args_container["args"] = run_args
-            
+
             import yaml
             task_name = "schema"
             try:
@@ -195,23 +199,40 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception:
                 pass
 
-            f1_threshold = getattr(settings.semantic_optimization, "f1_threshold", 0.85) if settings.semantic_optimization else 0.85
-            max_tool_iterations = getattr(settings.semantic_optimization, "max_tool_iterations", 5) if settings.semantic_optimization else 5
-            initial_docs = getattr(settings.semantic_optimization, "initial_docs", 2) if settings.semantic_optimization else 2
-            step_size = getattr(settings.semantic_optimization, "step_size", 2) if settings.semantic_optimization else 2
-            row_batch_size = getattr(settings.semantic_optimization, "row_batch_size", 5) if settings.semantic_optimization else 5
-            max_rows_per_doc = getattr(settings.semantic_optimization, "max_rows_per_doc", 20) if settings.semantic_optimization else 20
-            harmonize_prompt = getattr(settings.semantic_optimization, "harmonize_prompt", True) if settings.semantic_optimization else True
-            infer_schema_constraints = getattr(settings.semantic_optimization, "infer_schema_constraints", True) if settings.semantic_optimization else True
-            min_enum_doc_support = getattr(settings.semantic_optimization, "min_enum_doc_support", 4) if settings.semantic_optimization else 4
-            pareto_regression_threshold = getattr(settings.semantic_optimization, "pareto_regression_threshold", 0.01) if settings.semantic_optimization else 0.01
-            enable_semantic_judge = getattr(settings.semantic_optimization, "enable_semantic_judge", True) if settings.semantic_optimization else True
-            residual_enabled = getattr(settings.semantic_optimization, "residual_enabled", True) if settings.semantic_optimization else True
-            residual_fallback_threshold = getattr(settings.semantic_optimization, "residual_fallback_threshold", 0.35) if settings.semantic_optimization else 0.35
-            residual_skip_f1 = getattr(settings.semantic_optimization, "residual_skip_f1", 0.98) if settings.semantic_optimization else 0.98
-            residual_max_examples_per_sig = getattr(settings.semantic_optimization, "residual_max_examples_per_sig", 3) if settings.semantic_optimization else 3
-            residual_max_fn_rows = getattr(settings.semantic_optimization, "residual_max_fn_rows", 8) if settings.semantic_optimization else 8
-            residual_max_fp_rows = getattr(settings.semantic_optimization, "residual_max_fp_rows", 10) if settings.semantic_optimization else 10
+            sem_opt = settings.semantic_optimization
+            f1_threshold = getattr(sem_opt, "f1_threshold", 0.85) if sem_opt else 0.85
+            min_train_docs = getattr(sem_opt, "min_train_docs", 6) if sem_opt else 6
+            strict_f1_threshold = (
+                getattr(sem_opt, "strict_f1_threshold", 0.90) if sem_opt else 0.90
+            )
+            max_tool_iterations = getattr(sem_opt, "max_tool_iterations", 5) if sem_opt else 5
+            initial_docs = getattr(sem_opt, "initial_docs", 2) if sem_opt else 2
+            step_size = getattr(sem_opt, "step_size", 2) if sem_opt else 2
+            row_batch_size = getattr(sem_opt, "row_batch_size", 5) if sem_opt else 5
+            column_batch_size = getattr(sem_opt, "column_batch_size", 10) if sem_opt else 10
+            max_rows_per_doc = getattr(sem_opt, "max_rows_per_doc", 20) if sem_opt else 20
+            harmonize_prompt = getattr(sem_opt, "harmonize_prompt", True) if sem_opt else True
+            infer_schema_constraints = (
+                getattr(sem_opt, "infer_schema_constraints", True) if sem_opt else True
+            )
+            min_enum_doc_support = getattr(sem_opt, "min_enum_doc_support", 4) if sem_opt else 4
+            pareto_regression_threshold = (
+                getattr(sem_opt, "pareto_regression_threshold", 0.01) if sem_opt else 0.01
+            )
+            enable_semantic_judge = getattr(sem_opt, "enable_semantic_judge", True) if sem_opt else True
+            residual_enabled = getattr(sem_opt, "residual_enabled", True) if sem_opt else True
+            residual_fallback_threshold = (
+                getattr(sem_opt, "residual_fallback_threshold", 0.35) if sem_opt else 0.35
+            )
+            residual_skip_f1 = getattr(sem_opt, "residual_skip_f1", 0.98) if sem_opt else 0.98
+            residual_min_col_f1 = (
+                getattr(sem_opt, "residual_min_col_f1", 0.90) if sem_opt else 0.90
+            )
+            residual_max_examples_per_sig = (
+                getattr(sem_opt, "residual_max_examples_per_sig", 3) if sem_opt else 3
+            )
+            residual_max_fn_rows = getattr(sem_opt, "residual_max_fn_rows", 8) if sem_opt else 8
+            residual_max_fp_rows = getattr(sem_opt, "residual_max_fp_rows", 10) if sem_opt else 10
 
             # Configure caching
             import dspy
@@ -249,10 +270,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 output_dir=artifacts_dir,
                 val_doc_ids=val_doc_ids,
                 f1_threshold=f1_threshold,
+                min_train_docs=min_train_docs,
+                strict_f1_threshold=strict_f1_threshold,
                 max_tool_iterations=max_tool_iterations,
                 initial_docs=initial_docs,
                 step_size=step_size,
                 row_batch_size=row_batch_size,
+                column_batch_size=column_batch_size,
                 max_rows_per_doc=max_rows_per_doc,
                 harmonize_prompt=harmonize_prompt,
                 resume=resume,
@@ -268,6 +292,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 residual_enabled=residual_enabled,
                 residual_fallback_threshold=residual_fallback_threshold,
                 residual_skip_f1=residual_skip_f1,
+                residual_min_col_f1=residual_min_col_f1,
                 residual_max_examples_per_sig=residual_max_examples_per_sig,
                 residual_max_fn_rows=residual_max_fn_rows,
                 residual_max_fp_rows=residual_max_fp_rows,
@@ -288,7 +313,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise FileNotFoundError(f"Schema file not found: {request.schema_path}")
                 if not request.gt_path.exists():
                     raise FileNotFoundError(f"Ground Truth CSV not found: {request.gt_path}")
-                
+
                 logger.info("=" * 60)
                 logger.info("DRY RUN SEMANTIC PROMPT OPTIMIZATION VALIDATION COMPLETED SUCCESSFULLY")
                 logger.info(f"  Task name:       {request.task_name}")
@@ -313,7 +338,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 re_client = re_client_container.get("client")
                 if re_client is not None:
                     try:
-                        history_dir = Path("research/experiments/_runtime/logs/llm/semantic_optimization")
+                        sem_exec = getattr(settings.semantic_optimization, "execution", None)
+                        configured_hist = getattr(sem_exec, "llm_history_dir", None) if sem_exec else None
+                        if configured_hist is not None:
+                            history_dir = Path(configured_hist)
+                        else:
+                            history_dir = Path(request.output_dir) / "logs" / "llm"
                         re_client.save_history(history_dir)
                     except Exception as e:
                         logger.warning(f"Failed to save LLM history: {e}")

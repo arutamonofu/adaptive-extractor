@@ -23,13 +23,21 @@ def _import_optuna():
 class CheckpointingMIPROv2(MIPROv2):
     """Subclass of MIPROv2 that supports checkpointing and graceful exit on SIGTERM/cancel event."""
 
-    def __init__(self, *args, task_name: str = "unknown", cancel_event: Optional[Any] = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        task_name: str = "unknown",
+        cancel_event: Optional[Any] = None,
+        checkpoint_dir: Optional[Path] = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.task_name = task_name
         self.cancel_event = cancel_event
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else Path("data/processed/agents")
 
     def _save_checkpoint(self, program: Any, score: float, params: Optional[Dict[str, Any]] = None) -> None:
-        checkpoint_path = Path(f"data/processed/agents/{self.task_name}_checkpoint.json")
+        checkpoint_path = self.checkpoint_dir / f"{self.task_name}_checkpoint.json"
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             import json
@@ -58,16 +66,12 @@ class CheckpointingMIPROv2(MIPROv2):
         seed: int,
     ) -> Any | None:
         import json
-        import os
-        import time
         from collections import defaultdict
-        
-        from dspy.evaluate.evaluate import Evaluate
+
         from dspy.teleprompt.utils import (
             eval_candidate_program,
-            save_candidate_program,
-            get_program_with_highest_avg_score,
             print_full_program,
+            save_candidate_program,
         )
 
         optuna = _import_optuna()
@@ -101,9 +105,9 @@ class CheckpointingMIPROv2(MIPROv2):
         # Initialize optimization variables
         best_score = default_score
         best_program = program.deepcopy()
-        
+
         # Resume from checkpoint if it exists
-        checkpoint_path = Path(f"data/processed/agents/{self.task_name}_checkpoint.json")
+        checkpoint_path = self.checkpoint_dir / f"{self.task_name}_checkpoint.json"
         resumed_params = None
         if checkpoint_path.exists():
             try:
@@ -123,7 +127,7 @@ class CheckpointingMIPROv2(MIPROv2):
         score_data = [{"score": best_score, "program": best_program.deepcopy(), "full_eval": True}]
         param_score_dict = defaultdict(list)
         fully_evaled_param_combos = {}
-        
+
         GREEN = "\033[92m"
         ENDC = "\033[0m"
 
@@ -251,7 +255,7 @@ class CheckpointingMIPROv2(MIPROv2):
             value=default_score,
         )
         study.add_trial(trial)
-        
+
         # Add resumed trial if available
         if resumed_params:
             try:

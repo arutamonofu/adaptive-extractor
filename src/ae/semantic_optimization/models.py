@@ -2,6 +2,7 @@
 """Pydantic data models for structured LLM outputs in the RE pipeline."""
 
 from typing import Any, Literal, Optional
+
 from pydantic import BaseModel, Field, field_validator
 
 # --- Conflict & HITL Models ---
@@ -242,9 +243,27 @@ class GeneralizedColumnsOutput(BaseModel):
     Conflicts: list[REConflict] = Field(default_factory=list)
 
 
+class PromptSectionPatch(BaseModel):
+    section: str = Field(
+        description="Uppercase section header key (e.g., RECORD SELECTION, EXPERT RULINGS, or FIELD_NAME)"
+    )
+    content: str = Field(
+        description="Complete replacement text for this section, starting with the uppercase header"
+    )
+
+
 class PromptHarmonizationOutput(BaseModel):
     harmonized_prompt: str = Field(
-        description="Complete harmonized extraction prompt preserving all field sections, cross-column dependencies, and non-conflicting baseline instructions"
+        default="",
+        description="Optional harmonized prompt or modified sections separated by `---`",
+    )
+    patches: list[PromptSectionPatch] = Field(
+        default_factory=list,
+        description="Optional list of per-section patches updating only modified or conflicting sections",
+    )
+    updated_sections: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional mapping of uppercase section header to updated section text",
     )
     harmonization_notes: list[str] = Field(
         default_factory=list,
