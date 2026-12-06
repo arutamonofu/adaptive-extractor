@@ -552,7 +552,8 @@ def partition_items_by_row(
                     target_r_id = batch_row_ids[idx - 1]
                 else:
                     raise ValueError(
-                        f"Invalid or out-of-batch row_id {raw_r_id!r}; expected one of {batch_row_ids}"
+                        f"Invalid or out-of-batch row_id {raw_r_id!r}; "
+                        f"expected one of {batch_row_ids}"
                     )
             else:
                 raise ValueError(
@@ -718,7 +719,7 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 else:
                     pending_positions.append(pos_idx)
 
-            # Process pending rows in batches of `batch_size` and columns in batches of `col_batch_size`
+            # Process pending rows in batches of `batch_size` and cols in `col_batch_size`
             for start_idx in range(0, len(pending_positions), batch_size):
                 batch_positions = pending_positions[start_idx : start_idx + batch_size]
                 batch_df = sampled_cols_df.iloc[batch_positions]

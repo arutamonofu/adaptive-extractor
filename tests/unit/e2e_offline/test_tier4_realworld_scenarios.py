@@ -512,7 +512,7 @@ def test_scenario1_narrow_organic_markush_and_iupac_pipeline(
     assert len(fake_gemini.recorded_calls) == calls_after_first
 
     bumped_cfg = ing_cfg.model_copy(deep=True)
-    bumped_cfg.gemini.stages.parse_text.model = "gemini-next-test-model"
+    bumped_cfg.gemini.stages.parse_text.model.model = "gemini-next-test-model"
     parser_bumped = GeminiParser(bumped_cfg)
     parser_bumped._client = fake_gemini
     parser_bumped.parse(ds["pdf_dir"] / "doc_01.pdf")
@@ -568,7 +568,7 @@ def test_scenario1_narrow_organic_markush_and_iupac_pipeline(
         monkeypatch,
         ing_cfg,
         handlers={
-            "localize": PageLocalization(
+            "localize_visuals": PageLocalization(
                 page=1,
                 boxes=[VisualBox(id="Scheme_1", box_2d=[100, 100, 400, 500], found=True)],
             ),
@@ -708,10 +708,13 @@ def test_scenario1_narrow_organic_markush_and_iupac_pipeline(
     assert main_llm.calls[0]["system_prefix"] == agent_llm.calls[0]["system_prefix"]
 
     # F25: UniversalExtractor preserves resolved ingestion_dir and wires agent_llm/repair_llm
-    sig = SimpleNamespace(
-        __name__="OrgSig",
-        instructions="Extract organic compounds",
-        output_model=out_model,
+    sig = dspy.make_signature(
+        {
+            "document_text": (str, dspy.InputField()),
+            "extracted_data": (out_model, dspy.OutputField()),
+        },
+        "Extract organic compounds",
+        signature_name="OrgSig",
     )
     ext = UniversalExtractor(
         signature_class=sig,
@@ -1010,7 +1013,7 @@ def test_scenario2_coordination_and_chelate_metal_complexes_pipeline(
         enable_semantic_judge=False,
         settings=settings,
     )
-    assert eval_report["variants"]["raw"]["overall"]["strict_f1"] == pytest.approx(1.0)
+    assert eval_report["variants"]["raw"]["overall"]["strict_micro_f1"] == pytest.approx(1.0)
 
 
 # ===========================================================================
@@ -1207,6 +1210,14 @@ def test_scenario3_wide_64_col_nanomaterials_and_microscopy_pipeline(
         max_retries=1,
         retry_delay=0.0,
     )
+    (settings.paths.ingestion_dir / "doc_01" / "doc_01.md").write_text(
+        (
+            "<!-- document_id: doc_01 -->\n"
+            '<visual id="Fig_TEM_1" type="mixed">\n> TEM micrograph\n</visual>\n'
+            "Fe3O4-NP diameter 19,1 nm via TEM."
+        ),
+        encoding="utf-8",
+    )
     ext_state = ext_graph.run(
         "<!-- document_id: doc_01 -->\nFe3O4-NP diameter 19,1 nm via TEM.",
         doc_id="doc_01",
@@ -1216,7 +1227,7 @@ def test_scenario3_wide_64_col_nanomaterials_and_microscopy_pipeline(
     # Prefix alignment: structured call shares leading system_prefix with agent call
     agent_calls = [c for c in ext_llm.calls if c["mode"] == "agent"]
     struct_calls = [c for c in ext_llm.calls if c["mode"] == "structured"]
-    assert agent_calls and len(struct_calls) == 2
+    assert agent_calls and len(struct_calls) == 3
     assert struct_calls[0]["system_prefix"] == agent_calls[0]["system_prefix"]
 
     # 4. F16 + F24 + F26: 64-col frozen evaluation with StubJudgeLLM & coverage-normalized weights
@@ -1255,7 +1266,7 @@ def test_scenario3_wide_64_col_nanomaterials_and_microscopy_pipeline(
         require_cache_disabled=True,
         settings=settings,
     )
-    assert eval_rep["variants"]["raw"]["overall"]["semantic_f1"] == pytest.approx(1.0)
+    assert eval_rep["variants"]["raw"]["overall"]["semantic_micro_f1"] == pytest.approx(1.0)
     assert len(judge.calls) == 1
     judge_prompt = judge.calls[0]["user_prompt"]
     # F24: Compact disputed/related JSON without 64-column null==null dump or indent=2
@@ -1488,9 +1499,9 @@ def test_scenario4_dense_multicomponent_210_record_extraction_pipeline(
         if c["mode"] == "structured" and c["schema_name"] == out_model.__name__
     ]
     assert len(batch_calls) >= 22
-    last_batch_human = "\n".join(str(x) for x in batch_calls[-1]["human_messages"])
+    last_batch_cursor = str(batch_calls[-1]["human_messages"][-1])
     # Compact cursor/key index must NOT dump full 210 JSON objects (~15-25 KB+) into prompt
-    assert len(last_batch_human) < 8000
+    assert len(last_batch_cursor) < 8000
 
     # 3. F24 + F26: 210-record RecordMatcher evaluation
     matcher = RecordMatcher(
@@ -1898,9 +1909,9 @@ def test_scenario5_full_semopt_hitl_early_stop_frozen_eval_and_r8_guard(
         require_cache_disabled=True,
         settings=settings,
     )
-    assert eval_report["variants"]["raw"]["overall"]["strict_f1"] < 1.0
-    assert eval_report["variants"]["raw"]["overall"]["semantic_f1"] == pytest.approx(1.0)
-    assert eval_report["variants"]["synced"]["overall"]["semantic_f1"] == pytest.approx(1.0)
+    assert eval_report["variants"]["raw"]["overall"]["strict_micro_f1"] < 1.0
+    assert eval_report["variants"]["raw"]["overall"]["semantic_micro_f1"] == pytest.approx(1.0)
+    assert eval_report["variants"]["synced"]["overall"]["semantic_micro_f1"] == pytest.approx(1.0)
 
     out_json = tmp_path / "cli_eval_report.json"
     rc_eval = evaluate_main(

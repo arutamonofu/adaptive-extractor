@@ -1125,8 +1125,14 @@ def run_residual_analysis(
                             c
                             for c in batch_df.columns
                             if c != "row_id"
-                            and (not restrict_to_mismatched or c.lower().strip() in mismatched_col_names)
-                            and any(pd.notna(v) and str(v).strip() != "" for v in batch_df[c].tolist())
+                            and (
+                                not restrict_to_mismatched
+                                or c.lower().strip() in mismatched_col_names
+                            )
+                            and any(
+                                pd.notna(v) and str(v).strip() != ""
+                                for v in batch_df[c].tolist()
+                            )
                         ]
                         fn_col_batches = [
                             active_fn_cols[c_i : c_i + col_batch_size]
@@ -1278,7 +1284,9 @@ def run_residual_analysis(
                             current_prompt=current_prompt,
                             raw_text=raw_text,
                             gt_table=gt_table_csv,
-                            mismatched_rows_context=json.dumps(payload, ensure_ascii=False, indent=2),
+                            mismatched_rows_context=json.dumps(
+                                payload, ensure_ascii=False, indent=2
+                            ),
                         )
                         res_out: ResidualColumnsOutput = col_resp.analysis
 

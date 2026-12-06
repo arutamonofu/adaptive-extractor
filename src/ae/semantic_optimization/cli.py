@@ -219,7 +219,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             pareto_regression_threshold = (
                 getattr(sem_opt, "pareto_regression_threshold", 0.01) if sem_opt else 0.01
             )
-            enable_semantic_judge = getattr(sem_opt, "enable_semantic_judge", True) if sem_opt else True
+            enable_semantic_judge = (
+                getattr(sem_opt, "enable_semantic_judge", True) if sem_opt else True
+            )
             residual_enabled = getattr(sem_opt, "residual_enabled", True) if sem_opt else True
             residual_fallback_threshold = (
                 getattr(sem_opt, "residual_fallback_threshold", 0.35) if sem_opt else 0.35
@@ -339,7 +341,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if re_client is not None:
                     try:
                         sem_exec = getattr(settings.semantic_optimization, "execution", None)
-                        configured_hist = getattr(sem_exec, "llm_history_dir", None) if sem_exec else None
+                        configured_hist = (
+                            getattr(sem_exec, "llm_history_dir", None) if sem_exec else None
+                        )
                         if configured_hist is not None:
                             history_dir = Path(configured_hist)
                         else:

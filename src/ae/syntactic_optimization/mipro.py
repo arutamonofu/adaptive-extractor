@@ -34,7 +34,9 @@ class CheckpointingMIPROv2(MIPROv2):
         super().__init__(*args, **kwargs)
         self.task_name = task_name
         self.cancel_event = cancel_event
-        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else Path("data/processed/agents")
+        self.checkpoint_dir = (
+            Path(checkpoint_dir) if checkpoint_dir else Path("data/processed/agents")
+        )
 
     def _save_checkpoint(self, program: Any, score: float, params: Optional[Dict[str, Any]] = None) -> None:
         checkpoint_path = self.checkpoint_dir / f"{self.task_name}_checkpoint.json"

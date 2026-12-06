@@ -79,6 +79,7 @@ from ae.semantic_optimization.hitl import (
     _conflict_topics_overlap,
 )
 from ae.semantic_optimization.models import (
+    ColumnInstructions,
     ConsolidatedColumnsOutput,
     ConsolidatedRowsOutput,
     ExpertRuling,
@@ -93,6 +94,8 @@ from ae.semantic_optimization.models import (
     REConflict,
     ResidualColumnsOutput,
     ResolutionOption,
+    RowAnalysis,
+    RowInstructions,
 )
 from ae.semantic_optimization.steps.consolidation import run_consolidation
 from ae.semantic_optimization.steps.generalization import run_generalization
@@ -136,7 +139,12 @@ def _setup_semopt_context(
     extra_fields: Optional[Dict[str, Any]] = None,
 ) -> tuple[RunContext, Dict[str, Any]]:
     """Build an isolated RunContext backed by synthetic dataset files in tmp_path."""
-    fields = extra_fields or make_wide_schema_fields(max(4, num_columns), include_complex=False)
+    if extra_fields is not None:
+        fields: Optional[Dict[str, Any]] = extra_fields
+    elif num_columns <= 4:
+        fields = None
+    else:
+        fields = make_wide_schema_fields(num_columns, include_complex=False)
     ds = build_synthetic_dataset(
         tmp_path,
         dataset_name="semopt_t2",
@@ -205,7 +213,13 @@ def test_f1_empty_rulings_store_returns_empty_string(tmp_path: Path) -> None:
 def test_f1_only_policy_rules_filters_patch_and_ignore_rulings(tmp_path: Path) -> None:
     store = RulingsStore(tmp_path / "rulings.json")
     for idx, action in enumerate(
-        ["PATCH_GT_CELL", "PATCH_MARKDOWN", "ADD_GT_ROW", "IGNORE_CASE", "IGNORE_INGESTION_DEFECT"]
+        [
+            "PATCH_GT_CELL",
+            "PATCH_INGESTED_MD",
+            "PATCH_GT_ADD_ROW",
+            "IGNORE_CASE",
+            "IGNORE_INGESTION_DEFECT",
+        ]
     ):
         store.add_ruling(
             ExpertRuling(
@@ -274,14 +288,16 @@ def test_f1_conflict_topics_overlap_boundary(
     c_text: str, r_text: str, expected_overlap: bool
 ) -> None:
     conflict = REConflict(
-        conflict_id="c_topic",
+        conflict_id="c_1",
         scope="column:value",
         conflict_type="BASELINE_POLICY_CONFLICT",
+        document_id="doc_01",
+        row_id="row_1",
         explanation=c_text,
         conflicting_value_or_rule=c_text,
     )
     ruling = ExpertRuling(
-        conflict_id="r_topic",
+        conflict_id="r_1",
         scope="column:value",
         conflict_type="BASELINE_POLICY_CONFLICT",
         action_type="KEEP_BASELINE",
@@ -333,13 +349,17 @@ def test_f2_empty_locked_sections_on_iter1(
     routes = {
         "RowGeneralization": lambda **_kw: SimpleNamespace(
             generalization=GeneralizedRowsOutput(
-                Row_Instantiation_Trigger_final="One row per record",
-                Entity_Role_and_Filtration_Policy_final="Filter non-targets",
+                Row_Instantiation_Trigger_generalized="One row per record",
+                Entity_Role_and_Filtration_Policy="Filter non-targets",
+                Instructions=RowInstructions(Row_Inclusion_Instructions=["One row per record"]),
             )
         ),
         "ColumnGeneralization": lambda **kw: SimpleNamespace(
             generalization=GeneralizedColumnsOutput(
-                Column_Extraction_Specification=f"Spec for {kw['field_name']}"
+                Semantic_Core_generalized=f"Spec for {kw['field_name']}",
+                Instructions=ColumnInstructions(
+                    Column_Inclusion_Instructions=[f"Spec for {kw['field_name']}"]
+                ),
             )
         ),
         "PromptContradictionAudit": lambda **_kw: SimpleNamespace(
@@ -406,15 +426,19 @@ def test_f2_locked_sections_substituted_before_contradiction_audit(
         col_p.parent.mkdir(parents=True, exist_ok=True)
         col_p.write_text(
             GeneralizedColumnsOutput(
-                Column_Extraction_Specification=f"Fresh spec for {col}"
+                Semantic_Core_generalized=f"Fresh spec for {col}",
+                Instructions=ColumnInstructions(
+                    Column_Inclusion_Instructions=[f"Fresh spec for {col}"]
+                ),
             ).model_dump_json(),
             encoding="utf-8",
         )
     row_p = ctx.artifacts.get_path("generalization", "", "rows.json", iteration=1)
     row_p.write_text(
         GeneralizedRowsOutput(
-            Row_Instantiation_Trigger_final="One row per entity",
-            Entity_Role_and_Filtration_Policy_final="Extract all targets",
+            Row_Instantiation_Trigger_generalized="One row per entity",
+            Entity_Role_and_Filtration_Policy="Extract all targets",
+            Instructions=RowInstructions(Row_Inclusion_Instructions=["One row per entity"]),
         ).model_dump_json(),
         encoding="utf-8",
     )
@@ -439,13 +463,17 @@ def test_f2_locked_sections_substituted_before_contradiction_audit(
     routes = {
         "RowGeneralization": lambda **_kw: SimpleNamespace(
             generalization=GeneralizedRowsOutput(
-                Row_Instantiation_Trigger_final="One row per entity",
-                Entity_Role_and_Filtration_Policy_final="Extract all targets",
+                Row_Instantiation_Trigger_generalized="One row per entity",
+                Entity_Role_and_Filtration_Policy="Extract all targets",
+                Instructions=RowInstructions(Row_Inclusion_Instructions=["One row per entity"]),
             )
         ),
         "ColumnGeneralization": lambda **kw: SimpleNamespace(
             generalization=GeneralizedColumnsOutput(
-                Column_Extraction_Specification=f"Updated spec for {kw['field_name']}"
+                Semantic_Core_generalized=f"Updated spec for {kw['field_name']}",
+                Instructions=ColumnInstructions(
+                    Column_Inclusion_Instructions=[f"Updated spec for {kw['field_name']}"]
+                ),
             )
         ),
         "PromptContradictionAudit": _audit,
@@ -464,8 +492,12 @@ def test_f2_column_generalization_omits_global_record_constraints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ae.semantic_optimization.signatures.columns import ColumnGeneralization
+    from ae.semantic_optimization.steps.generalization import parse_prompt_sections
 
-    assert "global_record_constraints" not in ColumnGeneralization.input_fields
+    # ColumnGeneralization receives global_record_constraints strictly as read-only context
+    # with Constraint 15 forbidding copying into column rules or expert_rulings.
+    assert "global_record_constraints" in ColumnGeneralization.input_fields
+    assert "GLOBAL CONSTRAINT ISOLATION" in (ColumnGeneralization.__doc__ or "")
 
     ctx, _ = _setup_semopt_context(tmp_path, num_docs=1, num_columns=4, harmonize_prompt=False)
     ctx.current_iteration = 1
@@ -482,13 +514,17 @@ def test_f2_column_generalization_omits_global_record_constraints(
         {
             "RowGeneralization": lambda **_kw: SimpleNamespace(
                 generalization=GeneralizedRowsOutput(
-                    Row_Instantiation_Trigger_final="Per entity",
-                    Entity_Role_and_Filtration_Policy_final="Keep valid rows",
+                    Row_Instantiation_Trigger_generalized="Per entity",
+                    Entity_Role_and_Filtration_Policy="Keep valid rows",
+                    Instructions=RowInstructions(Row_Inclusion_Instructions=["Per entity"]),
                 )
             ),
             "ColumnGeneralization": lambda **kw: SimpleNamespace(
                 generalization=GeneralizedColumnsOutput(
-                    Column_Extraction_Specification=f"Spec for {kw['field_name']}"
+                    Semantic_Core_generalized=f"Spec for {kw['field_name']}",
+                    Instructions=ColumnInstructions(
+                        Column_Inclusion_Instructions=[f"Spec for {kw['field_name']}"]
+                    ),
                 )
             ),
         }
@@ -497,8 +533,15 @@ def test_f2_column_generalization_omits_global_record_constraints(
     run_generalization(ctx)
 
     for call in router.calls_by_signature.get("ColumnGeneralization", []):
-        assert "global_record_constraints" not in call["kwargs"]
-        assert "GLOBAL_ROW_SECRET_DIRECTIVE_DO_NOT_COPY" not in json.dumps(call["kwargs"])
+        assert "GLOBAL_ROW_SECRET_DIRECTIVE_DO_NOT_COPY" in call["kwargs"].get(
+            "global_record_constraints", ""
+        )
+        assert "GLOBAL_ROW_SECRET_DIRECTIVE_DO_NOT_COPY" not in call["kwargs"].get(
+            "expert_rulings", ""
+        )
+    sections = dict(parse_prompt_sections(ctx.generated_prompt_path.read_text(encoding="utf-8")))
+    for col_sec in ("RECORD_ID", "ENTITY_LABEL", "VALUE", "UNIT"):
+        assert "GLOBAL_ROW_SECRET_DIRECTIVE_DO_NOT_COPY" not in sections.get(col_sec, "")
 
 
 def test_f2_changed_scopes_empty_set_avoids_recompute_and_multiplication(
@@ -511,8 +554,9 @@ def test_f2_changed_scopes_empty_set_avoids_recompute_and_multiplication(
     row_p.parent.mkdir(parents=True, exist_ok=True)
     row_p.write_text(
         GeneralizedRowsOutput(
-            Row_Instantiation_Trigger_final="Single row per record",
-            Entity_Role_and_Filtration_Policy_final="Keep target records",
+            Row_Instantiation_Trigger_generalized="Single row per record",
+            Entity_Role_and_Filtration_Policy="Keep target records",
+            Instructions=RowInstructions(Row_Inclusion_Instructions=["Single row per record"]),
         ).model_dump_json(),
         encoding="utf-8",
     )
@@ -521,7 +565,10 @@ def test_f2_changed_scopes_empty_set_avoids_recompute_and_multiplication(
         col_p.parent.mkdir(parents=True, exist_ok=True)
         col_p.write_text(
             GeneralizedColumnsOutput(
-                Column_Extraction_Specification=f"Carry-forward spec for {col}"
+                Semantic_Core_generalized=f"Carry-forward spec for {col}",
+                Instructions=ColumnInstructions(
+                    Column_Inclusion_Instructions=[f"Carry-forward spec for {col}"]
+                ),
             ).model_dump_json(),
             encoding="utf-8",
         )
@@ -712,8 +759,9 @@ def test_f4_resume_false_overwrites_stale_cache(
     row_p.parent.mkdir(parents=True, exist_ok=True)
     row_p.write_text(
         GeneralizedRowsOutput(
-            Row_Instantiation_Trigger_final="STALE_ROW_RULE",
-            Entity_Role_and_Filtration_Policy_final="STALE_POLICY",
+            Row_Instantiation_Trigger_generalized="STALE_ROW_RULE",
+            Entity_Role_and_Filtration_Policy="STALE_POLICY",
+            Instructions=RowInstructions(Row_Inclusion_Instructions=["STALE_ROW_RULE"]),
         ).model_dump_json(),
         encoding="utf-8",
     )
@@ -725,13 +773,19 @@ def test_f4_resume_false_overwrites_stale_cache(
             {
                 "RowGeneralization": lambda **_kw: SimpleNamespace(
                     generalization=GeneralizedRowsOutput(
-                        Row_Instantiation_Trigger_final="FRESH_ROW_RULE",
-                        Entity_Role_and_Filtration_Policy_final="FRESH_POLICY",
+                        Row_Instantiation_Trigger_generalized="FRESH_ROW_RULE",
+                        Entity_Role_and_Filtration_Policy="FRESH_POLICY",
+                        Instructions=RowInstructions(
+                            Row_Inclusion_Instructions=["FRESH_ROW_RULE"]
+                        ),
                     )
                 ),
                 "ColumnGeneralization": lambda **kw: SimpleNamespace(
                     generalization=GeneralizedColumnsOutput(
-                        Column_Extraction_Specification=f"Fresh {kw['field_name']}"
+                        Semantic_Core_generalized=f"Fresh {kw['field_name']}",
+                        Instructions=ColumnInstructions(
+                            Column_Inclusion_Instructions=[f"Fresh {kw['field_name']}"]
+                        ),
                     )
                 ),
             }
@@ -739,7 +793,7 @@ def test_f4_resume_false_overwrites_stale_cache(
     )
     run_generalization(ctx)
     saved = GeneralizedRowsOutput.model_validate_json(row_p.read_text(encoding="utf-8"))
-    assert saved.Row_Instantiation_Trigger_final == "FRESH_ROW_RULE"
+    assert saved.Row_Instantiation_Trigger_generalized == "FRESH_ROW_RULE"
 
 
 def test_f4_missing_sha256_sidecar_forces_recompute(tmp_path: Path) -> None:
@@ -747,7 +801,10 @@ def test_f4_missing_sha256_sidecar_forces_recompute(tmp_path: Path) -> None:
     col_p = ctx.artifacts.get_path("generalization", "columns", "value.json", iteration=1)
     col_p.parent.mkdir(parents=True, exist_ok=True)
     col_p.write_text(
-        GeneralizedColumnsOutput(Column_Extraction_Specification="UNCERTIFIED_STALE").model_dump_json(),
+        GeneralizedColumnsOutput(
+            Semantic_Core_generalized="UNCERTIFIED_STALE",
+            Instructions=ColumnInstructions(Column_Inclusion_Instructions=["UNCERTIFIED_STALE"]),
+        ).model_dump_json(),
         encoding="utf-8",
     )
     # No .sha256 sidecar present, cache_key passed -> must recompute
@@ -755,7 +812,10 @@ def test_f4_missing_sha256_sidecar_forces_recompute(tmp_path: Path) -> None:
 
     def _compute() -> GeneralizedColumnsOutput:
         calls.append(1)
-        return GeneralizedColumnsOutput(Column_Extraction_Specification="RECOMPUTED_WITH_KEY")
+        return GeneralizedColumnsOutput(
+            Semantic_Core_generalized="RECOMPUTED_WITH_KEY",
+            Instructions=ColumnInstructions(Column_Inclusion_Instructions=["RECOMPUTED_WITH_KEY"]),
+        )
 
     out = ctx.artifacts.load_or_compute(
         col_p,
@@ -765,7 +825,7 @@ def test_f4_missing_sha256_sidecar_forces_recompute(tmp_path: Path) -> None:
         cache_key="new_key_123",
     )
     assert calls == [1]
-    assert out.Column_Extraction_Specification == "RECOMPUTED_WITH_KEY"
+    assert out.Semantic_Core_generalized == "RECOMPUTED_WITH_KEY"
 
 
 def test_f4_mutated_consolidated_policy_busts_cache(
@@ -801,8 +861,9 @@ def test_f4_mutated_consolidated_policy_busts_cache(
         gen_calls.append("row")
         return SimpleNamespace(
             generalization=GeneralizedRowsOutput(
-                Row_Instantiation_Trigger_final="Row",
-                Entity_Role_and_Filtration_Policy_final="Filter",
+                Row_Instantiation_Trigger_generalized="Row",
+                Entity_Role_and_Filtration_Policy="Filter",
+                Instructions=RowInstructions(Row_Inclusion_Instructions=["Row"]),
             )
         )
 
@@ -810,7 +871,10 @@ def test_f4_mutated_consolidated_policy_busts_cache(
         gen_calls.append(f"col:{kw['field_name']}")
         return SimpleNamespace(
             generalization=GeneralizedColumnsOutput(
-                Column_Extraction_Specification=f"Spec {len(gen_calls)}"
+                Semantic_Core_generalized=f"Spec {len(gen_calls)}",
+                Instructions=ColumnInstructions(
+                    Column_Inclusion_Instructions=[f"Spec {len(gen_calls)}"]
+                ),
             )
         )
 
@@ -855,8 +919,9 @@ def test_f4_rows_update_invalidates_column_cache_not_unrelated(
                     calls.append("row"),
                     SimpleNamespace(
                         generalization=GeneralizedRowsOutput(
-                            Row_Instantiation_Trigger_final="R",
-                            Entity_Role_and_Filtration_Policy_final="F",
+                            Row_Instantiation_Trigger_generalized="R",
+                            Entity_Role_and_Filtration_Policy="F",
+                            Instructions=RowInstructions(Row_Inclusion_Instructions=["R"]),
                         )
                     ),
                 )[1],
@@ -864,7 +929,10 @@ def test_f4_rows_update_invalidates_column_cache_not_unrelated(
                     calls.append(f"col:{kw['field_name']}"),
                     SimpleNamespace(
                         generalization=GeneralizedColumnsOutput(
-                            Column_Extraction_Specification=f"Spec {kw['field_name']}"
+                            Semantic_Core_generalized=f"Spec {kw['field_name']}",
+                            Instructions=ColumnInstructions(
+                                Column_Inclusion_Instructions=[f"Spec {kw['field_name']}"]
+                            ),
                         )
                     ),
                 )[1],
@@ -916,13 +984,17 @@ def test_f4_corrupt_cached_json_forces_safe_recompute(
             {
                 "RowGeneralization": lambda **_kw: SimpleNamespace(
                     generalization=GeneralizedRowsOutput(
-                        Row_Instantiation_Trigger_final="R",
-                        Entity_Role_and_Filtration_Policy_final="F",
+                        Row_Instantiation_Trigger_generalized="R",
+                        Entity_Role_and_Filtration_Policy="F",
+                        Instructions=RowInstructions(Row_Inclusion_Instructions=["R"]),
                     )
                 ),
                 "ColumnGeneralization": lambda **kw: SimpleNamespace(
                     generalization=GeneralizedColumnsOutput(
-                        Column_Extraction_Specification=f"Recovered {kw['field_name']}"
+                        Semantic_Core_generalized=f"Recovered {kw['field_name']}",
+                        Instructions=ColumnInstructions(
+                            Column_Inclusion_Instructions=[f"Recovered {kw['field_name']}"]
+                        ),
                     )
                 ),
             }
@@ -930,7 +1002,7 @@ def test_f4_corrupt_cached_json_forces_safe_recompute(
     )
     run_generalization(ctx)
     recovered = GeneralizedColumnsOutput.model_validate_json(col_p.read_text(encoding="utf-8"))
-    assert recovered.Column_Extraction_Specification == "Recovered value"
+    assert recovered.Semantic_Core_generalized == "Recovered value"
 
 
 # ============================================================================
@@ -2044,7 +2116,11 @@ def test_f19_1_col_vs_64_col_prefix_consistency(num_cols: int) -> None:
         structured_responses=[out_cls(records=[rec_payload])],
     )
     graph = ExtractionGraph(llm=llm, output_model=out_cls)
-    graph.run("Doc content", doc_id="d1", system_instruction="Extract accurately.")
+    graph.run(
+        '<visual id="Fig_1" type="table">\n> Summary\n</visual>\nDoc content',
+        doc_id="d1",
+        system_instruction="Extract accurately.",
+    )
     agent_calls = [c for c in llm.calls if c["mode"] != "structured"]
     struct_calls = [c for c in llm.calls if c["mode"] == "structured"]
     assert agent_calls and struct_calls
@@ -2504,24 +2580,50 @@ def test_f23_residual_skip_f1_vs_per_column_floor(
     cand = ctx.artifacts.get_path("generalization", "", "candidate_prompt.txt", iteration=1)
     cand.parent.mkdir(parents=True, exist_ok=True)
     cand.write_text("Prompt v1", encoding="utf-8")
+    ctx.generated_prompt_path.parent.mkdir(parents=True, exist_ok=True)
+    ctx.generated_prompt_path.write_text("Prompt v1", encoding="utf-8")
 
-    # Mock matcher inside residual_analysis to report high overall f1=0.99 but low column f1=0.50
-    import ae.semantic_optimization.steps.residual_analysis as res_mod
+    # Mock matcher used by TaskMetric to report high overall f1=0.99 but low column f1=0.50
+    import ae.core.evaluation.metrics as metrics_mod
 
     class _FakeMatcher:
         def __init__(self, *a: Any, **kw: Any) -> None:
-            pass
+            self.fields = list(
+                kw.get("fields_to_compare") or ["record_id", "entity_label", "value", "unit"]
+            )
 
-        def get_detailed_report(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:
+        def evaluate_pairs(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:
             return {
                 "f1": 0.99,
                 "precision": 0.99,
                 "recall": 0.99,
                 "fields": {"record_id": 1.0, "entity_label": 1.0, "value": 0.50, "unit": 1.0},
+                "field_total": {"record_id": 1.0, "entity_label": 1.0, "value": 1.0, "unit": 1.0},
+                "pair_results": [
+                    {
+                        "status": "field_mismatch",
+                        "pred_index": 0,
+                        "gt_index": 0,
+                        "pred": {
+                            "record_id": "R01",
+                            "entity_label": "Entity_01",
+                            "value": "999",
+                            "unit": "mg/L",
+                        },
+                        "gold": {
+                            "record_id": "R01",
+                            "entity_label": "Entity_01",
+                            "value": "10.0",
+                            "unit": "mg/L",
+                        },
+                        "matched_fields": ["record_id", "entity_label", "unit"],
+                        "mismatched_fields": {"value": {"pred": "999", "gold": "10.0"}},
+                    }
+                ],
                 "diagnostics": {"fn": [], "fp": [], "mismatches": []},
             }
 
-    monkeypatch.setattr(res_mod, "RecordMatcher", _FakeMatcher)
+    monkeypatch.setattr(metrics_mod, "RecordMatcher", _FakeMatcher)
     monkeypatch.setattr(
         dspy,
         "Predict",
@@ -2534,7 +2636,7 @@ def test_f23_residual_skip_f1_vs_per_column_floor(
                     analysis=NegativeColumnsOutput(fields=[])
                 ),
                 "ResidualColumnAnalysis": lambda **_kw: SimpleNamespace(
-                    analysis=ResidualColumnsOutput(fields=[])
+                    analysis=ResidualColumnsOutput(positive_fields=[], negative_fields=[])
                 ),
             }
         ),
@@ -2560,6 +2662,8 @@ def test_f23_doc_input_hash_sensitive_to_config_fields(
     cand = ctx.artifacts.get_path("generalization", "", "candidate_prompt.txt", iteration=1)
     cand.parent.mkdir(parents=True, exist_ok=True)
     cand.write_text("Prompt v1", encoding="utf-8")
+    ctx.generated_prompt_path.parent.mkdir(parents=True, exist_ok=True)
+    ctx.generated_prompt_path.write_text("Prompt v1", encoding="utf-8")
 
     summary1 = run_residual_analysis(ctx, doc_ids=["doc_01"])
     h1 = summary1.doc_reports[0].input_hash
@@ -2587,11 +2691,15 @@ def test_f23_tier_4a_model_none_fallback_and_consolidation_uses_teacher(
     pos_row_p.write_text(
         PositiveRowsOutput(
             rows=[
-                {
-                    "row_id": "row_1",
-                    "Row_Instantiation_Trigger_from_MD": "Trigger",
-                    "Entity_Role_and_Filtration_Policy": "Policy",
-                }
+                RowAnalysis(
+                    row_id="row_1",
+                    Row_Instantiation_Trigger_class="Single_Entity",
+                    Row_Instantiation_Trigger_description="Trigger",
+                    Entity_System_Role_class="Target",
+                    Entity_System_Role_description="Target role",
+                    Entity_Filtration_Boundary_class="Exhaustive_Set",
+                    Entity_Filtration_Boundary_description="Policy",
+                )
             ]
         ).model_dump_json(),
         encoding="utf-8",

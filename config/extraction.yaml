@@ -10,7 +10,7 @@ extraction:
     enable_cache: false           # Enable LLM response caching during extraction run
     save_llm_history: true        # Log complete LLM prompts and responses to research/experiments/_runtime/logs/llm/extraction
     structured_output_batch_size: 0    # Max records per structured output call (0 disables batching)
-    max_structured_output_batches: 10  # Max continuation batches for dense documents
+    max_structured_output_batches: 50  # Max continuation batches for dense documents
     agent_thinking_level: "medium"     # Thinking level for agent tool-routing node
     agent_llm: null                    # Optional model spec override for agent tool-routing node
     repair_llm: null                   # Optional model spec override for local record repair

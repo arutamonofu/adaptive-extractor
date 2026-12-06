@@ -223,8 +223,16 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 dataset=dataset,
                 dataset_root=dataset_root,
                 schema_config=schema_cfg,
-                dedup_key_fields=dedup_key_fields if isinstance(dedup_key_fields, list) else None,
-                unit_pairs=unit_pairs if isinstance(unit_pairs, list) else None,
+                dedup_key_fields=(
+                    list(dedup_key_fields)
+                    if isinstance(dedup_key_fields, (list, tuple)) and dedup_key_fields
+                    else None
+                ),
+                unit_pairs=(
+                    [(str(p[0]), str(p[1])) for p in unit_pairs if len(p) == 2]
+                    if isinstance(unit_pairs, (list, tuple)) and unit_pairs
+                    else None
+                ),
                 max_retries=max_retries,
                 retry_delay=retry_delay,
                 structured_output_batch_size=batch_size,

@@ -1704,7 +1704,8 @@ class SemanticOptimizationGraph:
             val_history = state.get("val_f1_history", [])
             current_f1 = float(val_history[-1]) if val_history else 0.0
             logger.info(
-                f"Early stopping thresholds reached: F1 {current_f1:.4f} >= {state['f1_threshold']} "
+                f"Early stopping thresholds reached: F1 {current_f1:.4f} >= "
+                f"{state['f1_threshold']} "
                 f"(active_docs={len(state.get('active_doc_ids', []))})"
             )
             return "early_stop"
@@ -1743,7 +1744,7 @@ class SemanticOptimizationGraph:
             "per_field_history": state.get("val_per_field_history", []),
             "pareto_rollback_history": state.get("pareto_rollback_history", []),
             "train_doc_ids": state["train_doc_ids"],
-            "val_doc_ids": state["val_doc_ids"],
+            "val_doc_ids": state.get("val_doc_ids", self.val_doc_ids),
             "corrected_gt_file": str(state["context"].active_gt_path),
             "expert_rulings_count": len(state["context"].rulings_store.rulings),
         }

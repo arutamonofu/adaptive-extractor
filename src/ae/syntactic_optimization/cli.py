@@ -251,7 +251,9 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             config_path=args.config,
             ingestion_dir=settings.paths.ingestion_dir,
             agents_dir=settings.paths.agents_dir,
-            history_dir=settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization",
+            history_dir=(
+                settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization"
+            ),
         )
 
     def execute_use_case(request: OptimizeAgentRequest) -> OptimizeAgentResponse:
@@ -305,7 +307,12 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
                     from ae.core.llm.history_logger import save_optimization_history
                     history_dir = (
                         request.history_dir
-                        or (settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization")
+                        or (
+                            settings.paths.agents_dir.parent
+                            / "logs"
+                            / "llm"
+                            / "syntactic_optimization"
+                        )
                     )
                     save_optimization_history(student_lm, teacher_lm, history_dir)
 

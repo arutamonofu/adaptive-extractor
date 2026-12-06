@@ -541,7 +541,11 @@ class RulingsStore:
                 ):
                     if generic_keep_match:
                         return ruling
-                    if norm_doc and r_doc == norm_doc and _conflict_topics_overlap(conflict, ruling):
+                    if (
+                        norm_doc
+                        and r_doc == norm_doc
+                        and _conflict_topics_overlap(conflict, ruling)
+                    ):
                         return ruling
                     if _conflict_topics_overlap(conflict, ruling):
                         return ruling
@@ -884,7 +888,9 @@ class InteractiveConflictResolver:
                 if conflict.options
                 else conflict.explanation
             )
-            field_name = conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            field_name = (
+                conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            )
             if default_action == "KEEP_BASELINE":
                 if _is_clean_policy_rule_text(raw_default_text, conflict=conflict):
                     default_text = " ".join(raw_default_text.split())
@@ -899,7 +905,9 @@ class InteractiveConflictResolver:
                     self.rulings_store.mark_ignored(
                         conflict.document_id, conflict.row_id, field_name
                     )
-            elif default_action == "OVERRIDE_BASELINE" and not _is_descriptive_rule_text(raw_default_text):
+            elif default_action == "OVERRIDE_BASELINE" and not _is_descriptive_rule_text(
+                raw_default_text
+            ):
                 default_text = (
                     conflict.explanation
                     if _is_descriptive_rule_text(conflict.explanation)
@@ -1069,7 +1077,9 @@ class InteractiveConflictResolver:
 
         # Execute chosen action
         if selected_opt.action_type == "PATCH_GT_CELL":
-            field_name = conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            field_name = (
+                conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            )
             proposed = (selected_opt.proposed_rule_or_value or "").strip()
             looks_like_prose = bool(
                 proposed
@@ -1155,7 +1165,9 @@ class InteractiveConflictResolver:
             needs_recompute_positive = True
 
         elif selected_opt.action_type in ("IGNORE_INGESTION_DEFECT", "IGNORE_CASE"):
-            field_name = conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            field_name = (
+                conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            )
             self.rulings_store.mark_ignored(conflict.document_id, conflict.row_id, field_name)
             decision_text = f"Ignored ingestion/GT case {conflict.document_id}:{conflict.row_id}:{field_name}"
 
@@ -1209,7 +1221,9 @@ class InteractiveConflictResolver:
             )
 
         elif selected_opt.action_type == "KEEP_BASELINE":
-            field_name = conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            field_name = (
+                conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
+            )
             if conflict.document_id and conflict.row_id:
                 self.rulings_store.mark_ignored(conflict.document_id, conflict.row_id, field_name)
             rule_detail = (

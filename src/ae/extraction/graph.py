@@ -599,10 +599,8 @@ def _normalize_value_unit_pairs(
             if not isinstance(pair, (tuple, list)) or len(pair) != 2:
                 continue
             val_name, unit_name = str(pair[0]), str(pair[1])
-            val_key = raw_dict.get(val_name, None)
             vk = val_name if val_name in raw_dict else lower_to_key.get(val_name.lower())
             uk = unit_name if unit_name in raw_dict else lower_to_key.get(unit_name.lower())
-            _ = val_key
             if vk is not None and uk is not None:
                 _apply_unit_conversion(vk, uk)
 

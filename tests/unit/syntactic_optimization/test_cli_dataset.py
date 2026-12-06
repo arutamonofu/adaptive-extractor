@@ -1,4 +1,4 @@
-"""Unit tests for syntactic optimization CLI --dataset / --dataset-root and history_dir wiring (F5, F25)."""
+"""Unit tests for syntactic optimization CLI --dataset / --dataset-root and history_dir wiring."""
 
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -82,8 +82,14 @@ def test_syntactic_cli_dataset_flag_wires_isolated_paths_and_history_dir(
         )
 
     with (
-        patch("ae.syntactic_optimization.cli.setup_language_models", return_value=(fake_student, None)),
-        patch("ae.syntactic_optimization.use_case.SyntacticOptimizationUseCase.execute", _fake_execute),
+        patch(
+            "ae.syntactic_optimization.cli.setup_language_models",
+            return_value=(fake_student, None),
+        ),
+        patch(
+            "ae.syntactic_optimization.use_case.SyntacticOptimizationUseCase.execute",
+            _fake_execute,
+        ),
         patch(
             "ae.core.llm.history_logger.save_optimization_history",
             side_effect=lambda _s, _t, h_dir: captured_history_dirs.append(Path(h_dir)),

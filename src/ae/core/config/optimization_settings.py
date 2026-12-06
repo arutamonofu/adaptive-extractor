@@ -793,7 +793,7 @@ class ExtractionExecutionConfig(BaseModel):
         description="Maximum records per structured output call (0 disables batching)",
     )
     max_structured_output_batches: int = Field(
-        default=10,
+        default=50,
         ge=1,
         description="Maximum continuation batches for dense documents",
     )

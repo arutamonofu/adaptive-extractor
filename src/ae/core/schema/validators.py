@@ -318,6 +318,7 @@ class FieldValidatorRegistry:
         self.register("forbidden_substrings", _validate_forbidden_substrings)
         self.register("not_contains", _validate_forbidden_substrings)
         self.register("non_empty", _validate_non_empty)
+        self.register("not_empty", _validate_non_empty)
         self.register("length", _validate_length)
 
     def register(self, name: str, fn: ValidatorCallable) -> None:
@@ -482,7 +483,7 @@ def validate_field_value(
 
     if isinstance(value, str):
         stripped = value.strip()
-        if not stripped and not required and spec.name != "non_empty":
+        if not stripped and not required and spec.name not in ("non_empty", "not_empty"):
             return FieldValidationResult(valid=True, value=value)
         if spec.ignore_values and stripped in spec.ignore_values:
             return FieldValidationResult(valid=True, value=value)

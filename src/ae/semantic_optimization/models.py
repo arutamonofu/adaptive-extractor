@@ -245,7 +245,9 @@ class GeneralizedColumnsOutput(BaseModel):
 
 class PromptSectionPatch(BaseModel):
     section: str = Field(
-        description="Uppercase section header key (e.g., RECORD SELECTION, EXPERT RULINGS, or FIELD_NAME)"
+        description=(
+            "Uppercase section header key (e.g., RECORD SELECTION, EXPERT RULINGS, or FIELD_NAME)"
+        )
     )
     content: str = Field(
         description="Complete replacement text for this section, starting with the uppercase header"
@@ -259,7 +261,9 @@ class PromptHarmonizationOutput(BaseModel):
     )
     patches: list[PromptSectionPatch] = Field(
         default_factory=list,
-        description="Optional list of per-section patches updating only modified or conflicting sections",
+        description=(
+            "Optional list of per-section patches updating only modified or conflicting sections"
+        ),
     )
     updated_sections: dict[str, str] = Field(
         default_factory=dict,

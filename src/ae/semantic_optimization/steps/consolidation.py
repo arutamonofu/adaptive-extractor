@@ -171,7 +171,9 @@ def run_consolidation(context: RunContext) -> bool:
     for field in fields:
         field_lower = field.lower().strip()
         field_entries = [
-            fa for fa in all_field_analyses if fa.get("field_name", "").lower().strip() == field_lower
+            fa
+            for fa in all_field_analyses
+            if fa.get("field_name", "").lower().strip() == field_lower
         ]
 
         col_consolidated_path = context.artifacts.get_path(

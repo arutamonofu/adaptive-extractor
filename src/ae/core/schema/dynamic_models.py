@@ -407,6 +407,16 @@ def create_output_model(
         normalize_validator_spec(v)
         for v in (getattr(schema_config, "compute_validators", None) or ())
     )
+    raw_dedup_fields = getattr(schema_config, "dedup_key_fields", None)
+    model.__ae_dedup_key_fields__ = (
+        tuple(str(f) for f in raw_dedup_fields) if raw_dedup_fields else ()
+    )
+    raw_unit_pairs = getattr(schema_config, "unit_pairs", None)
+    model.__ae_unit_pairs__ = (
+        tuple((str(p[0]), str(p[1])) for p in raw_unit_pairs if len(p) == 2)
+        if raw_unit_pairs
+        else ()
+    )
 
     logger.info("Created output model 'ExtractionOutput'")
 

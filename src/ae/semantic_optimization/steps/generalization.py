@@ -597,8 +597,8 @@ def _detect_prompt_contradictions(
                         break
                 if matched_term:
                     findings.append(
-                        f"CONFLICT [RECORD SELECTION vs {f_key}]: RECORD SELECTION includes '{matched_term}' "
-                        f"while {f_key} excludes it."
+                        f"CONFLICT [RECORD SELECTION vs {f_key}]: "
+                        f"RECORD SELECTION includes '{matched_term}' while {f_key} excludes it."
                     )
                     involved_sections.add(f_key)
                     involved_sections.add("RECORD SELECTION")
@@ -1396,8 +1396,10 @@ def run_generalization(
                         )
                         recomputed_col = context.artifacts.load_or_compute(
                             col_rules_path,
-                            lambda f_name=field, pos=pos_f, neg=neg_f, pol=col_pol: compute_column_generalization(
-                                f_name=f_name, pos=pos, neg=neg, pol=pol
+                            lambda f_name=field, pos=pos_f, neg=neg_f, pol=col_pol: (
+                                compute_column_generalization(
+                                    f_name=f_name, pos=pos, neg=neg, pol=pol
+                                )
                             ),
                             GeneralizedColumnsOutput,
                             force_recompute=True,
@@ -1523,19 +1525,26 @@ def run_generalization(
         encoding="utf-8",
     )
 
-    # Persist consolidated artifacts for this iteration so they always match final row_data & compiled_columns,
-    # and keep generalization .sha256 sidecars aligned with the persisted 02_consolidation state on resume.
+    # Persist consolidated artifacts for this iteration so they match final row_data & cols,
+    # and keep generalization .sha256 sidecars aligned with persisted 02_consolidation on resume.
     if row_data.Row_Instantiation_Trigger_generalized:
         cons_row_out = ConsolidatedRowsOutput(
             Row_Instantiation_Trigger_generalized=row_data.Row_Instantiation_Trigger_generalized,
             Entity_Role_and_Filtration_Policy=row_data.Entity_Role_and_Filtration_Policy,
             Conflicts=[],
         )
-        prev_row_cons_text = rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
-        context.artifacts.load_or_compute(
-            rows_cons_path, lambda out=cons_row_out: out, ConsolidatedRowsOutput, force_recompute=True
+        prev_row_cons_text = (
+            rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
         )
-        new_row_cons_text = rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
+        context.artifacts.load_or_compute(
+            rows_cons_path,
+            lambda out=cons_row_out: out,
+            ConsolidatedRowsOutput,
+            force_recompute=True,
+        )
+        new_row_cons_text = (
+            rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
+        )
         if not prev_row_cons_text and new_row_cons_text and new_row_cons_text != cons_policy_str:
             row_sha_path = row_rules_path.with_suffix(row_rules_path.suffix + ".sha256")
             row_sha_path.write_text(
@@ -1556,18 +1565,33 @@ def run_generalization(
                 Analytical_and_Binding_Policy=cc_data.Analytical_and_Binding_Policy,
                 Conflicts=[],
             )
-            prev_col_cons_text = col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
-            context.artifacts.load_or_compute(
-                col_cons_target, lambda out=cons_col_out: out, ConsolidatedColumnsOutput, force_recompute=True
+            prev_col_cons_text = (
+                col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
             )
-            new_col_cons_text = col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
+            context.artifacts.load_or_compute(
+                col_cons_target,
+                lambda out=cons_col_out: out,
+                ConsolidatedColumnsOutput,
+                force_recompute=True,
+            )
+            new_col_cons_text = (
+                col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
+            )
             prev_pol_used = col_policy_map.get(field, "")
             if not prev_col_cons_text and new_col_cons_text and new_col_cons_text != prev_pol_used:
                 field_lower = field.lower().strip()
                 pos_f = _compact_positive_col_entries(
-                    [pa for pa in pos_cols if pa.get("field_name", "").lower().strip() == field_lower]
+                    [
+                        pa
+                        for pa in pos_cols
+                        if pa.get("field_name", "").lower().strip() == field_lower
+                    ]
                 )
-                neg_f = [na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower]
+                neg_f = [
+                    na
+                    for na in neg_cols
+                    if na.get("field_name", "").lower().strip() == field_lower
+                ]
                 c_path = context.artifacts.get_path(
                     "generalization", "columns", f"{field}.json", iteration=iter_num
                 )
@@ -1723,8 +1747,8 @@ def run_generalization(
                 )
             }
 
-    # Substitute carried-forward sections BEFORE Contradiction-First audit so PromptContradictionAudit
-    # inspects the actual iter_{k-1} section text (even for coupled fields later unlocked for harmonization).
+    # Substitute carried-forward sections BEFORE Contradiction-First audit so
+    # PromptContradictionAudit inspects iter_{k-1} section text (even if later unlocked).
     related_changed_fields = (
         _get_related_changed_fields(fields, changed_scopes)
         if changed_scopes is not None
@@ -1850,7 +1874,7 @@ def run_generalization(
                 f"PromptContradictionAudit skipped or fell back to deterministic audit: {exc}"
             )
 
-    # Unlock any section flagged with contradictions or coupled to changed scopes so PromptHarmonization can resolve it
+    # Unlock any section flagged with contradictions or coupled to changed scopes for harmonization
     for sec_k in list(locked_sections.keys()):
         if sec_k in contradiction_sections or sec_k.lower() in related_changed_fields:
             del locked_sections[sec_k]

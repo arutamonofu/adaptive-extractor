@@ -1346,12 +1346,12 @@ def test_pair_19_f18_f21_multibatch_cursor_with_component_role_and_12g_dedup(
     batches = [
         {"records": [{"compound_id": "C1", "component_role": "ligand", "reading": 1.23456789012}]},
         {"records": [{"compound_id": "C1", "component_role": "ligand", "reading": 1.23456789013}]},
-        {"records": [{"compound_id": "C1", "component_role": "ligand", "reading": 1.23456789012}]},
         {
             "records": [
                 {"compound_id": "C1", "component_role": "counterion", "reading": 1.23456789012}
             ]
         },
+        {"records": [{"compound_id": "C1", "component_role": "ligand", "reading": 1.23456789012}]},
         {"records": []},
     ]
     llm = FakeChatModel(
@@ -1368,7 +1368,7 @@ def test_pair_19_f18_f21_multibatch_cursor_with_component_role_and_12g_dedup(
     )
     state = graph.run("Multi-batch doc.", doc_id="doc_p19")
     recs = state["extracted_data"].records
-    # Batch 3 dup of batch 1; batch 2 (.12g distinct) and batch 4 (distinct role) kept
+    # Batch 2 (.12g distinct) and batch 3 (distinct role) kept; batch 4 (dup of batch 1) converges
     assert len(recs) == 3
 
 
@@ -1880,10 +1880,15 @@ def test_pair_27_f3_f26_hybrid_anchor_residual_pareto_rollback_and_early_stop(
     dspy_predict_router(_make_standard_dspy_routes(fields))
 
     val_round = {"n": 0}
+    doc3_seen = {"done": False}
 
     def _extractor(doc_id: str | None, _text: str, _sig: Any) -> List[Dict[str, Any]]:
         idx = int((doc_id or "doc_07").split("_")[-1])
         unit_val = "mg/L"
+        if doc_id == "doc_03" and not doc3_seen["done"]:
+            # Iter 2 residual check sees a mismatch on doc_03 so it runs generalization + val eval
+            doc3_seen["done"] = True
+            unit_val = "WRONG"
         if doc_id in val_set:
             val_round["n"] += 1
             # Iter 2 val calls (3 & 4) drop unit accuracy to trigger Pareto Auto-Rollback

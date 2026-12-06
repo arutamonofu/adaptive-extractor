@@ -1574,13 +1574,19 @@ def make_wide_schema_fields(
         idx += 1
 
     compare_fields = list(fields.keys())[:num_columns]
-    return {
-        "fields": {k: fields[k] for k in compare_fields},
-        "compare_fields": compare_fields,
-        "unit_pairs": [
+    selected_fields = {k: fields[k] for k in compare_fields}
+    unit_pairs = [
+        pair
+        for pair in (
             ["metric_a_value", "metric_a_unit"],
             ["metric_b_value", "metric_b_unit"],
-        ],
+        )
+        if pair[0] in selected_fields and pair[1] in selected_fields
+    ]
+    return {
+        "fields": selected_fields,
+        "compare_fields": compare_fields,
+        "unit_pairs": unit_pairs,
         "dedup_key_fields": ["record_id", "entity_label"],
     }
 
