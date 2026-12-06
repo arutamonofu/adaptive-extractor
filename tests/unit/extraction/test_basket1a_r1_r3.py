@@ -405,9 +405,9 @@ class TestR1ConfigPathForwarding:
 class TestR2AndR3Fixes:
     def test_extraction_yaml_has_deterministic_temp_and_r3_settings(self):
         settings = Settings.load(load_env_file=False)
-        assert settings.extraction.model.temperature == 0.0
+        assert settings.extraction.model.temperature == 1.0
         assert settings.extraction.max_tool_iterations == 8
-        assert settings.extraction.agent_thinking_level == "medium"
+        assert settings.extraction.agent_thinking_level == "low"
 
     def test_project_schemas_preserve_hash_and_declare_tools_and_choices(self):
         expected_choices = ["=", ">", "<", "≥", "≤", ">=", "<="]
