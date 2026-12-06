@@ -254,6 +254,10 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             history_dir=(
                 settings.paths.agents_dir.parent / "logs" / "llm" / "syntactic_optimization"
             ),
+            dataset=getattr(settings.paths, "dataset", None),
+            dataset_root=getattr(settings.paths, "dataset_root", None),
+            pdf_dir=getattr(settings.paths, "pdf_dir", None),
+            schema_config=getattr(task, "config", None),
         )
 
     def execute_use_case(request: OptimizeAgentRequest) -> OptimizeAgentResponse:

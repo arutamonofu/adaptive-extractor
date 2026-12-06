@@ -485,24 +485,18 @@ def formulas_compatible(
 
 def _parse_oracle_mol(smiles: str, *, allow_coordination_complexes: bool = False) -> Any:
     """Parse SMILES into an RDKit Mol, with partial-sanitization coordination fallback."""
-    from rdkit import Chem
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
 
     s = str(smiles or "").strip()
     if not s:
         return None
-    mol = Chem.MolFromSmiles(s)
-    if mol is not None or not allow_coordination_complexes:
-        return mol
-    try:
-        mol = Chem.MolFromSmiles(s, sanitize=False)
-        if mol is None:
-            return None
-        flags = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
-        Chem.SanitizeMol(mol, sanitizeOps=flags)
-        mol.UpdatePropertyCache(strict=False)
-        return mol
-    except Exception:
-        return None
+    mol, _ = _parse_smiles_mol(
+        s,
+        allow_dummy_atoms=True,
+        allow_fragments=True,
+        allow_coordination_complexes=allow_coordination_complexes,
+    )
+    return mol
 
 
 def smiles_formula_compatible(

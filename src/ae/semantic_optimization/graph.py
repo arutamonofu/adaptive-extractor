@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -902,7 +903,7 @@ class SemanticOptimizationGraph:
                     for f in col_targets:
                         if f in best_cfg.fields and f in curr_cfg.fields:
                             if curr_cfg.fields[f] != best_cfg.fields[f]:
-                                curr_cfg.fields[f] = best_cfg.fields[f].model_copy(deep=True)
+                                curr_cfg.fields[f] = copy.deepcopy(best_cfg.fields[f])
                                 schema_changed = True
                     if schema_changed:
                         save_schema_to_yaml(curr_cfg, eval_schema_path)

@@ -465,6 +465,10 @@ def _extract_finite_float(raw_val: Any) -> Optional[float]:
                 return num if math.isfinite(num) else None
             except (ValueError, OverflowError):
                 return None
+        if "," in cleaned and " " not in cleaned and "\u00a0" not in cleaned:
+            from ae.core.schema.quantity_validators import _parse_decimal_number
+
+            return _parse_decimal_number(cleaned)
     return None
 
 
@@ -531,9 +535,13 @@ def _normalize_scalar_for_dedup(key: str, value: Any) -> Any:
         pre_unit = _preprocess_unit_str(cleaned)
         try:
             ureg = _get_unit_registry()
-            base_qty = ureg.Quantity(1.0, pre_unit).to_base_units()
-            if math.isfinite(base_qty.magnitude):
-                return f"{base_qty.magnitude:.12g}|{base_qty.units}"
+            qty = ureg.Quantity(1.0, pre_unit)
+            try:
+                base_qty = qty.to_base_units()
+                if math.isfinite(base_qty.magnitude):
+                    return f"{base_qty.magnitude:.12g}|{base_qty.units}"
+            except Exception:
+                return f"offset|{qty.units}"
         except Exception:
             pass
         return pre_unit
@@ -549,14 +557,13 @@ def _normalize_scalar_for_dedup(key: str, value: Any) -> Any:
     if "±" in cleaned:
         cleaned = re.sub(r"\s*±\s*", " ± ", cleaned)
 
-    if not _is_identifier_field(key) and _FLOAT_STR_RE.match(cleaned):
-        try:
-            num = float(cleaned)
-            if math.isnan(num) or math.isinf(num):
-                return cleaned
+    if not _is_identifier_field(key) and (
+        _FLOAT_STR_RE.match(cleaned)
+        or ("," in cleaned and " " not in cleaned and "\u00a0" not in cleaned)
+    ):
+        num = _extract_finite_float(cleaned)
+        if num is not None:
             return str(int(num)) if num.is_integer() else f"{num:.12g}"
-        except (ValueError, OverflowError):
-            pass
 
     return cleaned
 
@@ -586,7 +593,11 @@ def _normalize_value_unit_pairs(
         pre_unit = _preprocess_unit_str(cleaned_unit)
         try:
             ureg = _get_unit_registry()
-            base_qty = ureg.Quantity(num_val, pre_unit).to_base_units()
+            qty = ureg.Quantity(num_val, pre_unit)
+            try:
+                base_qty = qty.to_base_units()
+            except Exception:
+                base_qty = qty.to("kelvin")
             if math.isfinite(base_qty.magnitude):
                 norm_dict[val_key] = f"{base_qty.magnitude:.12g}"
                 norm_dict[unit_key] = f"1|{base_qty.units}"
@@ -2451,9 +2462,7 @@ class ExtractionGraph:
                     patch_updates = {k: raw_patch[k] for k in update_keys if k in raw_patch}
                 elif isinstance(patches_obj, dict):
                     patch_updates = {
-                        k: v
-                        for k, v in patches_obj.items()
-                        if k in target_field_set and v is not None
+                        k: v for k, v in patches_obj.items() if k in target_field_set
                     }
                 else:
                     patch_updates = {}
@@ -2462,8 +2471,17 @@ class ExtractionGraph:
                     continue
                 existing = patched_records[idx]
                 if isinstance(existing, BaseModel):
-                    patched_records[idx] = existing.model_copy(update=patch_updates)
-                    applied += 1
+                    merged_data = existing.model_dump(mode="python")
+                    merged_data.update(patch_updates)
+                    try:
+                        patched_records[idx] = type(existing).model_validate(merged_data)
+                        applied += 1
+                    except ValidationError as val_exc:
+                        logger.warning(
+                            f"Rejected invalid local repair patch for doc "
+                            f"'{state.get('doc_id', '')}' record {idx}: {val_exc}"
+                        )
+                        continue
                 elif isinstance(existing, dict):
                     merged_dict = dict(existing)
                     merged_dict.update(patch_updates)
@@ -2597,7 +2615,8 @@ class ExtractionGraph:
         )
         accumulated: list[Any] = []
         seen_keys: set[str] = set()
-        safety_ceiling = max(self.max_structured_output_batches, 100)
+        prev_batch_sig: Optional[str] = None
+        safety_ceiling = max(1, int(self.max_structured_output_batches))
         batch_idx = 0
 
         while batch_idx < safety_ceiling:
@@ -2688,6 +2707,32 @@ class ExtractionGraph:
                 )
 
             batch_records = list(getattr(batch_res, "records", []) or [])
+            if not batch_records:
+                logger.info(
+                    f"Batched extraction for doc '{doc_id}' completed in {batch_idx} batch(es) "
+                    f"(empty batch, total={len(accumulated)} records)."
+                )
+                break
+
+            batch_payload = [
+                r.model_dump(mode="json") if isinstance(r, BaseModel) else r
+                for r in batch_records
+            ]
+            batch_sig = json.dumps(
+                batch_payload,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+            if batch_idx > 1 and prev_batch_sig is not None and batch_sig == prev_batch_sig:
+                logger.info(
+                    f"Batched extraction for doc '{doc_id}' converged at batch {batch_idx} "
+                    f"(consecutive identical batch, total={len(accumulated)})."
+                )
+                break
+            prev_batch_sig = batch_sig
+
             new_records: list[Any] = []
             for rec in batch_records:
                 if self.enable_record_dedup:
@@ -2703,13 +2748,6 @@ class ExtractionGraph:
                     new_records.append(rec)
 
             accumulated.extend(new_records)
-
-            if not batch_records:
-                logger.info(
-                    f"Batched extraction for doc '{doc_id}' completed in {batch_idx} batch(es) "
-                    f"(empty batch, total={len(accumulated)} records)."
-                )
-                break
 
             if batch_idx > 1 and not new_records:
                 logger.info(

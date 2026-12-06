@@ -4,15 +4,29 @@ from __future__ import annotations
 
 import logging
 import re
+import types
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Type
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Type,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from langchain_core.exceptions import OutputParserException
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ae.core.schema.dynamic_models import (
+    _resolve_record_model,
     extract_compute_validators,
     extract_field_validators,
     extract_schema_field_constraints,
@@ -231,6 +245,42 @@ def _set_record_field(rec: Any, field_name: str, value: Any) -> None:
         setattr(rec, field_name, value)
 
 
+def _extract_nested_model_container(
+    annotation: Any,
+) -> tuple[Optional[str], Optional[Type[BaseModel]]]:
+    """Return ('single'|'list'|'dict', SubModel) when an annotation holds a BaseModel."""
+    if annotation is None:
+        return None, None
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _extract_nested_model_container(args[0]) if args else (None, None)
+    if origin in (Union, types.UnionType):
+        for arg in get_args(annotation):
+            if arg is type(None):
+                continue
+            kind, sub_cls = _extract_nested_model_container(arg)
+            if sub_cls is not None:
+                return kind, sub_cls
+        return None, None
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return "single", annotation
+    if origin in (list, tuple, set, frozenset):
+        for arg in get_args(annotation):
+            kind, sub_cls = _extract_nested_model_container(arg)
+            if kind == "single" and sub_cls is not None:
+                return "list", sub_cls
+        return None, None
+    if origin is dict:
+        args = get_args(annotation)
+        if len(args) == 2:
+            kind, sub_cls = _extract_nested_model_container(args[1])
+            if kind == "single" and sub_cls is not None:
+                return "dict", sub_cls
+        return None, None
+    return None, None
+
+
 def validate_output_field_validators(
     output: Any,
     *,
@@ -245,26 +295,36 @@ def validate_output_field_validators(
     if output_model is None:
         return output
 
-    validators_by_field = extract_field_validators(output_model)
-    compute_validators = extract_compute_validators(output_model)
-    if not validators_by_field and not compute_validators:
-        return output
-
     records = _iter_record_objects(output)
     if not records:
         return output
 
-    constraints = extract_schema_field_constraints(output_model)
+    record_model = _resolve_record_model(output_model)
     reasons: List[str] = []
     flagged_fields: set[str] = set()
     failed_indices: set[int] = set()
 
-    for rec_idx, rec in enumerate(records):
+    def _validate_node(
+        obj: Any,
+        model_cls: Type[BaseModel],
+        *,
+        rec_idx: int,
+        top_field: Optional[str] = None,
+        path_prefix: str = "",
+    ) -> None:
+        validators_by_field = extract_field_validators(model_cls)
+        compute_validators = extract_compute_validators(model_cls)
+        constraints = extract_schema_field_constraints(model_cls)
+        tolerated_fields: set[str] = set()
+        retry_failed_fields: set[str] = set()
+
         for field_name, specs in validators_by_field.items():
             field_info = constraints.get(field_name, {})
             is_required = bool(field_info.get("required", True))
             default_val = field_info.get("default")
-            current_val = _get_record_field(rec, field_name)
+            current_val = _get_record_field(obj, field_name)
+            disp_name = f"{path_prefix}.{field_name}" if path_prefix else field_name
+            flag_name = top_field or field_name
 
             for spec in specs:
                 res = validate_field_value(
@@ -272,40 +332,102 @@ def validate_output_field_validators(
                     current_val,
                     field_name=field_name,
                     required=is_required,
-                    record=rec,
+                    record=obj,
                 )
                 if res.valid:
                     if res.value != current_val:
-                        _set_record_field(rec, field_name, res.value)
+                        _set_record_field(obj, field_name, res.value)
                         current_val = res.value
                     continue
 
                 err_detail = res.error or "validation failed"
                 if spec.on_error == "nullify":
                     logger.warning(
-                        f"Field '{field_name}' at record {rec_idx} failed validator '{spec.name}' "
-                        f"({err_detail}); nullifying to {default_val!r}"
+                        f"Field '{disp_name}' at record {rec_idx} failed validator "
+                        f"'{spec.name}' ({err_detail}); nullifying to {default_val!r}"
                     )
-                    _set_record_field(rec, field_name, default_val)
+                    _set_record_field(obj, field_name, default_val)
+                    tolerated_fields.add(field_name)
                     break
                 if spec.on_error == "warn":
                     logger.warning(
-                        f"Field '{field_name}' at record {rec_idx} failed validator '{spec.name}' "
-                        f"({err_detail}); keeping value {current_val!r}"
+                        f"Field '{disp_name}' at record {rec_idx} failed validator "
+                        f"'{spec.name}' ({err_detail}); keeping value {current_val!r}"
                     )
+                    tolerated_fields.add(field_name)
                     continue
 
                 # Default policy: "retry" -> raise StructuredOutputSanityError
-                flagged_fields.add(field_name)
+                retry_failed_fields.add(field_name)
+                flagged_fields.add(flag_name)
                 failed_indices.add(rec_idx)
                 reasons.append(
-                    f"field '{field_name}' at record {rec_idx} failed validator '{spec.name}': "
+                    f"field '{disp_name}' at record {rec_idx} failed validator '{spec.name}': "
                     f"{err_detail} (value={current_val!r})"
                 )
                 break
 
+        model_fields = getattr(model_cls, "model_fields", {}) or {}
+        for field_name, finfo in model_fields.items():
+            kind, sub_cls = _extract_nested_model_container(finfo.annotation)
+            if sub_cls is None:
+                continue
+            sub_val = _get_record_field(obj, field_name)
+            if sub_val is None:
+                continue
+            child_top = top_field or field_name
+            child_prefix = f"{path_prefix}.{field_name}" if path_prefix else field_name
+            if kind == "single" and isinstance(sub_val, (BaseModel, dict)):
+                _validate_node(
+                    sub_val,
+                    sub_cls,
+                    rec_idx=rec_idx,
+                    top_field=child_top,
+                    path_prefix=child_prefix,
+                )
+            elif kind == "list" and isinstance(sub_val, (list, tuple)):
+                for item_i, item in enumerate(sub_val):
+                    if isinstance(item, (BaseModel, dict)):
+                        _validate_node(
+                            item,
+                            sub_cls,
+                            rec_idx=rec_idx,
+                            top_field=child_top,
+                            path_prefix=f"{child_prefix}[{item_i}]",
+                        )
+            elif kind == "dict" and isinstance(sub_val, dict):
+                for sub_k, item in sub_val.items():
+                    if isinstance(item, (BaseModel, dict)):
+                        _validate_node(
+                            item,
+                            sub_cls,
+                            rec_idx=rec_idx,
+                            top_field=child_top,
+                            path_prefix=f"{child_prefix}[{sub_k}]",
+                        )
+
+        if path_prefix and isinstance(obj, (BaseModel, dict)):
+            try:
+                payload = obj.model_dump(mode="python") if isinstance(obj, BaseModel) else obj
+                model_cls.model_validate(payload)
+            except ValidationError as val_exc:
+                flag_name = top_field or path_prefix
+                for err in val_exc.errors():
+                    loc_parts = err.get("loc") or ()
+                    loc_head = str(loc_parts[0]) if loc_parts else ""
+                    if loc_head in tolerated_fields or loc_head in retry_failed_fields:
+                        continue
+                    err_loc = ".".join(str(p) for p in loc_parts)
+                    disp_loc = f"{path_prefix}.{err_loc}" if err_loc else path_prefix
+                    flagged_fields.add(flag_name)
+                    failed_indices.add(rec_idx)
+                    reasons.append(
+                        f"field '{disp_loc}' at record {rec_idx} failed Pydantic validation: "
+                        f"{err.get('msg', 'validation failed')}"
+                    )
+
         if compute_validators:
-            compute_results = validate_record_compute_validators(rec, compute_validators)
+            compute_results = validate_record_compute_validators(obj, compute_validators)
             for spec, res in zip(compute_validators, compute_results):
                 if res.valid:
                     continue
@@ -318,11 +440,17 @@ def validate_output_field_validators(
 
                 expr = str(spec.params.get("expression") or spec.params.get("expr") or "")
                 ref_fields = _extract_referenced_names(expr) & set(constraints.keys())
-                flagged_fields.update(ref_fields or {"__record__"})
+                if top_field:
+                    flagged_fields.add(top_field)
+                else:
+                    flagged_fields.update(ref_fields or {"__record__"})
                 failed_indices.add(rec_idx)
                 reasons.append(
                     f"record {rec_idx} failed compute validator '{spec.name}': {err_detail}"
                 )
+
+    for rec_idx, rec in enumerate(records):
+        _validate_node(rec, record_model, rec_idx=rec_idx)
 
     if reasons:
         unique_reasons = list(dict.fromkeys(reasons))

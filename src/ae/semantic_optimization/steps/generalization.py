@@ -46,6 +46,37 @@ def _clean_header(text: str) -> str:
     return re.sub(r"^[#*\s]+|[:*\s]+$", "", first_line).upper()
 
 
+def _ensure_section_header(
+    key: str,
+    text: str,
+    orig_section: Optional[str] = None,
+) -> str:
+    """Ensure harmonized section patches retain their uppercase section header line."""
+    stripped = text.strip()
+    if not stripped or key == "PREAMBLE":
+        return stripped
+    first_header = _clean_header(stripped)
+    if first_header == key:
+        return stripped
+    if key == "RECORD SELECTION" and (
+        "RECORD SELECTION" in first_header or "EXPERIMENT SELECTION" in first_header
+    ):
+        return stripped
+    if key in (
+        "EXPERT RULINGS",
+        "REASONING STYLE",
+        "GENERAL EXTRACTION GUIDELINES",
+    ) and key in first_header:
+        return stripped
+    header_line = key
+    if orig_section:
+        orig_lines = orig_section.splitlines()
+        orig_first = orig_lines[0].strip() if orig_lines else ""
+        if orig_first and _clean_header(orig_first) == key:
+            header_line = orig_first
+    return f"{header_line}\n\n{stripped}"
+
+
 def _strip_cjk_noise(text: str) -> str:
     """Remove accidental CJK/Han characters injected by multilingual reasoning models while preserving line structure."""
     cleaned_lines = []
@@ -1988,15 +2019,16 @@ def run_generalization(
                         if key in locked_sections:
                             rebuilt.append(locked_sections[key])
                         elif key in patch_map:
-                            rebuilt.append(patch_map[key])
+                            rebuilt.append(_ensure_section_header(key, patch_map[key], sec_txt))
                         else:
                             rebuilt.append(sec_txt)
                     for p_key, p_txt in patch_map.items():
                         if p_key not in draft_keys and p_key not in locked_sections:
+                            ensured_txt = _ensure_section_header(p_key, p_txt)
                             if rebuilt and _clean_header(rebuilt[-1]) == "REASONING STYLE":
-                                rebuilt.insert(-1, p_txt)
+                                rebuilt.insert(-1, ensured_txt)
                             else:
-                                rebuilt.append(p_txt)
+                                rebuilt.append(ensured_txt)
                     final_prompt = "\n\n---\n\n".join(rebuilt).strip() + "\n"
                     logger.info(
                         "Successfully harmonized final prompt via sectional patch merge."

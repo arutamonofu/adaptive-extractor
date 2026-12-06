@@ -628,7 +628,11 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                 msg = getattr(gen, "message", None)
                 gen_info = getattr(gen, "generation_info", None) or {}
                 if not finish_reason:
-                    finish_reason = gen_info.get("finish_reason")
+                    finish_reason = (
+                        gen_info.get("finish_reason")
+                        or gen_info.get("finish_reasons")
+                        or gen_info.get("stop_reason")
+                    )
                 if msg is not None:
                     content = getattr(msg, "content", "")
                     if isinstance(content, list):
@@ -660,6 +664,7 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                         finish_reason = (
                             resp_meta.get("finish_reason")
                             or resp_meta.get("finish_reasons")
+                            or resp_meta.get("stop_reason")
                         )
                     if not model_name:
                         model_name = (
@@ -675,11 +680,18 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                     text = getattr(gen, "text", "")
                     outputs.append(text)
 
-        if not usage and getattr(response, "llm_output", None):
+        if getattr(response, "llm_output", None):
             llm_out = response.llm_output or {}
-            token_usage = llm_out.get("token_usage") or llm_out.get("usage_metadata")
-            if token_usage:
-                usage = _clean_for_json(token_usage)
+            if not finish_reason:
+                finish_reason = (
+                    llm_out.get("finish_reason")
+                    or llm_out.get("finish_reasons")
+                    or llm_out.get("stop_reason")
+                )
+            if not usage:
+                token_usage = llm_out.get("token_usage") or llm_out.get("usage_metadata")
+                if token_usage:
+                    usage = _clean_for_json(token_usage)
             if not model_name:
                 model_name = llm_out.get("model_name") or model_name
 

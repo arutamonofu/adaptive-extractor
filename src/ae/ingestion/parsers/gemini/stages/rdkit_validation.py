@@ -152,13 +152,16 @@ def _candidate_violations(
     finding: Optional[OracleFinding],
     *,
     attachment_points: Optional[list[Any]] = None,
+    allow_coordination_complexes: bool = False,
 ) -> list[str]:
     if finding is None:
         return []
-    from rdkit import Chem
 
     return substructure_violations(
-        Chem.MolFromSmiles(canonical_smiles),
+        _parse_oracle_mol(
+            canonical_smiles,
+            allow_coordination_complexes=allow_coordination_complexes,
+        ),
         finding,
         attachment_points=attachment_points,
     )
@@ -552,7 +555,10 @@ def validate_and_correct_entities(
                         reason = (corr_item.prose_conflict_reason or "").strip() or None
                         trust_drawing_reasons[idx] = reason
 
-                    valid, can, err = validate_and_canonicalize(corrected_smiles)
+                    valid, can, err = validate_and_canonicalize(
+                        corrected_smiles,
+                        allow_coordination_complexes=allow_coordination_complexes,
+                    )
                     if not valid:
                         if ent.smiles_valid:
                             rejection_notes.setdefault(idx, []).append(
@@ -649,6 +655,7 @@ def validate_and_correct_entities(
                         can,
                         finding,
                         attachment_points=cand_attachment_points,
+                        allow_coordination_complexes=allow_coordination_complexes,
                     )
                     if violations:
                         if not ent.smiles_valid:
@@ -770,10 +777,17 @@ def validate_and_correct_entities(
                     else "deterministic override skipped (VLM trusted drawing)"
                 ]
                 continue
-            ok, can, _ = validate_and_canonicalize(f.expected_smiles)
+            ok, can, _ = validate_and_canonicalize(
+                f.expected_smiles,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
             if not ok:
                 continue
-            if _candidate_violations(can, f):
+            if _candidate_violations(
+                can,
+                f,
+                allow_coordination_complexes=allow_coordination_complexes,
+            ):
                 continue
             from rdkit.Chem import rdMolDescriptors
 

@@ -203,7 +203,7 @@ def test_f18_compact_cursor_and_dynamic_batches_past_10(tmp_path: Path) -> None:
         ingestion_dir=tmp_path,
         max_tool_iterations=0,
         structured_output_batch_size=1,
-        max_structured_output_batches=10,
+        max_structured_output_batches=50,
         dedup_key_fields=["compound_id"],
         retry_delay=0.0,
         enable_sanity_checks=False,

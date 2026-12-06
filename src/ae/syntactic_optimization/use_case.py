@@ -100,6 +100,10 @@ class OptimizeAgentRequest:
     ingestion_dir: Optional[Path] = None
     agents_dir: Optional[Path] = None
     history_dir: Optional[Path] = None
+    dataset: Optional[str] = None
+    dataset_root: Optional[Path] = None
+    pdf_dir: Optional[Path] = None
+    schema_config: Optional[Any] = None
 
 
 @dataclass
@@ -442,12 +446,24 @@ class SyntacticOptimizationUseCase:
         elif isinstance(getattr(student_lm, "llm_config", None), LLMInstanceConfig):
             client = ExtractionClient(config=student_lm.llm_config)
 
+        schema_cfg = getattr(request, "schema_config", None)
+        if schema_cfg is None:
+            from ae.core.schema.config import SchemaConfig
+
+            task_cfg = getattr(getattr(request, "task", None), "config", None)
+            if isinstance(task_cfg, SchemaConfig):
+                schema_cfg = task_cfg
+
         return UniversalExtractor(
             signature_class=signature_class,
             client=client,
             chat_model=chat_model,
             ingestion_dir=getattr(request, "ingestion_dir", None),
             config_path=getattr(request, "config_path", None),
+            pdf_dir=getattr(request, "pdf_dir", None),
+            dataset=getattr(request, "dataset", None),
+            dataset_root=getattr(request, "dataset_root", None),
+            schema_config=schema_cfg,
         )
 
     def _run_optimization(
