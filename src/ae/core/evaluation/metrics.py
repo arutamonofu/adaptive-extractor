@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from tabulate import tabulate  # type: ignore[import-untyped]
 
@@ -36,6 +36,9 @@ class TaskMetric:
         field_validators: Optional[Dict[str, List[Any]]] = None,
         max_judge_batch_size: int = 15,
         min_alignment_score: float = 0.25,
+        unit_pairs: Optional[List[Tuple[str, str]]] = None,
+        field_specs: Optional[Dict[str, Any]] = None,
+        dedup_key_fields: Optional[List[str]] = None,
     ) -> None:
         """Initialize the task metric.
 
@@ -50,6 +53,9 @@ class TaskMetric:
             field_validators: Optional declarative validators per field (for canonical equivalence).
             max_judge_batch_size: Max aligned pairs to evaluate in a single batched LLM call.
             min_alignment_score: Minimum similarity score in [0.0, 1.0] to keep a Hungarian pair.
+            unit_pairs: Optional explicit (value_field, unit_field) pairs.
+            field_specs: Optional schema FieldSpec mapping for decimal/type metadata.
+            dedup_key_fields: Optional anchor fields for dedup and compact judge context.
         """
 
         self.matcher = RecordMatcher(
@@ -62,6 +68,13 @@ class TaskMetric:
             field_validators=field_validators or task_config.get("field_validators"),
             max_judge_batch_size=max_judge_batch_size,
             min_alignment_score=min_alignment_score,
+            unit_pairs=unit_pairs if unit_pairs is not None else task_config.get("unit_pairs"),
+            field_specs=field_specs if field_specs is not None else task_config.get("field_specs"),
+            dedup_key_fields=(
+                dedup_key_fields
+                if dedup_key_fields is not None
+                else task_config.get("dedup_key_fields")
+            ),
         )
         self.fields_to_compare = task_config["compare_fields"]
         self.task_name = task_config.get("name", "unknown")

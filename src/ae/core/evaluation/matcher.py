@@ -1,7 +1,6 @@
 """Evaluation engine for comparing extracted structured records against ground truth."""
 
 import ast
-from collections import OrderedDict
 import difflib
 import functools
 import hashlib
@@ -10,7 +9,8 @@ import logging
 import math
 import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeAlias, Union
+from collections import OrderedDict
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeAlias, Union
 
 from pydantic import BaseModel
 from tabulate import tabulate  # type: ignore[import-untyped]
@@ -157,6 +157,28 @@ def _extract_field_reasoning(raw: Any) -> str:
 
 _RE_STRICT_CLEAN = re.compile(r"\s+")
 _DASH_MAP = str.maketrans({"−": "-", "–": "-", "—": "-"})
+_JUDGE_ANCHOR_FIELD_NAMES = frozenset({
+    "id",
+    "record_id",
+    "compound_id",
+    "entity_id",
+    "entity_label",
+    "name",
+    "label",
+    "title",
+    "dedup_key",
+})
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Convert BaseModel/collection values to JSON-safe Python primitives."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="python")
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(v) for v in value]
+    return value
 
 
 @functools.lru_cache(maxsize=4096)
@@ -190,6 +212,9 @@ class RecordMatcher:
         max_judge_batch_size: int = 15,
         min_alignment_score: float = 0.25,
         max_cache_size: int = 10000,
+        unit_pairs: Optional[List[Tuple[str, str]]] = None,
+        field_specs: Optional[Dict[str, Any]] = None,
+        dedup_key_fields: Optional[List[str]] = None,
     ):
         """Initialize the RecordMatcher.
 
@@ -204,6 +229,9 @@ class RecordMatcher:
             max_judge_batch_size: Max aligned pairs to evaluate in a single batched LLM call.
             min_alignment_score: Minimum similarity score in [0.0, 1.0] to keep a Hungarian pair.
             max_cache_size: Maximum LRU entries retained in judge verdict/reasoning caches.
+            unit_pairs: Optional explicit list of (value_field, unit_field) pairs.
+            field_specs: Optional schema FieldSpec mapping for decimal/type metadata.
+            dedup_key_fields: Optional anchor fields used for dedup and compact judge context.
 
         Raises:
             ValueError: If fields_to_compare is empty or float_tolerance is invalid.
@@ -230,6 +258,33 @@ class RecordMatcher:
                     self.field_validators[fname] = [
                         normalize_validator_spec(s) for s in specs
                     ]
+        self.unit_pairs: List[Tuple[str, str]] = [
+            (str(pair[0]), str(pair[1]))
+            for pair in (unit_pairs or [])
+            if isinstance(pair, (tuple, list)) and len(pair) == 2
+        ]
+        self.dedup_key_fields: List[str] = [str(f) for f in (dedup_key_fields or [])]
+        self._field_decimal_settings: Dict[str, Tuple[Optional[str], Optional[bool]]] = {}
+        if field_specs:
+            for fname, spec in field_specs.items():
+                if isinstance(spec, dict):
+                    ds = spec.get("decimal_separator")
+                    ts = spec.get("thousands_sep")
+                else:
+                    ds = getattr(spec, "decimal_separator", None)
+                    ts = getattr(spec, "thousands_sep", None)
+                if ds is not None or ts is not None:
+                    self._field_decimal_settings[str(fname)] = (ds, ts)
+        for fname, specs in self.field_validators.items():
+            if fname in self._field_decimal_settings:
+                continue
+            for spec in specs:
+                if spec.name == "numeric_quantity":
+                    ds = spec.params.get("decimal_separator")
+                    ts = spec.params.get("thousands_sep")
+                    if ds is not None or ts is not None:
+                        self._field_decimal_settings[fname] = (ds, ts)
+                    break
         self.max_judge_batch_size = max(1, int(max_judge_batch_size))
         self.min_alignment_score = float(min_alignment_score)
         self._max_cache_size = max(1, int(max_cache_size))
@@ -243,9 +298,17 @@ class RecordMatcher:
             Tuple[str, str, str], Tuple[Optional[bool], Optional[str]]
         ] = {}
 
+    def _get_field_decimal_settings(
+        self, field_name: Optional[str]
+    ) -> Tuple[Optional[str], Optional[bool]]:
+        """Return (decimal_separator, thousands_sep) configured for field_name, if any."""
+        if not field_name:
+            return None, None
+        return self._field_decimal_settings.get(field_name, (None, None))
+
     def _compute_schema_constraints_hash(self) -> str:
         """Compute deterministic hash of fields, tolerance, constraints, descriptions, and validators."""
-        payload = {
+        payload: Dict[str, Any] = {
             "fields": list(self.fields),
             "float_tolerance": self.tolerance,
             "field_constraints": self.field_constraints,
@@ -255,6 +318,14 @@ class RecordMatcher:
                 for fname, specs in sorted(self.field_validators.items())
             },
         }
+        if self.unit_pairs:
+            payload["unit_pairs"] = [list(pair) for pair in self.unit_pairs]
+        if self._field_decimal_settings:
+            payload["field_decimal_settings"] = {
+                k: list(v) for k, v in sorted(self._field_decimal_settings.items())
+            }
+        if self.dedup_key_fields:
+            payload["dedup_key_fields"] = list(self.dedup_key_fields)
         canonical = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
@@ -370,8 +441,16 @@ class RecordMatcher:
         return val is None or (isinstance(val, float) and math.isnan(val))
 
     def _is_empty_or_na(self, val: Any) -> bool:
-        """Return True if value is None, NaN, or empty/whitespace-only string."""
-        return self._is_na(val) or self._normalize_text(val) == ""
+        """Return True if value is None, NaN, empty string, or empty collection."""
+        if self._is_na(val):
+            return True
+        if isinstance(val, (list, tuple, set)):
+            return len(val) == 0
+        if isinstance(val, dict):
+            return all(self._is_empty_or_na(v) for v in val.values())
+        if isinstance(val, BaseModel):
+            return self._is_empty_or_na(val.model_dump(mode="python"))
+        return self._normalize_text(val) == ""
 
     def _violates_field_constraints(self, field_name: str, val_pred: Any) -> bool:
         """Return True if predicted value violates explicit schema constraints."""
@@ -427,29 +506,130 @@ class RecordMatcher:
         """Compare two float values using configured relative tolerance."""
         return math.isclose(val_pred, val_gold, rel_tol=max(self.tolerance, 1e-9))
 
-    def _is_match(self, pred: Any, gold: Any) -> bool:
+    def _dicts_match(
+        self,
+        pred: Dict[Any, Any],
+        gold: Dict[Any, Any],
+        field_name: Optional[str] = None,
+    ) -> bool:
+        """Order-independent dict comparison ignoring NA/empty keys with float_tolerance."""
+        clean_pred = {str(k): v for k, v in pred.items() if not self._is_empty_or_na(v)}
+        clean_gold = {str(k): v for k, v in gold.items() if not self._is_empty_or_na(v)}
+        if set(clean_pred.keys()) != set(clean_gold.keys()):
+            return False
+        for key, g_val in clean_gold.items():
+            if not self._is_match(clean_pred[key], g_val, field_name=field_name):
+                return False
+        return True
+
+    def _lists_match(
+        self,
+        pred: List[Any],
+        gold: List[Any],
+        field_name: Optional[str] = None,
+    ) -> bool:
+        """Order-independent multiset list matching via bipartite compatibility."""
+        if len(pred) != len(gold):
+            return False
+        n = len(pred)
+        if n == 0:
+            return True
+        adj: List[List[int]] = []
+        for p_item in pred:
+            matches = [
+                j
+                for j, g_item in enumerate(gold)
+                if self._is_match(p_item, g_item, field_name=field_name)
+            ]
+            if not matches:
+                return False
+            adj.append(matches)
+
+        match_g = [-1] * n
+
+        def _dfs(u: int, seen: List[bool]) -> bool:
+            for v in adj[u]:
+                if seen[v]:
+                    continue
+                seen[v] = True
+                if match_g[v] == -1 or _dfs(match_g[v], seen):
+                    match_g[v] = u
+                    return True
+            return False
+
+        for i in range(n):
+            if not _dfs(i, [False] * n):
+                return False
+        return True
+
+    def _is_match(self, pred: Any, gold: Any, field_name: Optional[str] = None) -> bool:
         """Check if two values match according to strict rules.
 
         Args:
             pred: Predicted value.
             gold: Ground truth value.
+            field_name: Optional field name for decimal/type metadata lookup.
 
         Returns:
             bool: True if values match, False otherwise.
         """
-        gold_is_na = gold is None or (isinstance(gold, float) and math.isnan(gold))
-        pred_is_na = pred is None or (isinstance(pred, float) and math.isnan(pred))
+        gold_is_na = self._is_na(gold)
+        pred_is_na = self._is_na(pred)
         if gold_is_na:
             return pred_is_na
         if pred_is_na:
             return False
 
+        if isinstance(gold, BaseModel) or isinstance(pred, BaseModel):
+            p_obj = pred.model_dump(mode="python") if isinstance(pred, BaseModel) else pred
+            g_obj = gold.model_dump(mode="python") if isinstance(gold, BaseModel) else gold
+            if isinstance(p_obj, dict) and isinstance(g_obj, dict):
+                return self._dicts_match(p_obj, g_obj, field_name=field_name)
+            return False
+
+        if isinstance(gold, dict) or isinstance(pred, dict):
+            if isinstance(gold, dict) and isinstance(pred, dict):
+                return self._dicts_match(pred, gold, field_name=field_name)
+            return False
+
+        if isinstance(gold, (list, tuple)) or isinstance(pred, (list, tuple)):
+            if isinstance(gold, (list, tuple)) and isinstance(pred, (list, tuple)):
+                return self._lists_match(list(pred), list(gold), field_name=field_name)
+            return False
+
+        ds, ts = self._get_field_decimal_settings(field_name)
+
         # Numerical comparison (only when schema typed the field as numeric)
         if isinstance(gold, (int, float)) and not isinstance(gold, bool):
+            if isinstance(pred, bool):
+                return False
             try:
                 return self._compare_floats(float(pred), float(gold))
             except (ValueError, TypeError):
-                pass
+                if isinstance(pred, str):
+                    from ae.core.schema.quantity_validators import _parse_decimal_number
+
+                    parsed_num = _parse_decimal_number(
+                        pred, thousands_sep=ts, decimal_separator=ds
+                    )
+                    if parsed_num is not None:
+                        return self._compare_floats(parsed_num, float(gold))
+                return False
+
+        if ds is not None or ts is not None:
+            from ae.core.schema.quantity_validators import compare_numeric_quantity_values
+
+            qty_match, _ = compare_numeric_quantity_values(
+                pred,
+                gold,
+                rel_tol=max(self.tolerance, 1e-9),
+                thousands_sep=ts,
+                decimal_separator=ds,
+            )
+            if qty_match is True:
+                return True
+            if qty_match is False:
+                return False
 
         # String comparison
         return self._normalize_text(pred) == self._normalize_text(gold)
@@ -516,7 +696,7 @@ class RecordMatcher:
         field_equivalence_fn: Optional[Callable[[str, Any, Any], bool]] = None,
     ) -> bool:
         """Check strict equality, declarative validator equivalence, or custom equivalence."""
-        if self._is_match(pred, gold):
+        if self._is_match(pred, gold, field_name=field_name):
             return True
         if self._is_na(pred) or self._is_na(gold):
             return False
@@ -534,6 +714,101 @@ class RecordMatcher:
                 logger.debug(f"field_equivalence_fn failed for '{field_name}': {exc}")
 
         return False
+
+    def _extract_numeric_for_similarity(
+        self, val: Any, field_name: Optional[str] = None
+    ) -> Optional[float]:
+        """Extract finite float for alignment similarity (supports decimals & sci notation)."""
+        if isinstance(val, bool) or val is None:
+            return None
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            return fval if math.isfinite(fval) else None
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            fval = float(s)
+            return fval if math.isfinite(fval) else None
+        except (ValueError, TypeError):
+            pass
+        ds, ts = self._get_field_decimal_settings(field_name)
+        from ae.core.schema.quantity_validators import parse_numeric_quantity
+
+        parsed, err = parse_numeric_quantity(s, thousands_sep=ts, decimal_separator=ds)
+        if err is None and parsed is not None and parsed.value is not None:
+            return parsed.value if math.isfinite(parsed.value) else None
+        return None
+
+    def _collection_alignment_similarity(
+        self,
+        val_p: Any,
+        val_g: Any,
+        field_name: Optional[str] = None,
+    ) -> Optional[float]:
+        """Compute order-independent similarity in [0.0, 1.0] for dict/list/BaseModel."""
+        p_obj = val_p.model_dump(mode="python") if isinstance(val_p, BaseModel) else val_p
+        g_obj = val_g.model_dump(mode="python") if isinstance(val_g, BaseModel) else val_g
+
+        if isinstance(p_obj, dict) or isinstance(g_obj, dict):
+            if not (isinstance(p_obj, dict) and isinstance(g_obj, dict)):
+                return 0.0
+            clean_p = {str(k): v for k, v in p_obj.items() if not self._is_empty_or_na(v)}
+            clean_g = {str(k): v for k, v in g_obj.items() if not self._is_empty_or_na(v)}
+            all_keys = set(clean_p.keys()) | set(clean_g.keys())
+            if not all_keys:
+                return 1.0
+            score_sum = 0.0
+            for key in all_keys:
+                if key in clean_p and key in clean_g:
+                    pv, gv = clean_p[key], clean_g[key]
+                    if self._is_match(pv, gv, field_name=field_name):
+                        score_sum += 1.0
+                    else:
+                        score_sum += 0.5 * self._field_alignment_similarity(
+                            pv, gv, field_name=field_name
+                        )
+            return score_sum / len(all_keys)
+
+        if isinstance(p_obj, (list, tuple)) or isinstance(g_obj, (list, tuple)):
+            if not (isinstance(p_obj, (list, tuple)) and isinstance(g_obj, (list, tuple))):
+                return 0.0
+            p_list, g_list = list(p_obj), list(g_obj)
+            n_p, n_g = len(p_list), len(g_list)
+            if n_p == 0 and n_g == 0:
+                return 1.0
+            if n_p == 0 or n_g == 0:
+                return 0.0
+            if n_p * n_g <= 2500:
+                import numpy as np
+                from scipy.optimize import linear_sum_assignment
+
+                sim_mat = np.zeros((n_p, n_g))
+                for i, p_item in enumerate(p_list):
+                    for j, g_item in enumerate(g_list):
+                        if self._is_match(p_item, g_item, field_name=field_name):
+                            sim_mat[i, j] = 1.0
+                        else:
+                            sim_mat[i, j] = 0.35 * self._field_alignment_similarity(
+                                p_item, g_item, field_name=field_name
+                            )
+                row_ind, col_ind = linear_sum_assignment(1.0 - sim_mat)
+                matched_sum = float(sum(sim_mat[r, c] for r, c in zip(row_ind, col_ind)))
+                return matched_sum / max(n_p, n_g)
+            # Large-list greedy fallback
+            used: set[int] = set()
+            matched_count = 0.0
+            for p_item in p_list:
+                for j, g_item in enumerate(g_list):
+                    if j not in used and self._is_match(p_item, g_item, field_name=field_name):
+                        used.add(j)
+                        matched_count += 1.0
+                        break
+            return matched_count / max(n_p, n_g)
+
+        return None
 
     def _field_alignment_similarity(
         self,
@@ -554,6 +829,10 @@ class RecordMatcher:
         ):
             return 1.0
 
+        coll_sim = self._collection_alignment_similarity(val_p, val_g, field_name=field_name)
+        if coll_sim is not None:
+            return coll_sim
+
         norm_p = self._normalize_text(val_p)
         norm_g = self._normalize_text(val_g)
         if not norm_p or not norm_g:
@@ -565,18 +844,15 @@ class RecordMatcher:
             return 0.45
 
         # Numeric proximity (tolerance interval or metric/SI scaling 10^3, 10^6, 10^9)
-        try:
-            fp_val = float(str(val_p).strip())
-            fg_val = float(str(val_g).strip())
-            if math.isfinite(fp_val) and math.isfinite(fg_val):
-                if math.isclose(fp_val, fg_val, rel_tol=max(self.tolerance, 1e-9)):
-                    return 0.45
-                if fp_val != 0.0 and fg_val != 0.0:
-                    log_ratio = abs(math.log10(abs(fp_val / fg_val)))
-                    if any(math.isclose(log_ratio, k, abs_tol=1e-2) for k in (3.0, 6.0, 9.0)):
-                        return 0.35
-        except (ValueError, TypeError):
-            pass
+        fp_val = self._extract_numeric_for_similarity(val_p, field_name=field_name)
+        fg_val = self._extract_numeric_for_similarity(val_g, field_name=field_name)
+        if fp_val is not None and fg_val is not None:
+            if math.isclose(fp_val, fg_val, rel_tol=max(self.tolerance, 1e-9)):
+                return 0.45
+            if fp_val != 0.0 and fg_val != 0.0:
+                log_ratio = abs(math.log10(abs(fp_val / fg_val)))
+                if any(math.isclose(log_ratio, k, abs_tol=1e-2) for k in (3.0, 6.0, 9.0)):
+                    return 0.35
 
         if lp in lg or lg in lp:
             return min(0.45, 0.15 + 0.30 * (min(len(lp), len(lg)) / max(len(lp), len(lg))))
@@ -636,7 +912,7 @@ class RecordMatcher:
                 non_null = len(vals)
                 nunique = len(set(vals))
                 if non_null >= 2 and nunique > 1:
-                    weights[field] = (nunique - 1) / (non_null - 1)
+                    weights[field] = ((nunique - 1) / (non_null - 1)) * (non_null / len(gts))
                 else:
                     weights[field] = 0.0
         return weights, sum(weights.values())
@@ -676,23 +952,29 @@ class RecordMatcher:
 
         n_preds, n_gts = len(preds), len(gts)
         cost_matrix = np.zeros((n_preds, n_gts))
-        n_fields = len(self.fields)
 
         for i, p in enumerate(preds):
             for j, g in enumerate(gts):
-                sim_sum = 0.0
+                active_sim_sum = 0.0
+                active_count = 0
                 disc_sum = 0.0
                 for field in self.fields:
+                    vp = getattr(p, field, None)
+                    vg = getattr(g, field, None)
+                    p_na = self._is_empty_or_na(vp)
+                    g_na = self._is_empty_or_na(vg)
                     f_sim = self._field_alignment_similarity(
-                        getattr(p, field, None),
-                        getattr(g, field, None),
+                        vp,
+                        vg,
                         field_name=field,
                         field_equivalence_fn=field_equivalence_fn,
                     )
-                    sim_sum += f_sim
+                    if not (p_na and g_na):
+                        active_sim_sum += f_sim
+                        active_count += 1
                     if total_disc_weight > 0.0:
                         disc_sum += weights[field] * f_sim
-                uniform_score = sim_sum / n_fields if n_fields else 0.0
+                uniform_score = (active_sim_sum / active_count) if active_count > 0 else 0.1
                 if total_disc_weight > 0.0:
                     disc_score = disc_sum / total_disc_weight
                     combined_score = 0.7 * disc_score + 0.3 * uniform_score
@@ -705,9 +987,20 @@ class RecordMatcher:
         matched_gt_indices: set[int] = set()
         indexed_pairs: List[Tuple[Optional[int], Optional[int]]] = []
 
+        allow_single_judge_pair = (
+            min_alignment_score is None
+            and len(self.fields) == 1
+            and n_preds == 1
+            and n_gts == 1
+            and self.enable_semantic_judge
+            and self.student_llm is not None
+            and not self._is_empty_or_na(getattr(preds[0], self.fields[0], None))
+            and not self._is_empty_or_na(getattr(gts[0], self.fields[0], None))
+        )
+
         for r_raw, c_raw in zip(row_inds, col_inds):
             r, c = int(r_raw), int(c_raw)
-            if threshold > 0.0:
+            if threshold > 0.0 and not allow_single_judge_pair:
                 pair_score = float(1.0 - cost_matrix[r, c])
                 if pair_score < threshold:
                     continue
@@ -826,37 +1119,113 @@ Evaluate EACH discrepancy strictly using the following criteria:
 
 {output_section}"""
 
+    def _resolve_value_unit_pairs(
+        self, candidate_keys: Optional[Sequence[str]] = None
+    ) -> List[Tuple[str, str]]:
+        """Resolve paired (value_field, unit_field) pairs from schema config and prefix naming."""
+        pairs: List[Tuple[str, str]] = list(self.unit_pairs)
+        seen = set(pairs)
+        all_fields = list(dict.fromkeys(list(self.fields) + list(candidate_keys or [])))
+        lower_to_field = {str(f).lower(): str(f) for f in all_fields}
+        for uf in all_fields:
+            uk_l = str(uf).lower()
+            if uk_l in ("unit", "units"):
+                cand_lowers: Tuple[str, ...] = ("value",)
+            elif uk_l.endswith("_unit"):
+                prefix = uk_l[:-5]
+                cand_lowers = (f"{prefix}_value", prefix)
+            elif uk_l.endswith("_units"):
+                prefix = uk_l[:-6]
+                cand_lowers = (f"{prefix}_value", prefix)
+            else:
+                continue
+            for cand_l in cand_lowers:
+                if cand_l in lower_to_field:
+                    vf = lower_to_field[cand_l]
+                    if vf != uf and (vf, uf) not in seen:
+                        pairs.append((vf, str(uf)))
+                        seen.add((vf, str(uf)))
+                    break
+        return pairs
+
+    def _project_judge_context(
+        self,
+        gt_json: Dict[str, Any],
+        pred_json: Dict[str, Any],
+        eval_fields: Sequence[str],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Project record dicts down to disputed, unit-paired, and anchor fields (no null==null)."""
+        all_keys = list(
+            dict.fromkeys(
+                list(self.fields) + sorted(set(gt_json.keys()) | set(pred_json.keys()))
+            )
+        )
+        pairs = self._resolve_value_unit_pairs(all_keys)
+        related_map: Dict[str, set[str]] = {}
+        for vf, uf in pairs:
+            related_map.setdefault(vf, set()).add(uf)
+            related_map.setdefault(uf, set()).add(vf)
+
+        eval_set = set(eval_fields)
+        projected_set: set[str] = set(eval_set)
+        for fname in eval_fields:
+            projected_set.update(related_map.get(fname, ()))
+
+        anchor_names = set(_JUDGE_ANCHOR_FIELD_NAMES) | {
+            d.lower() for d in self.dedup_key_fields
+        }
+        for k in all_keys:
+            kl = str(k).lower()
+            if kl in anchor_names or kl.endswith("_id"):
+                projected_set.add(k)
+
+        proj_gt: Dict[str, Any] = {}
+        proj_pred: Dict[str, Any] = {}
+        for k in all_keys:
+            if k not in projected_set:
+                continue
+            gv = gt_json.get(k)
+            pv = pred_json.get(k)
+            if k not in eval_set and self._is_na(gv) and self._is_na(pv):
+                continue
+            proj_gt[k] = None if self._is_na(gv) else _to_json_safe(gv)
+            proj_pred[k] = None if self._is_na(pv) else _to_json_safe(pv)
+        return proj_gt, proj_pred
+
+    def _format_discrepancy_value(self, val: Any) -> str:
+        """Format a field value concisely for judge discrepancy lines."""
+        if self._is_na(val):
+            return "null"
+        plain = _to_json_safe(val)
+        if isinstance(plain, (dict, list)):
+            return json.dumps(plain, separators=(",", ":"), ensure_ascii=False, default=str)
+        return str(plain)
+
     def _build_judge_user_prompt(
         self,
         gt_json: Dict[str, Any],
         pred_json: Dict[str, Any],
         discrepancies: List[str],
     ) -> str:
-        """Build dynamic user prompt containing compared records and discrepancies.
-
-        Args:
-            gt_json: Ground truth record as dictionary.
-            pred_json: Predicted record as dictionary.
-            discrepancies: List of field names with mismatches.
-
-        Returns:
-            Formatted user prompt string.
-        """
+        """Build dynamic user prompt containing compact projected context and discrepancies."""
         discrepancy_lines = []
         for field_name in discrepancies:
-            gt_val = gt_json.get(field_name)
-            pred_val = pred_json.get(field_name)
-            gt_str = "null" if self._is_na(gt_val) else str(gt_val)
-            pred_str = "null" if self._is_na(pred_val) else str(pred_val)
+            gt_str = self._format_discrepancy_value(gt_json.get(field_name))
+            pred_str = self._format_discrepancy_value(pred_json.get(field_name))
             discrepancy_lines.append(f"- {field_name}: GT='{gt_str}', Pred='{pred_str}'")
         discrepancies_text = "\n".join(discrepancy_lines)
+        proj_gt, proj_pred = self._project_judge_context(gt_json, pred_json, discrepancies)
+        gt_compact = json.dumps(proj_gt, separators=(",", ":"), ensure_ascii=False, default=str)
+        pred_compact = json.dumps(
+            proj_pred, separators=(",", ":"), ensure_ascii=False, default=str
+        )
 
-        return f"""--- CONTEXT (Full Records) ---
+        return f"""--- CONTEXT (Disputed & Related Fields) ---
 Ground Truth (Reference):
-{json.dumps(gt_json, indent=2, default=str)}
+{gt_compact}
 
 Predicted (Extraction):
-{json.dumps(pred_json, indent=2, default=str)}
+{pred_compact}
 
 --- DISCREPANCIES TO EVALUATE ---
 The following fields did not match strictly. Evaluate ONLY these fields based on the context above:
@@ -871,16 +1240,21 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         for idx, (_, gt_json, pred_json, discrepancies) in enumerate(batch_items):
             discrepancy_lines = []
             for field_name in discrepancies:
-                gt_val = gt_json.get(field_name)
-                pred_val = pred_json.get(field_name)
-                gt_str = "null" if self._is_na(gt_val) else str(gt_val)
-                pred_str = "null" if self._is_na(pred_val) else str(pred_val)
+                gt_str = self._format_discrepancy_value(gt_json.get(field_name))
+                pred_str = self._format_discrepancy_value(pred_json.get(field_name))
                 discrepancy_lines.append(f"- {field_name}: GT='{gt_str}', Pred='{pred_str}'")
             discrepancies_text = "\n".join(discrepancy_lines)
+            proj_gt, proj_pred = self._project_judge_context(gt_json, pred_json, discrepancies)
+            gt_compact = json.dumps(
+                proj_gt, separators=(",", ":"), ensure_ascii=False, default=str
+            )
+            pred_compact = json.dumps(
+                proj_pred, separators=(",", ":"), ensure_ascii=False, default=str
+            )
             sections.append(
                 f'=== PAIR "{idx}" ===\n'
-                f"Ground Truth (Reference):\n{json.dumps(gt_json, indent=2, default=str)}\n\n"
-                f"Predicted (Extraction):\n{json.dumps(pred_json, indent=2, default=str)}\n\n"
+                f"Ground Truth (Reference):\n{gt_compact}\n\n"
+                f"Predicted (Extraction):\n{pred_compact}\n\n"
                 f'Discrepancies to evaluate for pair "{idx}":\n{discrepancies_text}'
             )
         return "\n\n".join(sections)
@@ -893,10 +1267,26 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         reasons_out: Optional[Dict[str, Optional[str]]] = None,
     ) -> Tuple[List[str], List[str]]:
         """Split mismatched fields into (judge_eval_fields, deterministic_no_fields)."""
-        has_compatible_unit_discrepancy = False
+        all_keys = list(
+            dict.fromkeys(list(self.fields) + list(gt_json.keys()) + list(pred_json.keys()))
+        )
+        pairs = self._resolve_value_unit_pairs(all_keys)
+        val_to_units: Dict[str, List[str]] = {}
+        paired_unit_fields: set[str] = set()
+        for vf, uf in pairs:
+            val_to_units.setdefault(vf, []).append(uf)
+            paired_unit_fields.add(uf)
+
+        validator_unit_fields = {
+            uf
+            for uf in discrepancies
+            if any(s.name == "unit" for s in self.field_validators.get(uf, ()))
+        }
+        candidate_unit_fields = paired_unit_fields | validator_unit_fields
+
+        compatible_discrepant_units: set[str] = set()
         for uf in discrepancies:
-            specs = self.field_validators.get(uf, ())
-            if not any(s.name == "unit" for s in specs):
+            if uf not in candidate_unit_fields:
                 continue
             u_gt = gt_json.get(uf)
             u_pred = pred_json.get(uf)
@@ -906,10 +1296,14 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 or self._violates_field_constraints(uf, u_pred)
             ):
                 continue
-            u_match, _ = self._compare_via_validators(uf, u_pred, u_gt)
+            if uf in validator_unit_fields:
+                u_match, _ = self._compare_via_validators(uf, u_pred, u_gt)
+            else:
+                from ae.core.schema.quantity_validators import compare_unit_values
+
+                u_match, _ = compare_unit_values(u_pred, u_gt)
             if u_match is not False:
-                has_compatible_unit_discrepancy = True
-                break
+                compatible_discrepant_units.add(uf)
 
         eval_fields: List[str] = []
         deterministic_no: List[str] = []
@@ -924,11 +1318,15 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 deterministic_no.append(f)
                 continue
 
+            has_paired_compatible_unit = any(
+                uf in compatible_discrepant_units for uf in val_to_units.get(f, ())
+            )
+
             if f in self.field_validators:
                 match_val, reason = self._compare_via_validators(f, pred_val, gt_val)
                 if match_val is False:
                     if (
-                        has_compatible_unit_discrepancy
+                        has_paired_compatible_unit
                         and reason in ("numeric_mismatch", "std_mismatch")
                         and any(s.name == "numeric_quantity" for s in self.field_validators[f])
                     ):
@@ -937,6 +1335,31 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                     deterministic_no.append(f)
                     if reasons_out is not None:
                         reasons_out[f] = reason
+                    continue
+            elif f not in paired_unit_fields and not (
+                isinstance(gt_val, (list, dict, BaseModel, tuple))
+                or isinstance(pred_val, (list, dict, BaseModel, tuple))
+            ):
+                ds, ts = self._get_field_decimal_settings(f)
+                from ae.core.schema.quantity_validators import compare_numeric_quantity_values
+
+                num_match, num_reason = compare_numeric_quantity_values(
+                    pred_val,
+                    gt_val,
+                    rel_tol=max(self.tolerance, 1e-9),
+                    thousands_sep=ts,
+                    decimal_separator=ds,
+                )
+                if num_match is False:
+                    if (
+                        has_paired_compatible_unit
+                        and num_reason in ("numeric_mismatch", "std_mismatch")
+                    ):
+                        eval_fields.append(f)
+                        continue
+                    deterministic_no.append(f)
+                    if reasons_out is not None:
+                        reasons_out[f] = num_reason
                     continue
 
             eval_fields.append(f)
@@ -966,19 +1389,13 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         *,
         is_batch: bool = False,
     ) -> Tuple[Any, ...]:
-        """Build hashable cache key pinned to judge config, prompt, batch mode, schema, and record context."""
+        """Build hashable cache key pinned to judge config, prompt, batch, schema, and context."""
         resolved_task = task_name or "unknown"
         prompt_hash = self._get_judge_prompt_hash(resolved_task, is_batch=bool(is_batch))
-        all_keys = sorted(set(self.fields) | set(gt_json.keys()) | set(pred_json.keys()))
+        proj_gt, proj_pred = self._project_judge_context(gt_json, pred_json, eval_fields)
         context_payload = {
-            "gt": {
-                k: (None if self._is_na(gt_json.get(k)) else gt_json.get(k))
-                for k in all_keys
-            },
-            "pred": {
-                k: (None if self._is_na(pred_json.get(k)) else pred_json.get(k))
-                for k in all_keys
-            },
+            "gt": proj_gt,
+            "pred": proj_pred,
         }
         context_hash = hashlib.sha256(
             json.dumps(context_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -1312,7 +1729,7 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 discrepancies.append(f)  # Missing value (Pure FN)
             elif g_na and not p_na:
                 discrepancies.append(f)  # Hallucinated value (Pure FP)
-            elif self._is_match(val_p, val_g):
+            elif self._is_match(val_p, val_g, field_name=f):
                 strict_matches.append(f)
             elif f in self.field_validators and self._compare_via_validators(f, val_p, val_g)[0] is True:
                 strict_matches.append(f)

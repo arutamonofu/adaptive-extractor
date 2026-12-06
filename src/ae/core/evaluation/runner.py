@@ -386,6 +386,9 @@ def evaluate_extractions(
         else None,
         max_judge_batch_size=max_judge_batch_size,
         min_alignment_score=min_alignment_score,
+        unit_pairs=schema_config.unit_pairs,
+        field_specs=schema_config.fields,
+        dedup_key_fields=schema_config.dedup_key_fields,
     )
 
     variant_results: Dict[str, Dict[str, Any]] = {}
@@ -700,6 +703,18 @@ def create_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, default=None, help="Path to config directory")
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Dataset profile name for isolated interim/processed paths",
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help="Optional root directory for raw dataset inputs",
+    )
+    parser.add_argument(
         "--extracted-dir", type=Path, default=None, help="Directory with extraction JSONs"
     )
     parser.add_argument("--schema", type=Path, default=None, help="Path to schema YAML")
@@ -756,14 +771,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         settings: Optional[Settings] = None
-        if args.config is not None or (
-            args.extracted_dir is None
+        if (
+            args.config is not None
+            or args.dataset is not None
+            or args.dataset_root is not None
+            or args.extracted_dir is None
             or args.schema is None
             or args.splits_file is None
             or not args.gt_variant
             or not args.no_semantic_judge
         ):
-            settings = Settings.load(config_path=args.config, load_env_file=True)
+            settings = Settings.load(
+                config_path=args.config,
+                load_env_file=True,
+                dataset=args.dataset,
+                dataset_root=args.dataset_root,
+            )
 
         extracted_dir = args.extracted_dir or (
             settings.paths.extracted_dir if settings is not None else None
@@ -787,7 +810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "corrected_gt_file",
                 None,
             )
-            if pre_audit is not None:
+            if pre_audit is not None and Path(pre_audit).is_file():
                 gt_variants["pre_audit"] = Path(pre_audit)
             if settings.paths.ground_truth_file is not None:
                 gt_variants["post_audit"] = Path(settings.paths.ground_truth_file)
