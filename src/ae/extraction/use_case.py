@@ -39,6 +39,10 @@ class BatchExtractionRequest:
     history_dir: Optional[Path] = None
     save_llm_history: Optional[bool] = None
     config_path: Optional[Path] = None
+    pdf_dir: Optional[Path] = None
+    dataset: Optional[str] = None
+    dataset_root: Optional[Path] = None
+    schema_config: Optional[Any] = None
 
 
 @dataclass
@@ -135,6 +139,14 @@ class BatchExtractionUseCase:
                 and self.document_repo.ingestion_dir is not None
             ):
                 agent._ingestion_dir = self.document_repo.ingestion_dir
+            if getattr(agent, "_pdf_dir", None) is None and request.pdf_dir is not None:
+                agent._pdf_dir = Path(request.pdf_dir)
+            if getattr(agent, "_dataset", None) is None and request.dataset is not None:
+                agent._dataset = request.dataset
+            if getattr(agent, "_dataset_root", None) is None and request.dataset_root is not None:
+                agent._dataset_root = Path(request.dataset_root)
+            if getattr(agent, "_schema_config", None) is None and request.schema_config is not None:
+                agent._schema_config = request.schema_config
 
             # Create output directory
             request.output_dir.mkdir(parents=True, exist_ok=True)

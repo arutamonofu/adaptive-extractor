@@ -18,6 +18,14 @@ from ae.core.schema.domain_tools import opsin_runner
 from ae.core.schema.tools import RegisteredToolProvider
 
 _MARKUSH_DUMMY_RE = re.compile(r"\[\*:\d+\]|\[\d+\*\]")
+_MARKUSH_VISUAL_BLOCK_RE = re.compile(
+    r"<visual\s+id=[\"'](?P<id>[^\"']+)[\"'][^>]*>(?P<body>.*?)</visual>",
+    re.S | re.IGNORECASE,
+)
+_MARKUSH_CONTEXT_RE = re.compile(
+    r"(?:Attachment\s+Points|substituent|Markush|\bR\s*[1-9]\b|\bR_[1-9]\b)",
+    re.IGNORECASE,
+)
 _KEY_INT_RE = re.compile(r"(\d+)")
 _HYDROGEN_TOKENS = frozenset({"h", "[h]", "*-h", "h-*"})
 
@@ -331,11 +339,51 @@ def assemble_markush_batch(
     }
 
 
+def _visual_id_referenced_in_prose(visual_id: str, prose_text: str) -> bool:
+    """Return True if a visual ID (e.g. 'Fig_7', 'Scheme_1') is referenced in prose."""
+    if not visual_id or not prose_text:
+        return False
+    escaped = re.escape(visual_id.strip())
+    flexible = (
+        escaped.replace(r"\_", r"[\s._-]*")
+        .replace("_", r"[\s._-]*")
+        .replace(r"\.", r"[\s._-]*")
+        .replace(r"\-", r"[\s._-]*")
+    )
+    return bool(re.search(rf"\b{flexible}\b", prose_text, re.IGNORECASE))
+
+
 def is_markush_applicable(doc_text: str) -> bool:
-    """Return True if ``doc_text`` contains unexpanded RDKit Markush attachment dummies."""
+    """Return True if ``doc_text`` contains an active Markush scaffold/series.
+
+    Suppresses false triggers when a single incidental ``[*:n]`` dummy appears
+    solely inside an unreferenced ``<visual>`` block without R-group/Markush context.
+    """
     if not doc_text:
         return False
-    return bool(_MARKUSH_DUMMY_RE.search(doc_text))
+    all_matches = list(_MARKUSH_DUMMY_RE.finditer(doc_text))
+    if not all_matches:
+        return False
+
+    prose_outside_visuals = _MARKUSH_VISUAL_BLOCK_RE.sub(" ", doc_text)
+    if _MARKUSH_DUMMY_RE.search(prose_outside_visuals):
+        return True
+
+    # Dummies appear only inside <visual> blocks: check for genuine Markush series signals
+    if len(all_matches) >= 2:
+        return True
+
+    for match in _MARKUSH_VISUAL_BLOCK_RE.finditer(doc_text):
+        body = match.group("body") or ""
+        if not _MARKUSH_DUMMY_RE.search(body):
+            continue
+        vis_id = (match.group("id") or "").strip()
+        if _MARKUSH_CONTEXT_RE.search(body) or _visual_id_referenced_in_prose(
+            vis_id, prose_outside_visuals
+        ):
+            return True
+
+    return False
 
 
 def _parse_json_like_arg(val: Any) -> Any:

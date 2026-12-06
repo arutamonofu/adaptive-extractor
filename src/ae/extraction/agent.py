@@ -67,8 +67,12 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
         signature_class: Type[dspy.Signature],
         client: Optional[Any] = None,
         chat_model: Optional[Any] = None,
-        ingestion_dir: Optional[Path] = None,
+        ingestion_dir: Optional[Union[str, Path]] = None,
         config_path: Optional[Union[str, Path]] = None,
+        pdf_dir: Optional[Union[str, Path]] = None,
+        dataset: Optional[str] = None,
+        dataset_root: Optional[Union[str, Path]] = None,
+        schema_config: Optional[Any] = None,
     ):
         """Initialize the UniversalExtractor."""
         BaseAgent.__init__(self)
@@ -79,6 +83,10 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
         self._chat_model = chat_model
         self._ingestion_dir = Path(ingestion_dir) if ingestion_dir else None
         self._config_path = Path(config_path) if config_path else None
+        self._pdf_dir = Path(pdf_dir) if pdf_dir else None
+        self._dataset = dataset if isinstance(dataset, str) and dataset.strip() else None
+        self._dataset_root = Path(dataset_root) if dataset_root else None
+        self._schema_config = schema_config
         self._graph: Optional[Any] = None
 
     def _resolve_config_path(self) -> Optional[Path]:
@@ -89,6 +97,22 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
         if isinstance(raw_cfg, (str, Path)):
             return Path(raw_cfg)
         return None
+
+    def _resolve_dataset_context(self) -> tuple[Optional[str], Optional[Path]]:
+        """Resolve dataset / dataset_root from self or client when explicitly set."""
+        dataset = self._dataset
+        if dataset is None:
+            raw_ds = getattr(self._client, "dataset", None)
+            if isinstance(raw_ds, str) and raw_ds.strip():
+                dataset = raw_ds.strip()
+
+        dataset_root = self._dataset_root
+        if dataset_root is None:
+            raw_root = getattr(self._client, "dataset_root", None)
+            if isinstance(raw_root, (str, Path)):
+                dataset_root = Path(raw_root)
+
+        return dataset, dataset_root
 
     def _get_or_create_graph(self) -> Optional[Any]:
         """Lazy initialization of ExtractionGraph from application settings."""
@@ -106,17 +130,41 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 return None
 
             cfg_path = self._resolve_config_path()
-            settings = (
-                Settings.load(config_path=cfg_path, load_env_file=True)
-                if cfg_path is not None
-                else Settings.load(load_env_file=True)
+            dataset, dataset_root = self._resolve_dataset_context()
+            load_kwargs: Dict[str, Any] = {"load_env_file": True}
+            if cfg_path is not None:
+                load_kwargs["config_path"] = cfg_path
+            if dataset is not None:
+                load_kwargs["dataset"] = dataset
+            if dataset_root is not None:
+                load_kwargs["dataset_root"] = dataset_root
+            settings = Settings.load(**load_kwargs)
+
+            raw_client_pdf = getattr(self._client, "pdf_dir", None)
+            pdf_dir = (
+                self._pdf_dir
+                or (Path(raw_client_pdf) if isinstance(raw_client_pdf, (str, Path)) else None)
+                or settings.paths.pdf_dir
             )
+            raw_client_ing = getattr(self._client, "ingestion_dir", None)
+            ingestion_dir = (
+                self._ingestion_dir
+                or (Path(raw_client_ing) if isinstance(raw_client_ing, (str, Path)) else None)
+                or settings.paths.ingestion_dir
+            )
+
             if self._chat_model is not None:
                 llm = self._chat_model
             elif self._client is not None:
                 llm = self._client.get_chat_model()
             else:
-                client = ExtractionClient.from_settings(settings)
+                client = ExtractionClient.from_settings(
+                    settings,
+                    dataset=dataset,
+                    dataset_root=dataset_root,
+                    pdf_dir=pdf_dir,
+                    ingestion_dir=ingestion_dir,
+                )
                 self._client = client
                 llm = client.get_chat_model()
 
@@ -126,7 +174,7 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
             max_retries = getattr(api_cfg, "max_retries", 5) if api_cfg else 5
             retry_delay = getattr(api_cfg, "rate_limit_delay", 2.0) if api_cfg else 2.0
             batch_size = getattr(ext_cfg, "structured_output_batch_size", 0)
-            max_batches = getattr(ext_cfg, "max_structured_output_batches", 10)
+            max_batches = getattr(ext_cfg, "max_structured_output_batches", 50)
             enable_sanity_checks = getattr(ext_cfg, "enable_sanity_checks", True)
             agent_thinking_level = getattr(ext_cfg, "agent_thinking_level", "low")
             exec_cfg = getattr(ext_cfg, "execution", None)
@@ -137,7 +185,32 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                     getattr(exec_cfg, "enable_record_dedup", True) if exec_cfg is not None else True,
                 )
             )
-            ingestion_dir = self._ingestion_dir or settings.paths.ingestion_dir
+
+            agent_llm = None
+            repair_llm = None
+            if self._chat_model is None and isinstance(self._client, ExtractionClient):
+                agent_llm = self._client.get_agent_chat_model()
+                repair_llm = self._client.get_repair_chat_model()
+
+            schema_cfg = self._schema_config
+            if schema_cfg is None:
+                schema_file = getattr(settings.paths, "schema_file", None)
+                if isinstance(schema_file, (str, Path)) and Path(schema_file).is_file():
+                    try:
+                        from ae.core.schema.config import SchemaConfig
+
+                        schema_cfg = SchemaConfig.from_yaml(Path(schema_file))
+                    except Exception as e:
+                        logger.debug(f"Could not load SchemaConfig from {schema_file}: {e}")
+
+            dedup_key_fields = (
+                getattr(schema_cfg, "dedup_key_fields", None) if schema_cfg is not None else None
+            )
+            if dedup_key_fields is None:
+                dedup_key_fields = getattr(output_model, "__ae_dedup_key_fields__", None)
+            unit_pairs = getattr(schema_cfg, "unit_pairs", None) if schema_cfg is not None else None
+            if unit_pairs is None:
+                unit_pairs = getattr(output_model, "__ae_unit_pairs__", None)
 
             history_recorder = getattr(self._client, "history_recorder", None)
 
@@ -146,6 +219,12 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 output_model=output_model,
                 max_tool_iterations=max_iterations,
                 ingestion_dir=ingestion_dir,
+                pdf_dir=pdf_dir,
+                dataset=dataset,
+                dataset_root=dataset_root,
+                schema_config=schema_cfg,
+                dedup_key_fields=dedup_key_fields if isinstance(dedup_key_fields, list) else None,
+                unit_pairs=unit_pairs if isinstance(unit_pairs, list) else None,
                 max_retries=max_retries,
                 retry_delay=retry_delay,
                 structured_output_batch_size=batch_size,
@@ -154,6 +233,8 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 enable_sanity_checks=enable_sanity_checks,
                 agent_thinking_level=agent_thinking_level,
                 enable_record_dedup=enable_record_dedup,
+                agent_llm=agent_llm,
+                repair_llm=repair_llm,
                 config_path=cfg_path,
             )
             return self._graph
@@ -183,14 +264,22 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
             else:
                 ingestion_dir = self._ingestion_dir
                 if ingestion_dir is None:
+                    raw_client_ing = getattr(self._client, "ingestion_dir", None)
+                    if isinstance(raw_client_ing, (str, Path)):
+                        ingestion_dir = Path(raw_client_ing)
+                if ingestion_dir is None:
                     from ae.core.config.settings import Settings
 
                     cfg_path = self._resolve_config_path()
-                    ingestion_dir = (
-                        Settings.load(config_path=cfg_path, load_env_file=False)
-                        if cfg_path is not None
-                        else Settings.load(load_env_file=False)
-                    ).paths.ingestion_dir
+                    dataset, dataset_root = self._resolve_dataset_context()
+                    load_kwargs: Dict[str, Any] = {"load_env_file": False}
+                    if cfg_path is not None:
+                        load_kwargs["config_path"] = cfg_path
+                    if dataset is not None:
+                        load_kwargs["dataset"] = dataset
+                    if dataset_root is not None:
+                        load_kwargs["dataset_root"] = dataset_root
+                    ingestion_dir = Settings.load(**load_kwargs).paths.ingestion_dir
                 disk_text = DocumentRepository(ingestion_dir).get(doc_id)
 
             if disk_text:

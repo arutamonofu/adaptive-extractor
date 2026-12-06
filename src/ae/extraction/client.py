@@ -32,6 +32,10 @@ class ExtractionClient:
         enable_circuit_breaker: bool = True,
         save_llm_history: Optional[bool] = None,
         config_path: Optional[Union[str, Path]] = None,
+        dataset: Optional[str] = None,
+        dataset_root: Optional[Union[str, Path]] = None,
+        pdf_dir: Optional[Union[str, Path]] = None,
+        ingestion_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         """Initialize ExtractionClient.
 
@@ -41,8 +45,16 @@ class ExtractionClient:
             enable_circuit_breaker: Whether to wrap LLM calls with circuit breaker.
             save_llm_history: Optional override controlling LLM history logging.
             config_path: Optional configuration directory path for downstream settings.
+            dataset: Optional dataset profile name for isolated paths.
+            dataset_root: Optional dataset root directory.
+            pdf_dir: Optional resolved PDF directory.
+            ingestion_dir: Optional resolved ingestion directory.
         """
         self.config_path: Optional[Path] = Path(config_path) if config_path else None
+        self.dataset: Optional[str] = dataset
+        self.dataset_root: Optional[Path] = Path(dataset_root) if dataset_root else None
+        self.pdf_dir: Optional[Path] = Path(pdf_dir) if pdf_dir else None
+        self.ingestion_dir: Optional[Path] = Path(ingestion_dir) if ingestion_dir else None
         self.extraction_config: Optional[ExtractionConfig]
         if isinstance(config, ExtractionConfig):
             self.extraction_config = config
@@ -60,6 +72,8 @@ class ExtractionClient:
         self.enable_circuit_breaker = enable_circuit_breaker
 
         self._chat_model: Optional[BaseChatModel] = None
+        self._agent_chat_model: Optional[BaseChatModel] = None
+        self._repair_chat_model: Optional[BaseChatModel] = None
         self._lm_provider: Optional[LMProvider] = None
         self._dspy_adapter: Optional[DSPyLMAdapter] = None
         self._lm_provider_hooked: bool = False
@@ -72,10 +86,15 @@ class ExtractionClient:
     @classmethod
     def from_settings(cls, settings: Any) -> "ExtractionClient":
         """Instantiate ExtractionClient directly from application Settings."""
+        paths = getattr(settings, "paths", None)
         return cls(
             config=settings.extraction,
             circuit_breaker_config=settings.circuit_breaker,
             config_path=getattr(settings, "config_path", None),
+            dataset=getattr(paths, "dataset", None) if paths is not None else None,
+            dataset_root=getattr(paths, "dataset_root", None) if paths is not None else None,
+            pdf_dir=getattr(paths, "pdf_dir", None) if paths is not None else None,
+            ingestion_dir=getattr(paths, "ingestion_dir", None) if paths is not None else None,
         )
 
     @property
@@ -145,6 +164,54 @@ class ExtractionClient:
             else:
                 self._chat_model = create_chat_model(self.llm_config, max_retries=1)
         return self._chat_model
+
+    def _build_optional_chat_model(self, spec: Optional[Any]) -> Optional[BaseChatModel]:
+        """Instantiate an optional BaseChatModel from ConfigurableModelSpec or LLMInstanceConfig."""
+        if spec is None:
+            return None
+        if hasattr(spec, "to_instance_config"):
+            api_client = getattr(self.extraction_config, "api_client", None)
+            enable_cache = bool(getattr(self.extraction_config, "enable_cache", False))
+            resolved_spec = spec
+            base_api = getattr(self.llm_config, "api", None)
+            base_api_key = getattr(base_api, "api_key", None) if base_api is not None else None
+            spec_api = getattr(spec, "api", None)
+            if (
+                base_api_key
+                and spec_api is not None
+                and getattr(spec_api, "api_key", None) is None
+                and hasattr(spec, "model_copy")
+                and hasattr(spec_api, "model_copy")
+            ):
+                resolved_spec = spec.model_copy(
+                    update={"api": spec_api.model_copy(update={"api_key": base_api_key})}
+                )
+            inst_cfg = resolved_spec.to_instance_config(
+                api_client=api_client,
+                enable_cache=enable_cache,
+            )
+        else:
+            inst_cfg = spec
+        handler = self.get_callback_handler()
+        if handler is not None:
+            return create_chat_model(inst_cfg, callbacks=[handler], max_retries=1)
+        return create_chat_model(inst_cfg, max_retries=1)
+
+    def get_agent_chat_model(self) -> Optional[BaseChatModel]:
+        """Get or lazily initialize optional ChatModel for agent tool-routing node."""
+        if self._agent_chat_model is None and self.extraction_config is not None:
+            spec = getattr(self.extraction_config, "agent_llm", None)
+            if spec is not None:
+                self._agent_chat_model = self._build_optional_chat_model(spec)
+        return self._agent_chat_model
+
+    def get_repair_chat_model(self) -> Optional[BaseChatModel]:
+        """Get or lazily initialize optional ChatModel for local record repair."""
+        if self._repair_chat_model is None and self.extraction_config is not None:
+            spec = getattr(self.extraction_config, "repair_llm", None)
+            if spec is not None:
+                self._repair_chat_model = self._build_optional_chat_model(spec)
+        return self._repair_chat_model
 
     def get_lm_provider(self) -> LMProvider:
         """Get or lazily initialize underlying LMProvider."""

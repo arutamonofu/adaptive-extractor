@@ -676,6 +676,7 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
 
 
 def test_structured_output_fast_path_requires_ai_message(tmp_path):
+    """F25: _structured_output_node always invokes structured_model (no brittle fast-path)."""
     from langchain_core.messages import ToolMessage
 
     mock_llm = MagicMock()
@@ -690,7 +691,7 @@ def test_structured_output_fast_path_requires_ai_message(tmp_path):
         ingestion_dir=tmp_path,
     )
 
-    # ToolMessage with JSON (e.g. from domain tool) must NOT trigger fast-path
+    # ToolMessage with JSON (e.g. from domain tool) invokes structured_model
     tool_state = {
         "doc_id": "doc_fp1",
         "document_text": "<!-- document_id: doc_fp1 -->\n\nCompound 1a.",
@@ -701,7 +702,7 @@ def test_structured_output_fast_path_requires_ai_message(tmp_path):
     assert out1["extracted_data"] == expected
     assert mock_structured.invoke.call_count == 1
 
-    # AIMessage with valid JSON DOES trigger fast-path without calling structured_model
+    # AIMessage with JSON also goes through structured_model (no dead fast-path shortcut)
     ai_state = {
         "doc_id": "doc_fp2",
         "document_text": "<!-- document_id: doc_fp2 -->\n\nCompound 1a.",
@@ -710,7 +711,7 @@ def test_structured_output_fast_path_requires_ai_message(tmp_path):
     }
     out2 = graph._structured_output_node(ai_state)
     assert out2["extracted_data"].records[0].smiles == "CCO"
-    assert mock_structured.invoke.call_count == 1
+    assert mock_structured.invoke.call_count == 2
 
 
 def test_iupac_cache_lru_eviction_and_key_normalization(monkeypatch):
@@ -1081,7 +1082,6 @@ def test_iupac_compound_id_items_negative_cache_timeout_and_expanded_solvents(mo
 
 def test_apply_retry_temperature_preserves_higher_base_temperature(tmp_path):
     from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.outputs import ChatResult
 
     class _DummyChatModel(BaseChatModel):
         model: str = "gemini-3.8-flash"

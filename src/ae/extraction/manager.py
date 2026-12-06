@@ -232,9 +232,28 @@ class AgentManager:
                     saved_sig["instructions"] = expected_instruction
 
             resolved_cfg_path = config_path or getattr(client, "config_path", None)
+            client_ingestion_dir = getattr(client, "ingestion_dir", None)
+            client_pdf_dir = getattr(client, "pdf_dir", None)
+            client_dataset = getattr(client, "dataset", None)
+            client_dataset_root = getattr(client, "dataset_root", None)
             reconstructed_agent = UniversalExtractor(
                 signature_class,
                 client=client,
+                ingestion_dir=(
+                    client_ingestion_dir
+                    if isinstance(client_ingestion_dir, (str, Path))
+                    else None
+                ),
+                pdf_dir=(
+                    client_pdf_dir if isinstance(client_pdf_dir, (str, Path)) else None
+                ),
+                dataset=client_dataset if isinstance(client_dataset, str) else None,
+                dataset_root=(
+                    client_dataset_root
+                    if isinstance(client_dataset_root, (str, Path))
+                    else None
+                ),
+                schema_config=task_config,
                 config_path=resolved_cfg_path,
             )
             reconstructed_agent.load_state(state_to_load)

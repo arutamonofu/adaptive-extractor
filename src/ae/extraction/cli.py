@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from ae.core.cli import run_cli_use_case
+from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
 from ae.core.storage import (
     AgentRepository,
@@ -75,7 +75,23 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help="Validate agent, configuration, and source documents directory without running extraction predictions",
     )
 
+    add_dataset_arguments(parser)
+
     return parser
+
+
+def _resolve_extraction_history_dir(settings: Settings) -> Path:
+    """Resolve configurable or dataset-isolated LLM history directory for extraction."""
+    ext_cfg = getattr(settings, "extraction", None)
+    exec_cfg = getattr(ext_cfg, "execution", None) if ext_cfg is not None else None
+    for candidate in (
+        getattr(ext_cfg, "history_dir", None),
+        getattr(exec_cfg, "history_dir", None),
+        getattr(settings.paths, "history_dir", None),
+    ):
+        if isinstance(candidate, (str, Path)) and str(candidate).strip():
+            return Path(candidate)
+    return settings.paths.extracted_dir.parent / "logs" / "llm" / "extraction"
 
 
 def extract_command(argv: Optional[list] = None) -> int:
@@ -85,7 +101,7 @@ def extract_command(argv: Optional[list] = None) -> int:
     and saves extraction results to JSON files.
     """
     parser = create_argument_parser()
-    
+
     settings_container = {}
     extraction_client_container = {}
     args_container = {}
@@ -232,6 +248,11 @@ def extract_command(argv: Optional[list] = None) -> int:
                 extractor = UniversalExtractor(
                     signature_class=task.signature,
                     client=extraction_client_container.get("client"),
+                    ingestion_dir=settings.paths.ingestion_dir,
+                    pdf_dir=settings.paths.pdf_dir,
+                    dataset=settings.paths.dataset,
+                    dataset_root=settings.paths.dataset_root,
+                    schema_config=task.config,
                     config_path=args.config,
                 )
                 agent_path = agent_manager.save_agent(
@@ -248,7 +269,7 @@ def extract_command(argv: Optional[list] = None) -> int:
 
         # Create document repository to retrieve documents
         doc_repo = DocumentRepository(ingestion_dir=settings.paths.ingestion_dir)
-        
+
         # Check if parsed directory exists
         if not settings.paths.ingestion_dir.exists():
             logger.warning(f"Parsed directory does not exist: {settings.paths.ingestion_dir}")
@@ -289,7 +310,7 @@ def extract_command(argv: Optional[list] = None) -> int:
 
         client = extraction_client_container.get("client")
         history_dir = (
-            Path("research/experiments/_runtime/logs/llm/extraction")
+            _resolve_extraction_history_dir(settings)
             if settings.extraction.save_llm_history
             else None
         )
@@ -302,6 +323,9 @@ def extract_command(argv: Optional[list] = None) -> int:
             history_dir=history_dir,
             save_llm_history=settings.extraction.save_llm_history,
             config_path=args.config,
+            pdf_dir=settings.paths.pdf_dir,
+            dataset=settings.paths.dataset,
+            dataset_root=settings.paths.dataset_root,
         )
 
     def execute_use_case(request: BatchExtractionRequest) -> BatchExtractionResponse:
@@ -366,18 +390,18 @@ def extract_command(argv: Optional[list] = None) -> int:
         )
 
         try:
+            history_dir = _resolve_extraction_history_dir(settings)
             if settings.extraction.save_llm_history:
                 client = extraction_client_container.get("client")
                 if client is not None and hasattr(client, "start_history_session"):
-                    client.start_history_session(Path("research/experiments/_runtime/logs/llm/extraction"))
+                    client.start_history_session(history_dir)
             logger.info(f"Processing {len(request.document_ids)} documents...")
             return use_case.execute(request)
         finally:
             if settings.extraction.save_llm_history:
                 client = extraction_client_container.get("client")
                 if client is not None:
-                    history_dir = Path("research/experiments/_runtime/logs/llm/extraction")
-                    client.save_history(history_dir)
+                    client.save_history(_resolve_extraction_history_dir(settings))
 
     def format_response(response: BatchExtractionResponse) -> int:
         args = args_container["args"]

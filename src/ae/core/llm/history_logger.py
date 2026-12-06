@@ -515,7 +515,11 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
     ) -> None:
         run_key = str(run_id)
         ctx = get_extraction_log_context()
-        update_extraction_log_context(callback_invoked=True, last_run_id=run_key)
+        update_extraction_log_context(
+            callback_invoked=True,
+            last_run_id=run_key,
+            last_finish_reason=None,
+        )
 
         invocation_params = kwargs.get("invocation_params") or {}
         meta = metadata or {}
@@ -679,6 +683,15 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
             if not model_name:
                 model_name = llm_out.get("model_name") or model_name
 
+        if finish_reason:
+            norm_fr = (
+                finish_reason[0]
+                if isinstance(finish_reason, (list, tuple)) and finish_reason
+                else finish_reason
+            )
+            if norm_fr:
+                update_extraction_log_context(last_finish_reason=str(norm_fr))
+
         entry: Dict[str, Any] = {
             "timestamp": run_info["timestamp"],
             "source": run_info["source"],
@@ -739,6 +752,29 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
 
         latency_s = round(time.perf_counter() - run_info["start_time"], 4)
         partial_output = "".join(run_info["stream_chunks"]) if run_info["stream_chunks"] else None
+
+        finish_reason = (
+            getattr(error, "finish_reason", None)
+            or getattr(error, "stop_reason", None)
+            or (
+                getattr(error, "response_metadata", None).get("finish_reason")
+                if isinstance(getattr(error, "response_metadata", None), dict)
+                else None
+            )
+            or (
+                getattr(error, "response_metadata", None).get("stop_reason")
+                if isinstance(getattr(error, "response_metadata", None), dict)
+                else None
+            )
+        )
+        if finish_reason:
+            norm_fr = (
+                finish_reason[0]
+                if isinstance(finish_reason, (list, tuple)) and finish_reason
+                else finish_reason
+            )
+            if norm_fr:
+                update_extraction_log_context(last_finish_reason=str(norm_fr))
 
         entry: Dict[str, Any] = {
             "timestamp": run_info["timestamp"],
