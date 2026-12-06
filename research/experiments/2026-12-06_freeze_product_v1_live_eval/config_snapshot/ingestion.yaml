@@ -1,0 +1,131 @@
+# Document Ingestion Configuration
+# Fully explicit configuration for document transcription, visual localization, cropping, and extraction.
+
+ingestion:
+  # ---------------------------------------------------------------------------
+  # 1. Execution & Concurrency Management
+  # ---------------------------------------------------------------------------
+  execution:
+    overwrite: false              # Overwrite already ingested document files (rerun from transcribe)
+    from_stage: null              # Resume pipeline from specific stage (null or stage name)
+    save_llm_history: false       # Save debug visual/overlay dumps in data/interim/ingestion/{doc}/debug
+
+    concurrency:
+      max_documents: 2            # Maximum number of PDF documents processed concurrently
+      max_requests_per_document: 8 # Maximum concurrent API requests within a single document
+    use_inline_pdf: true          # Send 1-page PDF chunks inline via Part.from_bytes
+    merge_t3_t4: true             # Merge T3 decomposition and T4 element bbox localization with fallback
+    use_batch_api: false          # Use Gemini Batch API for parse_text and classify stages
+    silent_error_guard: true      # Detect silent empty/degenerate outputs and retry once at temperature >= 0.5
+    adaptive_table_thinking: true # Use thinking_level=low for single-page tables
+    parse_visuals_subdir: "04_parse_visuals_n1" # Isolated Stage 04 cache subdir for frozen n=1 runs
+
+  # ---------------------------------------------------------------------------
+  # 2. API Client & Network Transport
+  # ---------------------------------------------------------------------------
+  api_client:
+    timeout: 300                  # API request timeout in seconds
+    max_retries: 5                # Maximum retries on network errors or HTTP 429 rate limits
+    retry_delay: 2.0              # Base retry delay in seconds for exponential backoff
+
+  # ---------------------------------------------------------------------------
+  # 3. Pipeline Stages
+  # ---------------------------------------------------------------------------
+  stages:
+    # Stage 1: Document text parsing and visual placeholder insertion
+    parse_text:
+      model:
+        provider: "gemini"
+        model: "gemini-3.8-flash"
+        temperature: 1.0
+        max_output_tokens: 32768
+        media_resolution: "high"
+        thinking_level: "low"
+        thinking_budget: null
+
+    # Stage 2: Visual placeholder classification and manifest generation (02_manifest.json)
+    classify:
+      render_page_max_size: 768   # Max dimension (px) for Stage 2 page preview rendering
+      model:
+        provider: "gemini"
+        model: "gemini-3.8-flash"
+        temperature: 1.0
+        max_output_tokens: 16384
+        media_resolution: "medium"
+        thinking_level: "low"
+        thinking_budget: null
+
+    # Stage 3 (T1): Visual block bounding box localization on page images
+    localize:
+      page_dpi: 150               # Page rendering DPI for visual localization input
+      model:
+        provider: "gemini"
+        model: "gemini-3.8-flash"
+        temperature: 0.0
+        max_output_tokens: 16384
+        media_resolution: "high"
+        thinking_level: "low"
+        thinking_budget: null
+
+    # Stage 4 (T2 / T5): High-DPI vector cropping from PDF (PyMuPDF, no LLM)
+    crop:
+      padding_ratio: 0.05         # Padding ratio (5%) around bbox to prevent clipping labels
+      base_dpi: 300               # Base DPI for vector cropping
+      upscale:
+        enabled: true             # Enable adaptive DPI upscaling for small figures
+        min_long_side_px: 2000    # Target minimum long-edge dimension in pixels
+        max_dpi: 1200             # Maximum DPI threshold for upscaled crops
+
+    # Stage 5 (T3): Decomposition of composite figures into elementary sub-panels
+    decompose:
+      model:
+        provider: "gemini"
+        model: "gemini-3.8-flash"
+        temperature: 0.0
+        max_output_tokens: 32768
+        media_resolution: "high"
+        thinking_level: "medium"
+        thinking_budget: null
+
+    # Stage 6 (T6): Modality-specific visual parsing
+    parse_visuals:
+      # 6.1. Tables (Markdown/HTML conversion)
+      table:
+        model:
+          provider: "gemini"
+          model: "gemini-3.8-flash"
+          temperature: 0.0
+          max_output_tokens: 32768
+          media_resolution: "high"
+          thinking_level: "medium"
+          thinking_budget: null
+
+      # 6.2. Charts & plots (data series digitization)
+      chart:
+        model:
+          provider: "gemini"
+          model: "gemini-3.8-flash"
+          temperature: 0.0
+          max_output_tokens: 32768
+          media_resolution: "high"
+          thinking_level: "medium"
+          thinking_budget: null
+
+      # 6.3. Chemical structures, reactions, and Markush series
+      molecule:
+        model:
+          provider: "gemini"
+          model: "gemini-3.8-flash"
+          temperature: 0.0
+          max_output_tokens: 32768
+          media_resolution: "high"
+          thinking_level: "medium"
+          thinking_budget: null
+        validation:
+          validate_rdkit: true    # Syntax and valence validation of SMILES via RDKit
+          enable_ocsr_oracle: true # Deterministic cross-modal OCSR oracle
+          max_retries: 1          # Maximum self-correction retry cycles with error feedback
+          enable_chembl_checks: true # Run ChEMBL structure pipeline checks in OCSR oracle
+          chembl_severity_threshold: 5 # Minimum ChEMBL penalty severity treated as validation failure
+          chembl_exempt_macrocycles: false # Exempt macrocyclic ring-closure / crossed-bond ChEMBL warnings
+          chembl_exempt_carbenes: false # Exempt carbene / metallocarbene valence ChEMBL warnings

@@ -1,0 +1,58 @@
+{
+  "experiment_id": "2026-12-06_freeze_product_v1_live_eval",
+  "git_commit": "7ed2791",
+  "tag": "freeze-product-v1 (28c4c5a)",
+  "dataset": "benzimidazole_antibiotics",
+  "model": "gemini-3.8-flash",
+  "slices": {
+    "smoke_val": {
+      "docs": ["acsomega.2c06142", "j.bmcl.2018.03.046"],
+      "gt_rows": 160,
+      "pred_rows": 160,
+      "post_audit": {
+        "semantic_micro_f1": 0.9768,
+        "semantic_macro_f1": 0.9871,
+        "strict_micro_f1": 0.8714,
+        "strict_macro_f1": 0.9286
+      },
+      "per_doc": {
+        "acsomega.2c06142": {"gt": 16, "pred": 16, "semantic_f1": 1.0, "strict_f1": 1.0},
+        "j.bmcl.2018.03.046": {"gt": 144, "pred": 144, "semantic_f1": 0.9742, "strict_f1": 0.8571}
+      }
+    },
+    "unseen_test": {
+      "docs": ["j.bioorg.2019.103252", "cjoc.202200326"],
+      "gt_rows_post_audit": 122,
+      "gt_rows_pre_audit": 116,
+      "pred_rows": 121,
+      "post_audit": {
+        "semantic_micro_f1": 0.9956,
+        "semantic_macro_f1": 0.9667,
+        "strict_micro_f1": 0.9956,
+        "strict_macro_f1": 0.9667
+      },
+      "pre_audit": {
+        "semantic_micro_f1": 0.9702,
+        "semantic_macro_f1": 0.9532,
+        "strict_micro_f1": 0.9055,
+        "strict_macro_f1": 0.9184
+      },
+      "per_doc_post_audit": {
+        "cjoc.202200326": {"gt": 114, "pred": 114, "semantic_f1": 1.0, "strict_f1": 1.0},
+        "j.bioorg.2019.103252": {"gt": 8, "pred": 7, "semantic_f1": 0.9333, "strict_f1": 0.9333}
+      }
+    }
+  },
+  "telemetry": {
+    "extraction_llm_calls": 18,
+    "input_tokens": 423126,
+    "cached_input_tokens": 187930,
+    "cache_hit_rate": 0.4441,
+    "output_tokens": 106007,
+    "reasoning_tokens": 73425,
+    "auto_batching_triggered": 0,
+    "field_repair_triggered": 0,
+    "judge_parse_failures": 0,
+    "judge_api_errors": 0
+  }
+}

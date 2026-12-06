@@ -1,8 +1,8 @@
 # Реестр экспериментов Adaptive Extractor
 
-Хронологический индекс завершённых экспериментов проекта (январь – ноябрь 2026). Регламент структуры `research/` и методология описаны в [`docs/methodology.md`](../../docs/methodology.md), хронология решений — в [`docs/journal.md`](../../docs/journal.md).
+Хронологический индекс завершённых экспериментов проекта (январь – декабрь 2026). Регламент структуры `research/` и методология описаны в [`docs/methodology.md`](../../docs/methodology.md), хронология решений — в [`docs/journal.md`](../../docs/journal.md).
 
-## Сводная таблица (12 экспериментов)
+## Сводная таблица (13 экспериментов)
 
 | Дата | Эксперимент | Семестр / Домен | Суть | Ключевые метрики | Отчёт и данные |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -18,6 +18,7 @@
 | 2026-11-22 | `2026-11-22_exp03_evaluation_and_validators` | 3 сем. / `benzimidazole` *(EXP-03)* | Двухметрический `RecordMatcher`, `pint`/`simpleeval`/`POT`, судья | Replay 0.9949/0.9926; `gemma-4-31b-it` **κ = 0.9748** (21.2 с) | [report](2026-11-22_exp03_evaluation_and_validators/report.md) · [metrics](2026-11-22_exp03_evaluation_and_validators/metrics.json) |
 | 2026-11-22 | `2026-11-22_exp04_semantic_opt_hardening` | 3 сем. / `benzimidazole` *(EXP-04)* | Pareto Auto-Rollback, `min_enum_doc_support`, `CASE_PATCH` | Semantic Micro-F1 = **0.9968**, но `strict bacteria = 0.5159` | [report](2026-11-22_exp04_semantic_opt_hardening/report.md) · [metrics](2026-11-22_exp04_semantic_opt_hardening/metrics.json) |
 | 2026-11-22 | `2026-11-22_exp05_model_routing` | 3 сем. / `benzimidazole` *(EXP-05)* | Поузловой подбор моделей (треки 5.1–5.6) и маршрутная таблица | Вспомогательные узлы → `glm-5.3`; основной стек сохранён | [report](2026-11-22_exp05_model_routing/report.md) · [metrics](2026-11-22_exp05_model_routing/metrics.json) |
+| 2026-12-06 | `2026-12-06_freeze_product_v1_live_eval` | 3 сем. / `benzimidazole` *(freeze-product-v1)* | Живая проверка `n=4` (`val` + unseen `test`) и prefix cache | `smoke_val` Sem-F1 = **0.9768**; `unseen_test` = **0.9956**; cache **44.4%** | [report](2026-12-06_freeze_product_v1_live_eval/report.md) · [metrics](2026-12-06_freeze_product_v1_live_eval/metrics.json) |
 
 Решения `EXP-01..04` внедрены в `src/` и `config/` (ADR-006..010 в [`docs/journal.md`](../../docs/journal.md)); рекомендации `EXP-05` оставлены как резервная маршрутная карта без изменения `config/*.yaml`.
 

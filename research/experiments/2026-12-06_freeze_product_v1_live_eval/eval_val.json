@@ -1,0 +1,1060 @@
+{
+  "provenance": {
+    "timestamp_utc": "2026-12-06T18:51:02Z",
+    "enable_cache": false,
+    "require_cache_disabled": true,
+    "enable_semantic_judge": true,
+    "judge_model": "gemini-3.8-flash",
+    "git_commit": "7ed2791a8419c2869cac16e648d1af925cec6ba4",
+    "git_dirty": true,
+    "schema_path": "/home/arutamonofu/Projects/adaptive-extractor/config/schema.yaml",
+    "schema_name": "benzimidazole_antibiotics",
+    "schema_hash": "671c8a3bda5c",
+    "validation_hash": "054f1f8076d2",
+    "splits_file": "/home/arutamonofu/Projects/adaptive-extractor/data/raw/splits/Benzimidazole antibiotics.json",
+    "split": "val",
+    "extracted_dir": "research/experiments/2026-12-06_freeze_product_v1_live_eval/raw/extracted",
+    "sha256": {
+      "schema": "b1a0a3de759a8946c67da9838838d2b888c5132cb057e16aa1b72a2933c0601a",
+      "splits": "afd12de6d7e0cebc0b9967906be93a3d3fa58d5191e6357bd49c4570618efe8a",
+      "gt_variants": {
+        "pre_audit": "9da9b0b0e4d6236f571dd921b7e1aa2d2d18744aab3a1d354c1629ad0dea82ce",
+        "post_audit": "e8586164d8e5f234d5062656c9e24ade6750666320893fb2116ee3f3cac998e1"
+      },
+      "instruction": "7321970a8ba7106d9610503a3fda41aa86b7ed31d3e9d4b7475f97e8f77ff661",
+      "agent": "8739996a80c9a24d77070cd5b2a46efeadc30c624f331d5bd532f6e749716d3b",
+      "config": {
+        "baseline_instruction.txt": "67c148a090f4370ad3a5c1c5e782b8efa81fad079dea20d87643bd605b435030",
+        "core.yaml": "9eecd93e04bc805405a31b12758be64924e51ef7f9d38a1297136575c9183fa2",
+        "extraction.yaml": "fdbbd2f02d3ed7db854d666e596c37cda2f5674d89b1d25036342eb1119e590c",
+        "ingestion.yaml": "1b6fe3520efd1a53470ea7e28a46b31bcd215277d6baf0c219adefe2688764b0",
+        "schema.yaml": "b1a0a3de759a8946c67da9838838d2b888c5132cb057e16aa1b72a2933c0601a",
+        "semantic_optimization.yaml": "d04b23ab2c0811e490b47c92016337d0ca99feaa04d6891991f7898e3c2e3505",
+        "syntactic_optimization.yaml": "6e3868bd9a57f4f4344c0d003b0cc74e0435825d4ac747e1e82083f7d3069c72"
+      }
+    }
+  },
+  "split": "val",
+  "doc_ids": [
+    "acsomega.2c06142",
+    "rjc.2023.1638382",
+    "j.bmcl.2018.03.046",
+    "j.ejmech.2020.112996",
+    "s41598-022-21435-6",
+    "j.ejmech.2019.03.026"
+  ],
+  "slices": {
+    "smoke_val": [
+      "acsomega.2c06142",
+      "j.bmcl.2018.03.046"
+    ]
+  },
+  "variants": {
+    "pre_audit": {
+      "gt_path": "/home/arutamonofu/Projects/adaptive-extractor/data/interim/semantic_optimization/ground_truth_corrected.csv",
+      "overall": {
+        "doc_count": 6,
+        "doc_ids": [
+          "acsomega.2c06142",
+          "rjc.2023.1638382",
+          "j.bmcl.2018.03.046",
+          "j.ejmech.2020.112996",
+          "s41598-022-21435-6",
+          "j.ejmech.2019.03.026"
+        ],
+        "total_gts": 314,
+        "total_preds": 160,
+        "semantic_micro_f1": 0.4977252047315741,
+        "semantic_macro_f1": 0.32903439153439157,
+        "strict_micro_f1": 0.44404003639672424,
+        "strict_macro_f1": 0.30952380952380953,
+        "per_field_f1": {
+          "compound_id": 0.484076,
+          "smiles": 0.458599,
+          "target_type": 0.509554,
+          "target_relation": 0.509554,
+          "target_value": 0.509554,
+          "target_units": 0.509554,
+          "bacteria": 0.503185
+        },
+        "strict_per_field_f1": {
+          "compound_id": 0.484076,
+          "smiles": 0.458599,
+          "target_type": 0.509554,
+          "target_relation": 0.509554,
+          "target_value": 0.509554,
+          "target_units": 0.509554,
+          "bacteria": 0.127389
+        },
+        "judge_parse_failures": 0,
+        "judge_api_errors": 0
+      },
+      "slices": {
+        "smoke_val": {
+          "doc_count": 2,
+          "doc_ids": [
+            "acsomega.2c06142",
+            "j.bmcl.2018.03.046"
+          ],
+          "total_gts": 160,
+          "total_preds": 160,
+          "semantic_micro_f1": 0.9767857142857143,
+          "semantic_macro_f1": 0.9871031746031746,
+          "strict_micro_f1": 0.8714285714285713,
+          "strict_macro_f1": 0.9285714285714286,
+          "per_field_f1": {
+            "compound_id": 0.95,
+            "smiles": 0.9,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.9875
+          },
+          "strict_per_field_f1": {
+            "compound_id": 0.95,
+            "smiles": 0.9,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.25
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0
+        }
+      },
+      "per_doc": {
+        "acsomega.2c06142": {
+          "semantic_f1": 1.0,
+          "semantic_precision": 1.0,
+          "semantic_recall": 1.0,
+          "strict_f1": 1.0,
+          "strict_precision": 1.0,
+          "strict_recall": 1.0,
+          "gts": 16,
+          "preds": 16,
+          "fields": {
+            "compound_id": 1.0,
+            "smiles": 1.0,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 1.0
+          },
+          "strict_fields": {
+            "compound_id": 1.0,
+            "smiles": 1.0,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 1.0
+          },
+          "field_correct": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "field_total": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "strict_field_correct": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "strict_field_total": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "rjc.2023.1638382": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 14,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 14,
+            "smiles": 14,
+            "target_type": 14,
+            "target_relation": 14,
+            "target_value": 14,
+            "target_units": 14,
+            "bacteria": 14
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 14,
+            "smiles": 14,
+            "target_type": 14,
+            "target_relation": 14,
+            "target_value": 14,
+            "target_units": 14,
+            "bacteria": 14
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.bmcl.2018.03.046": {
+          "semantic_f1": 0.9742063492063492,
+          "semantic_precision": 0.9742063492063492,
+          "semantic_recall": 0.9742063492063492,
+          "strict_f1": 0.8571428571428571,
+          "strict_precision": 0.8571428571428571,
+          "strict_recall": 0.8571428571428571,
+          "gts": 144,
+          "preds": 144,
+          "fields": {
+            "compound_id": 0.9444444444444444,
+            "smiles": 0.8888888888888888,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.9861111111111112
+          },
+          "strict_fields": {
+            "compound_id": 0.9444444444444444,
+            "smiles": 0.8888888888888888,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.16666666666666666
+          },
+          "field_correct": {
+            "compound_id": 136,
+            "smiles": 128,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 142
+          },
+          "field_total": {
+            "compound_id": 144,
+            "smiles": 144,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 144
+          },
+          "strict_field_correct": {
+            "compound_id": 136,
+            "smiles": 128,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 24
+          },
+          "strict_field_total": {
+            "compound_id": 144,
+            "smiles": 144,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 144
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.ejmech.2020.112996": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 79,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 79,
+            "smiles": 79,
+            "target_type": 79,
+            "target_relation": 79,
+            "target_value": 79,
+            "target_units": 79,
+            "bacteria": 79
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 79,
+            "smiles": 79,
+            "target_type": 79,
+            "target_relation": 79,
+            "target_value": 79,
+            "target_units": 79,
+            "bacteria": 79
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "s41598-022-21435-6": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 7,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 7,
+            "smiles": 7,
+            "target_type": 7,
+            "target_relation": 7,
+            "target_value": 7,
+            "target_units": 7,
+            "bacteria": 7
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 7,
+            "smiles": 7,
+            "target_type": 7,
+            "target_relation": 7,
+            "target_value": 7,
+            "target_units": 7,
+            "bacteria": 7
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.ejmech.2019.03.026": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 54,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 54,
+            "smiles": 54,
+            "target_type": 54,
+            "target_relation": 54,
+            "target_value": 54,
+            "target_units": 54,
+            "bacteria": 54
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 54,
+            "smiles": 54,
+            "target_type": 54,
+            "target_relation": 54,
+            "target_value": 54,
+            "target_units": 54,
+            "bacteria": 54
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        }
+      }
+    },
+    "post_audit": {
+      "gt_path": "/home/arutamonofu/Projects/adaptive-extractor/data/raw/ground_truth/Benzimidazole antibiotics_corrected.csv",
+      "overall": {
+        "doc_count": 6,
+        "doc_ids": [
+          "acsomega.2c06142",
+          "rjc.2023.1638382",
+          "j.bmcl.2018.03.046",
+          "j.ejmech.2020.112996",
+          "s41598-022-21435-6",
+          "j.ejmech.2019.03.026"
+        ],
+        "total_gts": 314,
+        "total_preds": 160,
+        "semantic_micro_f1": 0.4977252047315741,
+        "semantic_macro_f1": 0.32903439153439157,
+        "strict_micro_f1": 0.44404003639672424,
+        "strict_macro_f1": 0.30952380952380953,
+        "per_field_f1": {
+          "compound_id": 0.484076,
+          "smiles": 0.458599,
+          "target_type": 0.509554,
+          "target_relation": 0.509554,
+          "target_value": 0.509554,
+          "target_units": 0.509554,
+          "bacteria": 0.503185
+        },
+        "strict_per_field_f1": {
+          "compound_id": 0.484076,
+          "smiles": 0.458599,
+          "target_type": 0.509554,
+          "target_relation": 0.509554,
+          "target_value": 0.509554,
+          "target_units": 0.509554,
+          "bacteria": 0.127389
+        },
+        "judge_parse_failures": 0,
+        "judge_api_errors": 0
+      },
+      "slices": {
+        "smoke_val": {
+          "doc_count": 2,
+          "doc_ids": [
+            "acsomega.2c06142",
+            "j.bmcl.2018.03.046"
+          ],
+          "total_gts": 160,
+          "total_preds": 160,
+          "semantic_micro_f1": 0.9767857142857143,
+          "semantic_macro_f1": 0.9871031746031746,
+          "strict_micro_f1": 0.8714285714285713,
+          "strict_macro_f1": 0.9285714285714286,
+          "per_field_f1": {
+            "compound_id": 0.95,
+            "smiles": 0.9,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.9875
+          },
+          "strict_per_field_f1": {
+            "compound_id": 0.95,
+            "smiles": 0.9,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.25
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0
+        }
+      },
+      "per_doc": {
+        "acsomega.2c06142": {
+          "semantic_f1": 1.0,
+          "semantic_precision": 1.0,
+          "semantic_recall": 1.0,
+          "strict_f1": 1.0,
+          "strict_precision": 1.0,
+          "strict_recall": 1.0,
+          "gts": 16,
+          "preds": 16,
+          "fields": {
+            "compound_id": 1.0,
+            "smiles": 1.0,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 1.0
+          },
+          "strict_fields": {
+            "compound_id": 1.0,
+            "smiles": 1.0,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 1.0
+          },
+          "field_correct": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "field_total": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "strict_field_correct": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "strict_field_total": {
+            "compound_id": 16,
+            "smiles": 16,
+            "target_type": 16,
+            "target_relation": 16,
+            "target_value": 16,
+            "target_units": 16,
+            "bacteria": 16
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "rjc.2023.1638382": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 14,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 14,
+            "smiles": 14,
+            "target_type": 14,
+            "target_relation": 14,
+            "target_value": 14,
+            "target_units": 14,
+            "bacteria": 14
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 14,
+            "smiles": 14,
+            "target_type": 14,
+            "target_relation": 14,
+            "target_value": 14,
+            "target_units": 14,
+            "bacteria": 14
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.bmcl.2018.03.046": {
+          "semantic_f1": 0.9742063492063492,
+          "semantic_precision": 0.9742063492063492,
+          "semantic_recall": 0.9742063492063492,
+          "strict_f1": 0.8571428571428571,
+          "strict_precision": 0.8571428571428571,
+          "strict_recall": 0.8571428571428571,
+          "gts": 144,
+          "preds": 144,
+          "fields": {
+            "compound_id": 0.9444444444444444,
+            "smiles": 0.8888888888888888,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.9861111111111112
+          },
+          "strict_fields": {
+            "compound_id": 0.9444444444444444,
+            "smiles": 0.8888888888888888,
+            "target_type": 1.0,
+            "target_relation": 1.0,
+            "target_value": 1.0,
+            "target_units": 1.0,
+            "bacteria": 0.16666666666666666
+          },
+          "field_correct": {
+            "compound_id": 136,
+            "smiles": 128,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 142
+          },
+          "field_total": {
+            "compound_id": 144,
+            "smiles": 144,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 144
+          },
+          "strict_field_correct": {
+            "compound_id": 136,
+            "smiles": 128,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 24
+          },
+          "strict_field_total": {
+            "compound_id": 144,
+            "smiles": 144,
+            "target_type": 144,
+            "target_relation": 144,
+            "target_value": 144,
+            "target_units": 144,
+            "bacteria": 144
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.ejmech.2020.112996": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 79,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 79,
+            "smiles": 79,
+            "target_type": 79,
+            "target_relation": 79,
+            "target_value": 79,
+            "target_units": 79,
+            "bacteria": 79
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 79,
+            "smiles": 79,
+            "target_type": 79,
+            "target_relation": 79,
+            "target_value": 79,
+            "target_units": 79,
+            "bacteria": 79
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "s41598-022-21435-6": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 7,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 7,
+            "smiles": 7,
+            "target_type": 7,
+            "target_relation": 7,
+            "target_value": 7,
+            "target_units": 7,
+            "bacteria": 7
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 7,
+            "smiles": 7,
+            "target_type": 7,
+            "target_relation": 7,
+            "target_value": 7,
+            "target_units": 7,
+            "bacteria": 7
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        },
+        "j.ejmech.2019.03.026": {
+          "semantic_f1": 0.0,
+          "semantic_precision": 0.0,
+          "semantic_recall": 0.0,
+          "strict_f1": 0.0,
+          "strict_precision": 0.0,
+          "strict_recall": 0.0,
+          "gts": 54,
+          "preds": 0,
+          "fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "strict_fields": {
+            "compound_id": 0.0,
+            "smiles": 0.0,
+            "target_type": 0.0,
+            "target_relation": 0.0,
+            "target_value": 0.0,
+            "target_units": 0.0,
+            "bacteria": 0.0
+          },
+          "field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "field_total": {
+            "compound_id": 54,
+            "smiles": 54,
+            "target_type": 54,
+            "target_relation": 54,
+            "target_value": 54,
+            "target_units": 54,
+            "bacteria": 54
+          },
+          "strict_field_correct": {
+            "compound_id": 0,
+            "smiles": 0,
+            "target_type": 0,
+            "target_relation": 0,
+            "target_value": 0,
+            "target_units": 0,
+            "bacteria": 0
+          },
+          "strict_field_total": {
+            "compound_id": 54,
+            "smiles": 54,
+            "target_type": 54,
+            "target_relation": 54,
+            "target_value": 54,
+            "target_units": 54,
+            "bacteria": 54
+          },
+          "judge_parse_failures": 0,
+          "judge_api_errors": 0,
+          "diagnostics": {
+            "duplicate_of_tp": [],
+            "row_merge": [],
+            "row_split": []
+          }
+        }
+      }
+    }
+  }
+}
