@@ -365,3 +365,332 @@ class TestDynamicModelValidation:
         assert rec_from_series.compound_id == "2b"
         assert rec_from_series.target_value == "12.5"
         assert rec_from_series.score == 3.5
+
+    def test_config_schema_yaml_hashes_and_m1_schema_extensions(self, tmp_path):
+        from typing import Any
+
+        from ae.core.schema import (
+            VISUAL_DOMAIN_PRESETS,
+            VisualDomainProfileConfig,
+            create_all_models,
+            create_row_converter,
+            resolve_visual_domain_profile,
+        )
+
+        # 1. Production config/schema.yaml hashes remain strictly invariant
+        prod_cfg = load_schema_from_yaml("config/schema.yaml")
+        assert prod_cfg.get_schema_hash() == "671c8a3bda5c"
+        assert prod_cfg.get_validation_hash() == "054f1f8076d2"
+
+        # 2. VisualDomainProfileConfig, dedup_key_fields, unit_pairs, decimal/sub_fields round-trip
+        assert "coordination_complexes" in VISUAL_DOMAIN_PRESETS
+        resolved_prof = resolve_visual_domain_profile("coordination_complexes")
+        assert resolved_prof is not None and resolved_prof.allow_coordination_complexes is True
+
+        sub_fields = {
+            "ligand_name": FieldSpec(type=str, description="Ligand name"),
+            "denticity": FieldSpec(type=int, description="Denticity", required=False),
+        }
+        rich_cfg = SchemaConfig(
+            name="rich_m1_schema",
+            fields={
+                "compound_id": FieldSpec(type=str, description="Compound ID"),
+                "tags": FieldSpec(type="list[str]", description="Tags", required=False),
+                "values": FieldSpec(
+                    type="list[float]",
+                    description="Values",
+                    required=False,
+                    decimal_separator=",",
+                    thousands_sep=False,
+                ),
+                "counts": FieldSpec(type="list[int]", description="Counts", required=False),
+                "ligands": FieldSpec(
+                    type="list[SubRecord]",
+                    description="Ligands",
+                    required=False,
+                    sub_fields=sub_fields,
+                ),
+                "primary_ligand": FieldSpec(
+                    type="SubRecord",
+                    description="Primary ligand",
+                    required=False,
+                    sub_fields=sub_fields,
+                ),
+                "conditions": FieldSpec(
+                    type="dict[str, float]",
+                    description="Condition map",
+                    required=False,
+                ),
+                "labels": FieldSpec(
+                    type="dict[str, str]",
+                    description="Label map",
+                    required=False,
+                ),
+                "meta": FieldSpec(
+                    type="dict[str, Any]",
+                    description="Metadata map",
+                    required=False,
+                ),
+                "conc": FieldSpec(
+                    type=float,
+                    description="Concentration",
+                    required=False,
+                    decimal_separator=",",
+                    thousands_sep=False,
+                ),
+                "conc_unit": FieldSpec(type=str, description="Concentration unit", required=False),
+            },
+            compare_fields=["compound_id", "conc"],
+            visual_domain_profile=VisualDomainProfileConfig(
+                name="custom_coord",
+                enable_ocsr=True,
+                enable_rdkit=True,
+                allow_coordination_complexes=True,
+            ),
+            dedup_key_fields=["compound_id", "conc"],
+            unit_pairs=[("conc", "conc_unit")],
+        )
+        assert rich_cfg.validate() == []
+
+        yml_path = tmp_path / "rich_schema.yaml"
+        save_schema_to_yaml(rich_cfg, yml_path)
+        reloaded = load_schema_from_yaml(yml_path)
+        assert reloaded.get_visual_domain_profile().allow_coordination_complexes is True
+        assert reloaded.dedup_key_fields == ["compound_id", "conc"]
+        assert reloaded.unit_pairs == [("conc", "conc_unit")]
+        assert reloaded.fields["conc"].decimal_separator == ","
+        assert reloaded.fields["conc"].thousands_sep is False
+        assert reloaded.fields["ligands"].sub_fields is not None
+        assert "ligand_name" in reloaded.fields["ligands"].sub_fields
+        assert reloaded.fields["meta"].type == dict[str, Any]
+
+        # 3. Distinct schema hashes for distinct parameterized types
+        h_str = SchemaConfig(
+            name="h1",
+            fields={"x": FieldSpec(type="list[str]", description="X")},
+            compare_fields=["x"],
+        ).get_schema_hash()
+        h_flt = SchemaConfig(
+            name="h1",
+            fields={"x": FieldSpec(type="list[float]", description="X")},
+            compare_fields=["x"],
+        ).get_schema_hash()
+        h_sub = SchemaConfig(
+            name="h1",
+            fields={
+                "x": FieldSpec(
+                    type="list[SubRecord]",
+                    description="X",
+                    sub_fields={"k": FieldSpec(type=str, description="K")},
+                )
+            },
+            compare_fields=["x"],
+        ).get_schema_hash()
+        assert len({h_str, h_flt, h_sub}) == 3
+
+        # 4. Strict error on invalid YAML type spec (no silent fallback to str)
+        bad_yaml = tmp_path / "bad_type.yaml"
+        bad_yaml.write_text(
+            "name: bad\ncompare_fields: [x]\nfields:\n  x:\n"
+            "    type: totally_bogus_type\n    description: X\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Unsupported field type"):
+            load_schema_from_yaml(bad_yaml)
+
+        # 5. Gemini process_schema + Schema.model_validate + JSON dict coercion + row converter
+        rec_model, out_model = create_all_models(reloaded)
+        from google.genai._transformers import process_schema
+        from google.genai.types import Schema as GenaiSchema
+
+        js = out_model.model_json_schema()
+        process_schema(js, None)
+        validated_genai = GenaiSchema.model_validate(js)
+        assert validated_genai is not None
+
+        # Dict fields accept JSON-stringified payloads (Gemini STRING fallback resilience)
+        rec = rec_model(
+            compound_id="C1",
+            conditions='{"T": 298.15, "pH": 7.4}',
+            labels='{"solvent": "DMSO"}',
+            conc="19,125",
+            ligands=[{"ligand_name": "EDTA", "denticity": 6}],
+            primary_ligand={"ligand_name": "H2O", "denticity": 1},
+        )
+        assert rec.conditions == {"T": 298.15, "pH": 7.4}
+        assert rec.labels == {"solvent": "DMSO"}
+        assert rec.conc == pytest.approx(19.125)
+        assert rec.ligands[0].ligand_name == "EDTA"
+        assert rec.primary_ligand.denticity == 1
+
+        converter = create_row_converter(reloaded, rec_model)
+        row_rec = converter(
+            {
+                "compound_id": "C2",
+                "tags": '["a", "b"]',
+                "values": '["1,5", "2,25"]',
+                "counts": "[1, 2]",
+                "ligands": '[{"ligand_name": "bipy", "denticity": 2}]',
+                "primary_ligand": '{"ligand_name": "Cl"}',
+                "conditions": '{"T": 310.0}',
+                "labels": '{"state": "aq"}',
+                "meta": '{"note": "ok"}',
+                "conc": "1.500,25",
+                "conc_unit": "mg/mL",
+            }
+        )
+        assert row_rec is not None
+        assert row_rec.tags == ["a", "b"]
+        assert row_rec.values == [pytest.approx(1.5), pytest.approx(2.25)]
+        assert row_rec.counts == [1, 2]
+        assert row_rec.ligands[0].ligand_name == "bipy"
+        assert row_rec.primary_ligand.ligand_name == "Cl"
+        assert row_rec.conditions == {"T": 310.0}
+        assert row_rec.conc == pytest.approx(1500.25)
+
+    def test_m1_iteration2_regressions(self, tmp_path):
+        from typing import Literal, get_args
+
+        from pydantic import ValidationError
+
+        from ae.core.schema import create_all_models, create_row_converter
+
+        # 1. Recursive get_schema_hash for >1-level nested sub_fields while keeping 1-level stable
+        h_1lvl = SchemaConfig(
+            name="h1",
+            fields={
+                "x": FieldSpec(
+                    type="list[SubRecord]",
+                    description="X",
+                    sub_fields={"a": FieldSpec(type=str, description="A")},
+                )
+            },
+            compare_fields=["x"],
+        ).get_schema_hash()
+        assert h_1lvl == "c55e1453474b"
+
+        h_deep1 = SchemaConfig(
+            name="hd1",
+            fields={
+                "x": FieldSpec(
+                    type="list[SubRecord]",
+                    description="X",
+                    sub_fields={
+                        "inner": FieldSpec(
+                            type="SubRecord",
+                            description="Inner",
+                            sub_fields={"k": FieldSpec(type=str, description="K")},
+                        )
+                    },
+                )
+            },
+            compare_fields=["x"],
+        ).get_schema_hash()
+        h_deep2 = SchemaConfig(
+            name="hd2",
+            fields={
+                "x": FieldSpec(
+                    type="list[SubRecord]",
+                    description="X",
+                    sub_fields={
+                        "inner": FieldSpec(
+                            type="SubRecord",
+                            description="Inner",
+                            sub_fields={
+                                "k": FieldSpec(type=float, description="K"),
+                                "m": FieldSpec(type=int, description="M"),
+                            },
+                        )
+                    },
+                )
+            },
+            compare_fields=["x"],
+        ).get_schema_hash()
+        assert h_deep1 != h_deep2
+
+        # 2. Literal["a, b", "c"] preserves commas & typed Literals coerce in row converter
+        lit_cfg = SchemaConfig(
+            name="lit_reg",
+            fields={
+                "comma_choice": FieldSpec(
+                    type='Literal["a, b", "c"]',
+                    description="Comma choice",
+                ),
+                "int_choice": FieldSpec(
+                    type="Literal[1, 2]",
+                    description="Int choice",
+                ),
+                "float_choice": FieldSpec(
+                    type="Literal[1.5, 2.5]",
+                    description="Float choice",
+                    required=False,
+                ),
+                "bool_choice": FieldSpec(
+                    type="Literal[True, False]",
+                    description="Bool choice",
+                    required=False,
+                ),
+                "temp": FieldSpec(
+                    type=float,
+                    description="Localized temperature",
+                    decimal_separator=",",
+                    thousands_sep=False,
+                    required=False,
+                ),
+            },
+            compare_fields=["comma_choice", "int_choice"],
+        )
+        assert get_args(lit_cfg.fields["comma_choice"].type) == ("a, b", "c")
+        assert get_args(lit_cfg.fields["int_choice"].type) == (1, 2)
+        assert lit_cfg.fields["comma_choice"].type == Literal["a, b", "c"]
+
+        yaml_path = tmp_path / "lit_reg.yaml"
+        save_schema_to_yaml(lit_cfg, yaml_path)
+        reloaded = load_schema_from_yaml(yaml_path)
+        assert reloaded.get_schema_hash() == lit_cfg.get_schema_hash()
+        assert get_args(reloaded.fields["comma_choice"].type) == ("a, b", "c")
+        assert get_args(reloaded.fields["int_choice"].type) == (1, 2)
+
+        rec_model, _ = create_all_models(reloaded)
+        conv = create_row_converter(reloaded, rec_model)
+        row_ok = conv(
+            {
+                "comma_choice": "a, b",
+                "int_choice": "1",
+                "float_choice": "1.5",
+                "bool_choice": "true",
+                "temp": "19,5",
+            }
+        )
+        assert row_ok is not None
+        assert row_ok.comma_choice == "a, b"
+        assert row_ok.int_choice == 1
+        assert row_ok.float_choice == 1.5
+        assert row_ok.bool_choice is True
+        assert row_ok.temp == pytest.approx(19.5)
+
+        # bool must not coerce to int Literal or localized float
+        assert conv({"comma_choice": "a, b", "int_choice": True}) is None
+        with pytest.raises(ValidationError):
+            rec_model(comma_choice="a, b", int_choice=1, temp=True)
+
+        # 3. SchemaConfig.validate() catches post-init mutations
+        mut_cfg = SchemaConfig(
+            name="mut_cfg",
+            fields={
+                "a": FieldSpec(type=str, description="A"),
+                "b": FieldSpec(type=str, description="B"),
+            },
+            compare_fields=["a"],
+            visual_domain_profile="generic",
+            dedup_key_fields=["a"],
+            unit_pairs=[("a", "b")],
+        )
+        assert mut_cfg.validate() == []
+        mut_cfg.visual_domain_profile = "bad_profile"
+        mut_cfg.dedup_key_fields = ["missing"]
+        mut_cfg.unit_pairs = [("a", "a")]
+        errs = mut_cfg.validate()
+        assert any("visual_domain_profile" in e for e in errs)
+        assert any("dedup_key_fields" in e for e in errs)
+        assert any("unit_pairs" in e for e in errs)

@@ -568,3 +568,57 @@ class TestSemanticOptimizationCLI:
         assert len(captured_requests) == 1
         assert captured_requests[0].tier_4a_lm is not None
         assert captured_requests[0].tier_4a_lm.model == "gemini-3.8-flash"
+
+
+@pytest.mark.unit
+class TestCoreCLIDatasetHelper:
+    """Unit tests for add_dataset_arguments and run_cli_use_case dataset forwarding."""
+
+    def test_add_dataset_arguments_and_run_cli_use_case_safely_handles_task(
+        self, tmp_path: Path
+    ):
+        import argparse
+
+        from ae.core.cli import add_dataset_arguments, run_cli_use_case
+
+        instruction = tmp_path / "instruction.txt"
+        instruction.write_text("Test instruction", encoding="utf-8")
+        config_dir = tmp_path / "config"
+        parsed_dir = tmp_path / "parsed"
+        parsed_dir.mkdir()
+        write_minimal_config(config_dir, parsed_dir, instruction)
+
+        ds_root = tmp_path / "my_ds"
+        (ds_root / "pdfs").mkdir(parents=True)
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--config", type=str, default=str(config_dir))
+        parser.add_argument("--task", type=str, default="ignored_task")
+        add_dataset_arguments(parser)
+
+        captured_settings = []
+
+        def _build_req(args, settings, cancel_event):
+            captured_settings.append(settings)
+            return settings
+
+        rc = run_cli_use_case(
+            [
+                "--config",
+                str(config_dir),
+                "--dataset",
+                "cli_ds",
+                "--dataset-root",
+                str(ds_root),
+                "--task",
+                "custom_task",
+            ],
+            parser=parser,
+            build_request_fn=_build_req,
+            execute_use_case_fn=lambda req: req,
+            format_response_fn=lambda resp: 0,
+        )
+        assert rc == 0
+        assert len(captured_settings) == 1
+        assert captured_settings[0].paths.dataset == "cli_ds"
+        assert captured_settings[0].paths.pdf_dir == ds_root / "pdfs"

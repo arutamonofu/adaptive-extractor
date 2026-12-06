@@ -5,6 +5,7 @@ enabling declarative schema definitions without Python code changes.
 """
 
 import logging
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Type
 
@@ -12,7 +13,16 @@ import yaml
 
 from ae.core.evaluation.entities import Record
 
-from .config import FieldSpec, RowConverterConfig, SchemaConfig, ExtractionBundle
+from .config import (
+    ExtractionBundle,
+    FieldSpec,
+    RowConverterConfig,
+    SchemaConfig,
+    VisualDomainProfileConfig,
+    format_field_type,
+    normalize_field_type,
+    resolve_visual_domain_profile,
+)
 from .dynamic_models import create_all_models, create_row_converter
 from .signature import create_signature
 from .tools import serialize_tool_spec
@@ -57,26 +67,28 @@ def _parse_field_spec(field_name: str, field_data: Dict[str, Any]) -> FieldSpec:
     Raises:
         ValueError: If field specification is invalid.
     """
-    # Get type - can be string or Python type
+    if not isinstance(field_data, dict):
+        raise ValueError(f"Field '{field_name}': expected mapping, got {type(field_data).__name__}")
+
     type_spec = field_data.get("type", "str")
+    try:
+        parsed_type = normalize_field_type(type_spec)
+    except ValueError as exc:
+        raise ValueError(f"Field '{field_name}': {exc}") from exc
 
-    # Map string type names to Python types
-    type_mapping: Dict[str, Type] = {
-        "str": str,
-        "string": str,
-        "int": int,
-        "integer": int,
-        "float": float,
-        "number": float,
-        "bool": bool,
-        "boolean": bool,
-    }
-
-    if isinstance(type_spec, str):
-        type_spec = type_mapping.get(type_spec.lower(), str)
+    raw_sub_fields = field_data.get("sub_fields", None)
+    parsed_sub_fields: Optional[Dict[str, FieldSpec]] = None
+    if raw_sub_fields is not None:
+        if not isinstance(raw_sub_fields, dict) or not raw_sub_fields:
+            raise ValueError(f"Field '{field_name}': sub_fields must be a non-empty mapping")
+        parsed_sub_fields = {}
+        for sub_name, sub_data in raw_sub_fields.items():
+            sub_spec = _parse_field_spec(f"{field_name}.{sub_name}", sub_data)
+            sub_spec.field_name = sub_name
+            parsed_sub_fields[sub_name] = sub_spec
 
     return FieldSpec(
-        type=type_spec,
+        type=parsed_type,
         description=field_data.get("description", ""),
         required=field_data.get("required", True),
         default=field_data.get("default", None),
@@ -84,8 +96,12 @@ def _parse_field_spec(field_name: str, field_data: Dict[str, Any]) -> FieldSpec:
         min_value=field_data.get("min_value", None),
         max_value=field_data.get("max_value", None),
         pattern=field_data.get("pattern", None),
+        field_name=field_name.split(".")[-1],
         format=field_data.get("format", None),
         validators=field_data.get("validators", []) or [],
+        decimal_separator=field_data.get("decimal_separator", None),
+        thousands_sep=field_data.get("thousands_sep", None),
+        sub_fields=parsed_sub_fields,
     )
 
 
@@ -169,6 +185,13 @@ def load_schema_from_yaml(
     if not isinstance(raw_compute_validators, list):
         raise ValueError("Invalid YAML format: 'compute_validators' must be a list")
 
+    raw_visual_profile = yaml_data.get("visual_domain_profile", None)
+    if isinstance(raw_visual_profile, dict):
+        raw_visual_profile = resolve_visual_domain_profile(raw_visual_profile)
+
+    raw_dedup_keys = yaml_data.get("dedup_key_fields", None)
+    raw_unit_pairs = yaml_data.get("unit_pairs", None)
+
     # Create SchemaConfig
     config = SchemaConfig(
         name=yaml_data["name"],
@@ -180,6 +203,9 @@ def load_schema_from_yaml(
         instruction_file=str(instruction_path) if instruction_path else None,
         tools=raw_tools,
         compute_validators=raw_compute_validators,
+        visual_domain_profile=raw_visual_profile,
+        dedup_key_fields=raw_dedup_keys,
+        unit_pairs=raw_unit_pairs,
     )
 
     logger.info(f"Loaded schema configuration: {config.name}")
@@ -246,6 +272,52 @@ def load_schema_complete(
     )
 
 
+def _serialize_field_spec(spec: FieldSpec) -> Dict[str, Any]:
+    """Serialize a FieldSpec (including optional sub_fields) into YAML-safe dict."""
+    field_dict: Dict[str, Any] = {
+        "type": format_field_type(spec.type),
+        "description": spec.description,
+        "required": spec.required,
+    }
+
+    if spec.default is not None:
+        field_dict["default"] = spec.default
+
+    if spec.choices:
+        field_dict["choices"] = spec.choices
+
+    if spec.min_value is not None:
+        field_dict["min_value"] = spec.min_value
+
+    if spec.max_value is not None:
+        field_dict["max_value"] = spec.max_value
+
+    if spec.pattern:
+        field_dict["pattern"] = spec.pattern
+
+    if spec.format:
+        field_dict["format"] = spec.format
+
+    if spec.decimal_separator is not None:
+        field_dict["decimal_separator"] = spec.decimal_separator
+
+    if spec.thousands_sep is not None:
+        field_dict["thousands_sep"] = spec.thousands_sep
+
+    if spec.validators:
+        field_dict["validators"] = [
+            serialize_validator_spec(v) for v in spec.validators
+        ]
+
+    if spec.sub_fields:
+        field_dict["sub_fields"] = {
+            sub_name: _serialize_field_spec(sub_spec)
+            for sub_name, sub_spec in spec.sub_fields.items()
+        }
+
+    return field_dict
+
+
 def save_schema_to_yaml(
     config: SchemaConfig,
     output_path: str | Path,
@@ -264,47 +336,29 @@ def save_schema_to_yaml(
     output_path = Path(output_path)
 
     # Convert config to dictionary
-    yaml_data = {
+    yaml_data: Dict[str, Any] = {
         "name": config.name,
         "compare_fields": config.compare_fields,
         "float_tolerance": config.float_tolerance,
     }
 
+    if config.visual_domain_profile is not None:
+        if isinstance(config.visual_domain_profile, VisualDomainProfileConfig):
+            yaml_data["visual_domain_profile"] = asdict(config.visual_domain_profile)
+        else:
+            yaml_data["visual_domain_profile"] = config.visual_domain_profile
+
+    if config.dedup_key_fields is not None:
+        yaml_data["dedup_key_fields"] = list(config.dedup_key_fields)
+
+    if config.unit_pairs is not None:
+        yaml_data["unit_pairs"] = [list(pair) for pair in config.unit_pairs]
+
     # Add fields
-    fields_data = {}
-    for field_name, spec in config.fields.items():
-        field_dict = {
-            "type": spec.type.__name__ if hasattr(spec.type, "__name__") else str(spec.type),
-            "description": spec.description,
-            "required": spec.required,
-        }
-
-        if spec.default is not None:
-            field_dict["default"] = spec.default
-
-        if spec.choices:
-            field_dict["choices"] = spec.choices
-
-        if spec.min_value is not None:
-            field_dict["min_value"] = spec.min_value
-
-        if spec.max_value is not None:
-            field_dict["max_value"] = spec.max_value
-
-        if spec.pattern:
-            field_dict["pattern"] = spec.pattern
-
-        if spec.format:
-            field_dict["format"] = spec.format
-
-        if spec.validators:
-            field_dict["validators"] = [
-                serialize_validator_spec(v) for v in spec.validators
-            ]
-
-        fields_data[field_name] = field_dict
-
-    yaml_data["fields"] = fields_data
+    yaml_data["fields"] = {
+        field_name: _serialize_field_spec(spec)
+        for field_name, spec in config.fields.items()
+    }
 
     # Add row converter mapping
     if config.row_converter.mapping:

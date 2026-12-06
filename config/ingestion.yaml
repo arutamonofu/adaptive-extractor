@@ -125,3 +125,7 @@ ingestion:
           validate_rdkit: true    # Syntax and valence validation of SMILES via RDKit
           enable_ocsr_oracle: true # Deterministic cross-modal OCSR oracle
           max_retries: 1          # Maximum self-correction retry cycles with error feedback
+          enable_chembl_checks: true # Run ChEMBL structure pipeline checks in OCSR oracle
+          chembl_severity_threshold: 5 # Minimum ChEMBL penalty severity treated as validation failure
+          chembl_exempt_macrocycles: false # Exempt macrocyclic ring-closure / crossed-bond ChEMBL warnings
+          chembl_exempt_carbenes: false # Exempt carbene / metallocarbene valence ChEMBL warnings

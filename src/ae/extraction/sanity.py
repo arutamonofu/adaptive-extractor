@@ -130,6 +130,31 @@ def _schema_metadata_text(
         for choice in info.get("enum") or []:
             if isinstance(choice, str) and choice:
                 parts.append(choice)
+    if output_model is not None and hasattr(output_model, "model_json_schema"):
+        try:
+            schema_json = output_model.model_json_schema()
+            defs = schema_json.get("$defs", {}) if isinstance(schema_json, dict) else {}
+            for def_name, def_schema in defs.items():
+                if def_name in ("Record", "ExtractionOutput") or not isinstance(def_schema, dict):
+                    continue
+                props = def_schema.get("properties", {})
+                if not isinstance(props, dict):
+                    continue
+                for sub_name, sub_prop in props.items():
+                    parts.append(sub_name)
+                    if not isinstance(sub_prop, dict):
+                        continue
+                    sub_desc = sub_prop.get("description")
+                    if isinstance(sub_desc, str) and sub_desc:
+                        parts.append(sub_desc)
+                    sub_default = sub_prop.get("default")
+                    if isinstance(sub_default, str) and sub_default:
+                        parts.append(sub_default)
+                    for sub_choice in sub_prop.get("enum") or []:
+                        if isinstance(sub_choice, str) and sub_choice:
+                            parts.append(sub_choice)
+        except Exception:
+            pass
     return "\n".join(parts)
 
 
@@ -162,11 +187,14 @@ def _iter_record_dicts(output: Any) -> List[Dict[str, Any]]:
 
 
 def _iter_string_values(value: Any) -> Iterable[str]:
-    """Yield all string leaves from nested dict/list/scalar values."""
+    """Yield all string leaves from nested dict/list/BaseModel/scalar values."""
     if isinstance(value, str):
         yield value
+    elif isinstance(value, BaseModel):
+        yield from _iter_string_values(value.model_dump(mode="python"))
     elif isinstance(value, dict):
-        for v in value.values():
+        for k, v in value.items():
+            yield from _iter_string_values(k)
             yield from _iter_string_values(v)
     elif isinstance(value, (list, tuple)):
         for item in value:

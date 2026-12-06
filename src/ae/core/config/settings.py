@@ -12,7 +12,7 @@ import logging
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ae.core.config.llm_settings import (
@@ -81,11 +81,21 @@ class Settings(BaseSettings):
         exclude=True,
         description="Configuration directory path used to load these settings",
     )
+    _base_paths: Optional[PathsConfig] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def sync_settings(self) -> "Settings":
         """Sync cross-config settings and legacy fallbacks."""
-        if self.ingestion and self.paths and getattr(self.ingestion, "ingestion_dir", None) is None:
+        if self.semantic_optimization is None:
+            self.semantic_optimization = SemanticOptimizationConfig()
+
+        if self.paths and (self.paths.dataset is not None or self.paths.dataset_root is not None):
+            self.apply_dataset()
+        elif (
+            self.ingestion
+            and self.paths
+            and getattr(self.ingestion, "ingestion_dir", None) is None
+        ):
             self.ingestion.ingestion_dir = self.paths.ingestion_dir
 
         # Sync llm between root and syntactic_optimization.llm for backward compatibility
@@ -95,9 +105,53 @@ class Settings(BaseSettings):
         elif self.llm is not None and self.syntactic_optimization:
             self.syntactic_optimization.llm = self.llm
 
-        if self.semantic_optimization is None:
-            self.semantic_optimization = SemanticOptimizationConfig()
+        return self
 
+    def apply_dataset(
+        self,
+        dataset: Optional[str] = None,
+        dataset_root: Optional[Union[str, Path]] = None,
+    ) -> "Settings":
+        """Resolve and synchronize dataset-isolated paths across sub-configs."""
+        if self._base_paths is None:
+            self._base_paths = self.paths.model_copy(deep=True)
+        base_paths = self._base_paths
+
+        base_dir: Optional[Path] = None
+        if self.config_path is not None:
+            if self.config_path.name == "config" or (self.config_path.parent / "data").is_dir():
+                base_dir = self.config_path.parent
+        elif base_paths.ingestion_dir.is_absolute() or base_paths.schema_file.is_absolute():
+            base_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
+
+        if dataset is None and dataset_root is None:
+            resolved = base_paths.resolve_dataset(
+                dataset=self.paths.dataset,
+                dataset_root=self.paths.dataset_root,
+                base_dir=base_dir,
+            )
+        else:
+            clean_base = base_paths.model_copy(update={"dataset": None, "dataset_root": None})
+            resolved = clean_base.resolve_dataset(
+                dataset=dataset,
+                dataset_root=dataset_root,
+                base_dir=base_dir,
+            )
+        if resolved.dataset is None and resolved.dataset_root is None:
+            return self
+
+        self.paths = resolved
+        if self.ingestion is not None:
+            self.ingestion.ingestion_dir = resolved.ingestion_dir
+        if (
+            self.semantic_optimization is not None
+            and self.semantic_optimization.execution is not None
+        ):
+            sem_dir = resolved.generated_prompt_file.parent
+            self.semantic_optimization.execution.artifacts_dir = sem_dir
+            self.semantic_optimization.execution.corrected_gt_file = (
+                sem_dir / "ground_truth_corrected.csv"
+            )
         return self
 
     # Infrastructure settings from environment variables only
@@ -176,6 +230,8 @@ class Settings(BaseSettings):
         cls,
         config_path: Optional[Union[str, Path]] = None,
         load_env_file: bool = True,
+        dataset: Optional[str] = None,
+        dataset_root: Optional[Union[str, Path]] = None,
     ) -> "Settings":
         """Load settings from modular YAML configuration directory."""
         config_data = load_settings(config_path=config_path, load_env_file=load_env_file)
@@ -184,4 +240,7 @@ class Settings(BaseSettings):
             base_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
             cfg_p = Path(config_path)
             resolved_config_path = cfg_p if cfg_p.is_absolute() else (base_dir / cfg_p)
-        return cls(**config_data, config_path=resolved_config_path)
+        settings = cls(**config_data, config_path=resolved_config_path)
+        if dataset is not None or dataset_root is not None:
+            settings.apply_dataset(dataset=dataset, dataset_root=dataset_root)
+        return settings

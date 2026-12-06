@@ -7,14 +7,33 @@ import sys
 import threading
 from typing import Callable, Optional, TypeVar
 
-from ae.core.config.settings import Settings
 from ae import setup_logging
+from ae.core.config.settings import Settings
 from ae.core.exceptions import AEException
 
 TRequest = TypeVar("TRequest")
 TResponse = TypeVar("TResponse")
 
 logger = logging.getLogger(__name__)
+
+
+def add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register standard --dataset and --dataset-root arguments on a CLI parser."""
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help=(
+            "Optional dataset profile name for isolated interim/processed paths "
+            "(e.g., data/datasets/<dataset>)"
+        ),
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=str,
+        default=None,
+        help="Optional root directory for raw dataset inputs",
+    )
 
 
 def run_cli_use_case(
@@ -34,8 +53,12 @@ def run_cli_use_case(
 
     # 1. Load Settings
     try:
-        settings = Settings.load(config_path=args.config)
-        if hasattr(args, "task") and args.task:
+        settings = Settings.load(
+            config_path=args.config,
+            dataset=getattr(args, "dataset", None),
+            dataset_root=getattr(args, "dataset_root", None),
+        )
+        if hasattr(args, "task") and args.task and hasattr(settings, "task"):
             settings.task.name = args.task
     except FileNotFoundError as e:
         logger.error(f"Configuration file not found: {e}")

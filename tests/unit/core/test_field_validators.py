@@ -552,8 +552,8 @@ compute_validators:
         assert parse_numeric_quantity("1,250.5")[0].value == 1250.5
         assert compare_numeric_quantity_values("1.500,25", "1500.25") == (True, None)
 
-        # Unparseable/non-standard expressions escalate as (None, None)
-        assert compare_numeric_quantity_values("1.5 × 10⁻³", "0.0015") == (None, None)
+        # Scientific notation is now parsed; % and non-standard formats still escalate
+        assert compare_numeric_quantity_values("1.5 × 10⁻³", "0.0015") == (True, None)
         assert compare_numeric_quantity_values("50%", "0.5") == (None, None)
         assert compare_numeric_quantity_values("10 (SD 2)", "10 ± 2") == (None, None)
 
@@ -750,3 +750,212 @@ compute_validators:
         res_pow = validate_record_compute_validators({"mic": "1"}, pow_specs)[0]
         assert res_pow.valid is False
         assert "bit-length" in (res_pow.error or "").lower() or "limit" in (res_pow.error or "").lower()
+
+    def test_scientific_notation_percent_and_extended_units(self):
+        from ae.core.schema.quantity_validators import (
+            compare_numeric_quantity_values,
+            parse_numeric_quantity,
+            validate_numeric_quantity,
+        )
+
+        # × 10^n, * 10^n, superscripts, and decimal comma in mantissa
+        for expr, expected in (
+            ("1.5 × 10⁻³", 0.0015),
+            ("2×10⁵", 200000.0),
+            ("1.2 * 10^4", 12000.0),
+            ("1.5 · 10^+3", 1500.0),
+            ("1,5 × 10⁻³", 0.0015),
+            ("10^-2", 0.01),
+        ):
+            parsed, err = parse_numeric_quantity(expr)
+            assert err is None and parsed is not None
+            assert parsed.value == pytest.approx(expected)
+            assert validate_numeric_quantity(expr).valid is True
+
+        # Overflow scientific exponent is safely rejected
+        assert parse_numeric_quantity("1.5 × 10^10000")[0] is None
+        assert validate_numeric_quantity("1.5 × 10^10000").valid is False
+
+        # Percentage quantities parse cleanly while preserving 50% vs 0.5 escalation
+        p_pct, err_pct = parse_numeric_quantity("> 50%")
+        assert err_pct is None and p_pct is not None
+        assert p_pct.relation == ">" and p_pct.value == 50.0 and p_pct.unit_suffix == "%"
+        assert parse_numeric_quantity("10-20%")[0].unit_suffix == "%"
+        assert parse_numeric_quantity("50 ± 5%")[0].unit_suffix == "%"
+        assert compare_numeric_quantity_values("50%", "50.0%") == (True, None)
+        assert compare_numeric_quantity_values("50%", "0.5") == (None, None)
+        assert compare_numeric_quantity_values("50%", "50") == (None, None)
+
+        # decimal_separator propagation via FieldSpec -> get_effective_validators
+        import tempfile
+
+        from ae.core.schema import (
+            FieldSpec,
+            SchemaConfig,
+            create_all_models,
+            create_row_converter,
+            load_schema_from_yaml,
+            save_schema_to_yaml,
+        )
+
+        cfg = SchemaConfig(
+            name="eu_qty",
+            fields={
+                "conc": FieldSpec(
+                    type=float,
+                    description="Concentration",
+                    decimal_separator=",",
+                    thousands_sep=False,
+                ),
+                "ic50": FieldSpec(
+                    type=str,
+                    description="IC50",
+                    decimal_separator=",",
+                    thousands_sep=False,
+                    validators=["numeric_quantity"],
+                ),
+            },
+            compare_fields=["conc", "ic50"],
+        )
+        eff = cfg.fields["ic50"].get_effective_validators()
+        assert eff[0].params["thousands_sep"] is False
+
+        with tempfile.TemporaryDirectory() as td:
+            yml = f"{td}/eu.yaml"
+            save_schema_to_yaml(cfg, yml)
+            reloaded = load_schema_from_yaml(yml)
+            assert reloaded.fields["conc"].decimal_separator == ","
+            assert reloaded.fields["conc"].thousands_sep is False
+
+        rec_model, _ = create_all_models(cfg)
+        conv = create_row_converter(cfg, rec_model)
+        rec = conv({"conc": "19,125", "ic50": "1.500,25"})
+        assert rec is not None and rec.conc == pytest.approx(19.125)
+        assert validate_field_value(eff[0], "1,250", field_name="ic50").valid is True
+
+        # Extended Pint units
+        pytest.importorskip("pint")
+        unit_spec = FieldValidatorSpec(name="unit")
+        for valid_unit in ("%", "lgK", "logK", "lg K", "CFU/mL", "IU/mL"):
+            assert validate_field_value(unit_spec, valid_unit, field_name="unit").valid is True
+        for bad_unit in ("not_a_unit_xyz", "C18"):
+            assert validate_field_value(unit_spec, bad_unit, field_name="unit").valid is False
+
+    def test_coordination_smiles_and_lazy_inchi_inchikey(self, monkeypatch):
+        from ae.core.schema.validators import (
+            DEFAULT_VALIDATOR_REGISTRY,
+            compare_field_values_via_validator,
+        )
+
+        pytest.importorskip("rdkit")
+        monkeypatch.delitem(
+            sys.modules, "ae.core.schema.domain_validators.chemistry", raising=False
+        )
+
+        # Registry knows inchi/inchikey/inchi_key without eagerly importing chemistry
+        assert DEFAULT_VALIDATOR_REGISTRY.has("inchi")
+        assert DEFAULT_VALIDATOR_REGISTRY.has("inchikey")
+        assert DEFAULT_VALIDATOR_REGISTRY.has("inchi_key")
+        assert "ae.core.schema.domain_validators.chemistry" not in sys.modules
+
+        # Default SMILES rejects coordination complexes & pentavalent carbon
+        default_smiles = FieldValidatorSpec(name="smiles")
+        assert validate_field_value(default_smiles, "C#O->[Fe]", field_name="smiles").valid is False
+        assert (
+            validate_field_value(default_smiles, "C(C)(C)(C)(C)C", field_name="smiles").valid
+            is False
+        )
+
+        # Opt-in coordination mode accepts metal/dative complexes + metallocenes,
+        # while STILL rejecting invalid organic valence
+        coord_smiles = FieldValidatorSpec(
+            name="smiles",
+            params={"allow_coordination_complexes": True, "canonicalize": True},
+        )
+        for smi in (
+            "C#O->[Fe]",
+            "[C-]#[O+]->[Fe](<-[C+]#[O-])",
+            "c1cc2c3c4c1[Fe]2345678c9c5c6c7c89",
+            "O=C([O-])CN(CCN(CC(=O)[O-])CC(=O)[O-])CC(=O)[O-].[Gd+3]",
+        ):
+            res = validate_field_value(coord_smiles, smi, field_name="smiles")
+            assert res.valid is True, f"Expected {smi!r} to validate, got {res.error}"
+
+        bad_org = validate_field_value(coord_smiles, "C(C)(C)(C)(C)C", field_name="smiles")
+        assert bad_org.valid is False
+
+        # TautomerEnumerator is skipped on metal graphs (no metal-ligand corruption)
+        from rdkit import Chem
+
+        from ae.core.schema.domain_validators.chemistry import _is_coordination_mol
+
+        fe_mol = Chem.MolFromSmiles("Oc1ccccn1.[Fe+2]")
+        assert fe_mol is not None and _is_coordination_mol(fe_mol) is True
+        res_fe = validate_field_value(coord_smiles, "Oc1ccccn1.[Fe+2]", field_name="smiles")
+        assert res_fe.valid is True and "Fe" in res_fe.value
+
+        assert compare_field_values_via_validator(
+            coord_smiles, "C#O->[Fe]", "[Fe]<-O#C"
+        ) == (True, None)
+
+        # Lazy InChI validation rejects malformed H-count and validates real InChI
+        inchi_spec = FieldValidatorSpec(name="inchi", params={"canonicalize": True})
+        ethanol_inchi = "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"
+        bad_h_inchi = "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H4"
+        assert validate_field_value(inchi_spec, ethanol_inchi, field_name="inchi").valid is True
+        assert validate_field_value(inchi_spec, bad_h_inchi, field_name="inchi").valid is False
+        assert validate_field_value(inchi_spec, "not_an_inchi", field_name="inchi").valid is False
+        assert compare_field_values_via_validator(
+            inchi_spec, ethanol_inchi, ethanol_inchi
+        ) == (True, None)
+
+        # Lazy InChIKey validation (14-10-1)
+        ik_spec = FieldValidatorSpec(name="inchikey")
+        ik_alias = FieldValidatorSpec(name="inchi_key")
+        valid_ik = "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"
+        assert validate_field_value(ik_spec, valid_ik, field_name="ik").valid is True
+        assert validate_field_value(ik_alias, valid_ik, field_name="ik").valid is True
+        assert validate_field_value(ik_spec, valid_ik.lower(), field_name="ik").valid is False
+        assert validate_field_value(ik_spec, "BAD-KEY", field_name="ik").valid is False
+        assert compare_field_values_via_validator(
+            ik_spec, valid_ik, "LFQSCWFLJHTTHZ-UHFFFAOYSA-P"
+        ) == (False, "inchikey_mismatch")
+        assert compare_field_values_via_validator(
+            FieldValidatorSpec(name="inchikey", params={"connectivity_only": True}),
+            valid_ik,
+            "LFQSCWFLJHTTHZ-UHFFFAOYSA-P",
+        ) == (True, None)
+
+        # Multi-fragment metal + invalid organic valence must be rejected,
+        # while valid metal + valid salt/counterion mixtures pass.
+        bad_mix = validate_field_value(
+            coord_smiles, "[Fe+2].C(C)(C)(C)(C)C", field_name="smiles"
+        )
+        assert bad_mix.valid is False
+        assert validate_field_value(
+            coord_smiles, "[Fe+2].CC(=O)[O-]", field_name="smiles"
+        ).valid is True
+        assert validate_field_value(
+            coord_smiles,
+            "[Fe]123456789(<-c%10c1c2c3c4%10)<-c1c5c6c7c8c91.F[P-](F)(F)(F)(F)F",
+            field_name="smiles",
+        ).valid is True
+
+    def test_scientific_notation_caret_with_unicode_superscript(self):
+        from ae.core.schema.quantity_validators import (
+            compare_numeric_quantity_values,
+            parse_numeric_quantity,
+            validate_numeric_quantity,
+        )
+
+        for expr, expected in (
+            ("1.5 × 10^⁻³", 0.0015),
+            ("1.5 × 10^(⁻³)", 0.0015),
+            ("10^⁻³", 0.001),
+            ("2.5 * 10^⁺⁴", 25000.0),
+        ):
+            parsed, err = parse_numeric_quantity(expr)
+            assert err is None and parsed is not None
+            assert parsed.value == pytest.approx(expected)
+            assert validate_numeric_quantity(expr).valid is True
+        assert compare_numeric_quantity_values("1.5 × 10^⁻³", "0.0015") == (True, None)

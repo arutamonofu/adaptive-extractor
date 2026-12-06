@@ -254,3 +254,139 @@ circuit_breaker:
         assert llm_override.semantic_judge is not None
         assert llm_override.semantic_judge.model == "google/gemma-4-31b-it"
 
+    def test_paths_config_resolve_dataset_and_settings_isolation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from ae.core.config.paths_settings import PathsConfig
+
+        # 1. Traversal rejection
+        for bad_ds in ("../escape", "a/b", r"a\b", ".", "..", "foo..bar"):
+            with pytest.raises(ValueError, match="Invalid dataset name"):
+                PathsConfig(dataset=bad_ds)
+            with pytest.raises(ValueError, match="Invalid dataset name"):
+                PathsConfig().resolve_dataset(dataset=bad_ds)
+
+        # 2. Conventional layout discovery (pdfs/, single csv, splits.json, optional schema/prompt)
+        ds_root = tmp_path / "custom_ds"
+        (ds_root / "pdfs").mkdir(parents=True)
+        (ds_root / "ground_truth").mkdir()
+        (ds_root / "ground_truth" / "records.csv").write_text("a\n1\n", encoding="utf-8")
+        (ds_root / "splits.json").write_text('{"train": [], "val": []}', encoding="utf-8")
+        (ds_root / "schema.yaml").write_text("name: ds\n", encoding="utf-8")
+        (ds_root / "prompts").mkdir()
+        (ds_root / "prompts" / "baseline_instruction.txt").write_text("Prompt", encoding="utf-8")
+
+        resolved = PathsConfig().resolve_dataset(dataset_root=ds_root, base_dir=tmp_path)
+        assert resolved.dataset == "custom_ds"
+        assert resolved.pdf_dir == ds_root / "pdfs"
+        assert resolved.ground_truth_file == ds_root / "ground_truth" / "records.csv"
+        assert resolved.splits_file == ds_root / "splits.json"
+        assert resolved.schema_file == ds_root / "schema.yaml"
+        assert resolved.baseline_prompt_file == ds_root / "prompts" / "baseline_instruction.txt"
+        assert resolved.ingestion_dir == tmp_path / "data" / "interim" / "custom_ds" / "ingestion"
+        assert (
+            resolved.generated_prompt_file
+            == tmp_path
+            / "data"
+            / "interim"
+            / "custom_ds"
+            / "semantic_optimization"
+            / "generated_instruction.txt"
+        )
+        assert resolved.agents_dir == tmp_path / "data" / "processed" / "custom_ds" / "agents"
+        assert resolved.extracted_dir == tmp_path / "data" / "processed" / "custom_ds" / "extracted"
+
+        # 3. Relative dataset_root="." falls back to resolved directory name cleanly
+        dot_dir = tmp_path / "dot_dataset"
+        dot_dir.mkdir()
+        monkeypatch.chdir(dot_dir)
+        resolved_dot = PathsConfig().resolve_dataset(dataset_root=".", base_dir=tmp_path)
+        assert resolved_dot.dataset == "dot_dataset"
+
+        # 4. Settings.load(dataset=...) & Settings.apply_dataset sync semantic_optimization paths
+        base_settings = Settings.load(load_env_file=False)
+        assert base_settings.paths.dataset is None
+        assert base_settings.paths.agents_dir.name == "agents"
+
+        ds_settings = Settings.load(load_env_file=False, dataset="unit_iso_ds")
+        assert ds_settings.paths.dataset == "unit_iso_ds"
+        assert ds_settings.ingestion.ingestion_dir == ds_settings.paths.ingestion_dir
+        assert (
+            ds_settings.semantic_optimization.execution.artifacts_dir
+            == ds_settings.paths.generated_prompt_file.parent
+        )
+        assert (
+            ds_settings.semantic_optimization.execution.corrected_gt_file
+            == ds_settings.paths.generated_prompt_file.parent / "ground_truth_corrected.csv"
+        )
+
+        # 5. Sequential apply_dataset(ds1 -> ds2) resets optional files to pre-dataset base
+        ds1 = tmp_path / "seq_ds1"
+        ds2 = tmp_path / "seq_ds2"
+        ds1.mkdir()
+        ds2.mkdir()
+        (ds1 / "schema.yaml").write_text("name: ds1\n", encoding="utf-8")
+        (ds1 / "baseline_instruction.txt").write_text("ds1 prompt", encoding="utf-8")
+        (ds1 / "chart_instruction.txt").write_text("ds1 chart", encoding="utf-8")
+
+        seq_settings = Settings.load(load_env_file=False)
+        orig_schema = seq_settings.paths.schema_file
+        orig_baseline = seq_settings.paths.baseline_prompt_file
+        orig_chart = seq_settings.paths.chart_prompt_file
+
+        seq_settings.apply_dataset(dataset_root=ds1)
+        assert seq_settings.paths.schema_file == ds1 / "schema.yaml"
+        assert seq_settings.paths.baseline_prompt_file == ds1 / "baseline_instruction.txt"
+        assert seq_settings.paths.chart_prompt_file == ds1 / "chart_instruction.txt"
+
+        seq_settings.apply_dataset(dataset_root=ds2)
+        assert seq_settings.paths.dataset == "seq_ds2"
+        assert seq_settings.paths.schema_file == orig_schema
+        assert seq_settings.paths.baseline_prompt_file == orig_baseline
+        assert seq_settings.paths.chart_prompt_file == orig_chart
+
+    def test_m1_config_extensions_and_r7_invariants(self):
+        from ae.core.config.optimization_settings import (
+            ExtractionConfig,
+            IngestionConfig,
+            MoleculeValidationConfig,
+            SemanticOptimizationConfig,
+        )
+
+        # Default models
+        mv = MoleculeValidationConfig()
+        assert mv.enable_chembl_checks is True
+        assert mv.chembl_severity_threshold == 5
+        assert mv.chembl_exempt_macrocycles is False
+        assert mv.chembl_exempt_carbenes is False
+
+        sem = SemanticOptimizationConfig()
+        assert sem.column_batch_size == 10
+        assert sem.min_train_docs == 6
+        assert sem.strict_f1_threshold == 0.90
+        assert sem.residual_min_col_f1 == 0.90
+        assert sem.tier_4a_model is None
+
+        ext = ExtractionConfig()
+        assert ext.agent_llm is None
+        assert ext.repair_llm is None
+        assert ext.execution.structured_output_batch_size == 0
+
+        ing = IngestionConfig()
+        assert ing.execution.use_batch_api is False
+
+        # Production YAML config invariants
+        settings = Settings.load(load_env_file=False)
+        assert settings.extraction.execution.structured_output_batch_size == 0
+        assert settings.ingestion.execution.use_batch_api is False
+        assert settings.semantic_optimization.tier_4a_model is None
+        assert settings.semantic_optimization.execution.column_batch_size == 10
+        assert settings.semantic_optimization.execution.min_train_docs == 6
+        assert settings.semantic_optimization.execution.strict_f1_threshold == 0.90
+        assert settings.semantic_optimization.execution.residual_min_col_f1 == 0.90
+        mol_val = settings.ingestion.stages.parse_visuals.molecule.validation
+        assert mol_val.enable_chembl_checks is True
+        assert mol_val.chembl_severity_threshold == 5
+        assert mol_val.chembl_exempt_macrocycles is False
+        assert mol_val.chembl_exempt_carbenes is False
+

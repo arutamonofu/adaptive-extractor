@@ -9,9 +9,12 @@ semantic_optimization:
     use_split: "train"            # Dataset split for rule discovery
     val_split: "val"              # Dataset split for validation F1 evaluation
     f1_threshold: 0.98            # Validation F1 threshold for early stopping
+    min_train_docs: 6             # Minimum active training documents required before early stopping
+    strict_f1_threshold: 0.90     # Minimum strict validation F1 required before early stopping
     initial_docs: 2               # Number of documents processed in iteration 1
     step_size: 4                  # Number of documents added per subsequent iteration
     row_batch_size: 5             # Number of GT rows grouped per column analysis LLM call
+    column_batch_size: 10         # Number of schema columns grouped per LLM analysis call
     max_rows_per_doc: 20          # Max representative GT rows analyzed per document (0 disables sampling)
     harmonize_prompt: true        # Run final cross-column LLM prompt harmonization
     min_enum_doc_support: 4       # Minimum active training documents required before closing a field as an enum
@@ -20,6 +23,7 @@ semantic_optimization:
     residual_enabled: true        # Enable Hybrid Anchor (iter 1) + Residual (iter >= 2) mode
     residual_fallback_threshold: 0.35 # Fallback to full analysis if doc F1 < threshold or Recall < threshold
     residual_skip_f1: 0.98        # Zero-Delta Fast-Forward threshold when no actionable discrepancies remain
+    residual_min_col_f1: 0.90     # Minimum per-column F1 required for Zero-Delta Fast-Forward
     residual_max_examples_per_sig: 3 # Max representative rows analyzed per column mismatch signature
     residual_max_fn_rows: 8       # Max representative FN rows analyzed per document
     residual_max_fp_rows: 10      # Max representative FP rows passed to NegativeRowAnalysis

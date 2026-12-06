@@ -380,3 +380,117 @@ class TestMarkushChemistryTool:
         resolved = chemistry._ensure_java_in_path()
         assert resolved == str(java_bin)
         assert chemistry.os.environ["PATH"].startswith(str(java_bin.parent))
+
+    def test_opsin_runner_timeout_preserves_tmp_fpath_until_worker_exits_and_no_hardcoded_dicts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import inspect
+        import sys
+        import threading
+        import time
+        import types
+
+        from ae.core.schema.domain_tools import chemistry, opsin_runner
+
+        # R7 invariant: zero EDTA/DOTA dictionaries in opsin_runner or domain_tools.chemistry
+        runner_src = inspect.getsource(opsin_runner)
+        chem_src = inspect.getsource(chemistry)
+        for forbidden in ("EDTA", "DOTA"):
+            assert forbidden not in runner_src
+            assert forbidden not in chem_src
+
+        chemistry._IUPAC_CACHE.clear()
+        chemistry._IUPAC_NEGATIVE_CACHE.clear()
+        monkeypatch.setattr(
+            "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+        )
+
+        worker_started = threading.Event()
+        allow_worker_exit = threading.Event()
+        seen_tmp_paths: list[str] = []
+
+        def _slow_py2opsin(names, tmp_fpath=None):
+            if tmp_fpath:
+                seen_tmp_paths.append(tmp_fpath)
+            worker_started.set()
+            allow_worker_exit.wait(timeout=2.0)
+            return ["CCO" for _ in names]
+
+        monkeypatch.setitem(
+            sys.modules, "py2opsin", types.SimpleNamespace(py2opsin=_slow_py2opsin)
+        )
+
+        try:
+            res = chemistry.resolve_iupac_batch(["ethanol"], timeout_s=0.03)
+            assert res["resolved"] == []
+            assert "timed out" in res["errors"][0]["error"]
+            assert worker_started.is_set()
+            assert len(seen_tmp_paths) == 1
+            tmp_file = Path(seen_tmp_paths[0])
+
+            # Critical race fix: tmp_fpath MUST still exist while slow worker is running
+            assert tmp_file.exists() is True
+
+            # Once worker finishes, its finally block deletes tmp_fpath
+            allow_worker_exit.set()
+            deadline = time.monotonic() + 2.0
+            while tmp_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert tmp_file.exists() is False
+        finally:
+            allow_worker_exit.set()
+            chemistry._IUPAC_CACHE.clear()
+            chemistry._IUPAC_NEGATIVE_CACHE.clear()
+
+    def test_resolve_iupac_batch_concurrent_calls_and_semaphore(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import sys
+        import threading
+        import time
+        import types
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ae.core.schema.domain_tools import chemistry
+
+        chemistry._IUPAC_CACHE.clear()
+        chemistry._IUPAC_NEGATIVE_CACHE.clear()
+        monkeypatch.setattr(
+            "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+        )
+        monkeypatch.setattr(chemistry, "_OPSIN_SEMAPHORE", threading.Semaphore(2))
+
+        active = 0
+        max_active = 0
+        seen_paths: list[str] = []
+        lock = threading.Lock()
+
+        def _concurrent_py2opsin(names, tmp_fpath=None):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                if tmp_fpath:
+                    seen_paths.append(tmp_fpath)
+                    assert Path(tmp_fpath).exists()
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return ["CC" for _ in names]
+
+        monkeypatch.setitem(
+            sys.modules, "py2opsin", types.SimpleNamespace(py2opsin=_concurrent_py2opsin)
+        )
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                outs = list(
+                    pool.map(lambda i: chemistry.resolve_iupac_batch([f"alkane_{i}"]), range(4))
+                )
+            assert all(len(out["resolved"]) == 1 for out in outs)
+            assert len(seen_paths) == 4 and len(set(seen_paths)) == 4
+            assert max_active <= 2
+            assert all(not Path(p).exists() for p in seen_paths)
+        finally:
+            chemistry._IUPAC_CACHE.clear()
+            chemistry._IUPAC_NEGATIVE_CACHE.clear()

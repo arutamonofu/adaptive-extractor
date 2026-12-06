@@ -27,13 +27,24 @@ _SUPERSCRIPT_MAP = str.maketrans(
         "⁷": "7",
         "⁸": "8",
         "⁹": "9",
+        "⁺": "+",
         "⁻": "-",
         "−": "-",
         "–": "-",
         "—": "-",
     }
 )
-_SUPERSCRIPT_GROUP_RE = re.compile(r"([⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+_SUPERSCRIPT_GROUP_RE = re.compile(r"([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+_SCI_EXP_RE = (
+    r"(?:\^\s*\(?\s*([+-−–—]?\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)\s*\)?"
+    r"|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))"
+)
+_SCI_BASE_RE = re.compile(
+    rf"([+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+))\s*[×*·•⋅xX]\s*10\s*{_SCI_EXP_RE}"
+)
+_SCI_POWER10_RE = re.compile(
+    rf"(?<![\d.,A-Za-z_])10\s*{_SCI_EXP_RE}"
+)
 _UNIT_NEG_EXP_RE = re.compile(r"([A-Za-zµμ°%]+)-(\d+)")
 # Restrict implicit positive-exponent fallback (e.g. "cm2", "m/s2") to known dimensional
 # unit symbols so identifiers/codes like "C18", "F1", "K2" are rejected.
@@ -92,16 +103,26 @@ def _get_unit_registry() -> Any:
             "Pint is required for the 'unit' field validator (`pip install pint`)."
         ) from exc
     ureg = pint.UnitRegistry()
-    try:
-        ureg.define("ppb = 1e-9")
-    except Exception:
-        pass
+    for defn in (
+        "ppb = 1e-9",
+        "IU = [international_unit]",
+        "CFU = [colony_forming_unit]",
+        "cfu = CFU",
+        "lgK = [log_constant]",
+        "logK = lgK",
+    ):
+        try:
+            ureg.define(defn)
+        except Exception:
+            pass
     return ureg
 
 
 def normalize_unit_expression(raw: str) -> str:
     """Normalize scientific unit typography into a Pint-parseable expression."""
     text = raw.strip()
+    text = re.sub(r"\blg\s+K\b", "lgK", text)
+    text = re.sub(r"\blog\s+K\b", "logK", text)
     text = text.replace("·", "*").replace("•", "*").replace("⋅", "*").replace("×", "*")
     text = text.replace("−", "-").replace("–", "-").replace("—", "-")
     text = text.replace("μ", "µ")
@@ -208,6 +229,13 @@ def compare_unit_values(
             sb in ("C", "F") and u_a.dimensionality == temp_dim
         ):
             return None, None
+        # IU ([international_unit]) vs U (enzyme_unit) may match by assay convention.
+        iu_unit = ureg.Unit("IU")
+        u_unit = ureg.Unit("U")
+        if (u_a / iu_unit).dimensionality == (u_b / u_unit).dimensionality or (
+            u_a / u_unit
+        ).dimensionality == (u_b / iu_unit).dimensionality:
+            return None, None
         return False, "incompatible_units"
 
     ureg = _get_unit_registry()
@@ -242,22 +270,51 @@ class ParsedQuantity:
     std: Optional[float] = None
     low: Optional[float] = None
     high: Optional[float] = None
+    unit_suffix: Optional[str] = None
 
     def to_canonical_str(self) -> str:
         """Render parsed quantity in canonical ASCII format."""
         prefix = "" if self.relation == "=" else f"{self.relation} "
+        suffix = self.unit_suffix or ""
         if self.kind == "range" and self.low is not None and self.high is not None:
-            return f"{prefix}{self.low:g}-{self.high:g}"
+            return f"{prefix}{self.low:g}-{self.high:g}{suffix}"
         if self.value is None:
             return ""
         if self.std is not None:
-            return f"{prefix}{self.value:g} ± {self.std:g}"
-        return f"{prefix}{self.value:g}"
+            return f"{prefix}{self.value:g} ± {self.std:g}{suffix}"
+        return f"{prefix}{self.value:g}{suffix}"
 
 
-def _parse_decimal_number(token: str, *, thousands_sep: Optional[bool] = None) -> Optional[float]:
-    """Parse numeric token supporting thousands separators and European decimal commas."""
-    s = token.strip().replace(" ", "").replace("\u00a0", "")
+def _normalize_scientific_notation(text: str) -> str:
+    """Convert scientific notation (e.g. '1.5 × 10⁻³', '2*10^4', '10⁵') to ASCII 'e' notation."""
+
+    def _ascii_exp(raw_exp: str) -> str:
+        return raw_exp.translate(_SUPERSCRIPT_MAP).strip()
+
+    def _repl_base(match: re.Match[str]) -> str:
+        mantissa = match.group(1)
+        exp_raw = match.group(2) if match.group(2) is not None else match.group(3)
+        return f"{mantissa}e{_ascii_exp(exp_raw)}"
+
+    def _repl_pow10(match: re.Match[str]) -> str:
+        exp_raw = match.group(1) if match.group(1) is not None else match.group(2)
+        return f"1e{_ascii_exp(exp_raw)}"
+
+    normalized = _SCI_BASE_RE.sub(_repl_base, text)
+    normalized = _SCI_POWER10_RE.sub(_repl_pow10, normalized)
+    return normalized
+
+
+def _parse_decimal_number(
+    token: str,
+    *,
+    thousands_sep: Optional[bool] = None,
+    decimal_separator: Optional[str] = None,
+) -> Optional[float]:
+    """Parse numeric token with thousands separators, sci notation, and decimal commas."""
+    if thousands_sep is None and decimal_separator == ",":
+        thousands_sep = False
+    s = _normalize_scientific_notation(token.strip()).replace(" ", "").replace("\u00a0", "")
     if not s:
         return None
     if "," in s and "." in s:
@@ -303,8 +360,9 @@ def parse_numeric_quantity(
     raw: Any,
     *,
     thousands_sep: Optional[bool] = None,
+    decimal_separator: Optional[str] = None,
 ) -> Tuple[Optional[ParsedQuantity], Optional[str]]:
-    """Parse a numeric quantity supporting decimal commas, ± std, ranges, and >/<."""
+    """Parse a numeric quantity (decimal commas, sci notation, %, ± std, ranges, >/<)."""
     if isinstance(raw, bool):
         return None, "boolean is not a numeric quantity"
     if isinstance(raw, (int, float)):
@@ -330,35 +388,77 @@ def parse_numeric_quantity(
     if not body:
         return None, f"missing numeric value after operator {relation!r}"
 
+    unit_suffix: Optional[str] = None
+    if body.endswith("%"):
+        unit_suffix = "%"
+        body = body[:-1].strip()
+        if not body:
+            return None, f"invalid numeric quantity {raw!r}"
+
+    body = _normalize_scientific_notation(body)
+
     # 1. Check ± standard deviation notation
     std_match = _STD_SPLIT_RE.match(body)
     if std_match:
-        mean_val = _parse_decimal_number(std_match.group(1), thousands_sep=thousands_sep)
-        std_val = _parse_decimal_number(std_match.group(2), thousands_sep=thousands_sep)
+        lhs = std_match.group(1).strip()
+        rhs = std_match.group(2).strip()
+        if unit_suffix == "%" and lhs.endswith("%"):
+            lhs = lhs[:-1].strip()
+        mean_val = _parse_decimal_number(
+            lhs, thousands_sep=thousands_sep, decimal_separator=decimal_separator
+        )
+        std_val = _parse_decimal_number(
+            rhs, thousands_sep=thousands_sep, decimal_separator=decimal_separator
+        )
         if mean_val is None or std_val is None or std_val < 0:
             return None, f"invalid ± quantity {raw!r}"
         return (
-            ParsedQuantity(relation=relation, kind="point", value=mean_val, std=std_val),
+            ParsedQuantity(
+                relation=relation,
+                kind="point",
+                value=mean_val,
+                std=std_val,
+                unit_suffix=unit_suffix,
+            ),
             None,
         )
 
     # 2. Check interval / range notation
-    range_match = _RANGE_SPLIT_RE.match(body) or _BRACKET_RANGE_RE.match(body)
+    if unit_suffix == "%" and not body.startswith("["):
+        range_body = re.sub(r"%\s*(?=(?:-|–|—|−|\.\.|to)\s*)", "", body)
+    else:
+        range_body = body
+    range_match = _RANGE_SPLIT_RE.match(range_body) or _BRACKET_RANGE_RE.match(range_body)
     if range_match:
-        low_val = _parse_decimal_number(range_match.group(1), thousands_sep=thousands_sep)
-        high_val = _parse_decimal_number(range_match.group(2), thousands_sep=thousands_sep)
+        low_val = _parse_decimal_number(
+            range_match.group(1), thousands_sep=thousands_sep, decimal_separator=decimal_separator
+        )
+        high_val = _parse_decimal_number(
+            range_match.group(2), thousands_sep=thousands_sep, decimal_separator=decimal_separator
+        )
         if low_val is None or high_val is None or low_val > high_val:
             return None, f"invalid numeric interval {raw!r}"
         return (
-            ParsedQuantity(relation=relation, kind="range", low=low_val, high=high_val),
+            ParsedQuantity(
+                relation=relation,
+                kind="range",
+                low=low_val,
+                high=high_val,
+                unit_suffix=unit_suffix,
+            ),
             None,
         )
 
     # 3. Single scalar number
-    num_val = _parse_decimal_number(body, thousands_sep=thousands_sep)
+    num_val = _parse_decimal_number(
+        body, thousands_sep=thousands_sep, decimal_separator=decimal_separator
+    )
     if num_val is None:
         return None, f"invalid numeric quantity {raw!r}"
-    return ParsedQuantity(relation=relation, kind="point", value=num_val), None
+    return (
+        ParsedQuantity(relation=relation, kind="point", value=num_val, unit_suffix=unit_suffix),
+        None,
+    )
 
 
 def validate_numeric_quantity(
@@ -371,10 +471,15 @@ def validate_numeric_quantity(
     min_value: Optional[float] = None,
     max_value: Optional[float] = None,
     thousands_sep: Optional[bool] = None,
+    decimal_separator: Optional[str] = None,
     **_: Any,
 ) -> FieldValidationResult:
     """Validate and optionally canonicalize a numeric quantity string."""
-    parsed, err = parse_numeric_quantity(value, thousands_sep=thousands_sep)
+    parsed, err = parse_numeric_quantity(
+        value,
+        thousands_sep=thousands_sep,
+        decimal_separator=decimal_separator,
+    )
     if parsed is None:
         return FieldValidationResult(valid=False, value=value, error=err)
 
@@ -414,13 +519,22 @@ def compare_numeric_quantity_values(
     abs_tol: float = 0.0,
     require_std_match: bool = True,
     thousands_sep: Optional[bool] = None,
+    decimal_separator: Optional[str] = None,
     **_: Any,
 ) -> Tuple[Optional[bool], Optional[str]]:
     """Compare two numeric quantities preserving inequality relations, ± std, and intervals."""
-    qa, err_a = parse_numeric_quantity(val_a, thousands_sep=thousands_sep)
-    qb, err_b = parse_numeric_quantity(val_b, thousands_sep=thousands_sep)
+    qa, err_a = parse_numeric_quantity(
+        val_a, thousands_sep=thousands_sep, decimal_separator=decimal_separator
+    )
+    qb, err_b = parse_numeric_quantity(
+        val_b, thousands_sep=thousands_sep, decimal_separator=decimal_separator
+    )
     if qa is None or qb is None or err_a is not None or err_b is not None:
-        # Non-standard expressions (e.g. "1.5 × 10⁻³", "50%", "10 (SD 2)") escalate to SemanticJudge.
+        # Non-standard expressions (e.g. "10 (SD 2)") escalate to SemanticJudge.
+        return None, None
+
+    if qa.unit_suffix != qb.unit_suffix:
+        # e.g. "50%" vs "0.5" or "50" depends on convention -> escalate to SemanticJudge.
         return None, None
 
     if qa.relation != qb.relation:
@@ -493,7 +607,7 @@ def _coerce_variable_value(val: Any) -> Any:
     if isinstance(val, str):
         parsed, err = parse_numeric_quantity(val)
         if err is None and parsed is not None and parsed.kind == "point" and parsed.relation == "=":
-            if parsed.std is None and parsed.value is not None:
+            if parsed.std is None and parsed.unit_suffix is None and parsed.value is not None:
                 return parsed.value
         return val.strip()
     return val

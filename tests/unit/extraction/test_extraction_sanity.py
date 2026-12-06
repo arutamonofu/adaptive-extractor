@@ -468,3 +468,96 @@ class TestDeclarativeFieldValidatorsInGraph:
             )
         assert exc_info2.value.failed_record_indices == [1, 3]
         assert exc_info2.value.partial_output is out_ctrl_and_script
+
+    def test_sanity_recurses_into_nested_subrecord_and_list_subrecord(self):
+        from ae.core.schema import FieldSpec, SchemaConfig, create_all_models
+
+        cfg = SchemaConfig(
+            name="nested_sanity_test",
+            fields={
+                "compound_id": FieldSpec(type=str, description="Compound ID"),
+                "primary": FieldSpec(
+                    type="SubRecord",
+                    description="Primary ligand",
+                    required=False,
+                    sub_fields={
+                        "ligand": FieldSpec(type=str, description="Ligand name"),
+                    },
+                ),
+                "ligands": FieldSpec(
+                    type="list[SubRecord]",
+                    description="Ligands list",
+                    required=False,
+                    sub_fields={
+                        "ligand": FieldSpec(type=str, description="Ligand name"),
+                    },
+                ),
+            },
+            compare_fields=["compound_id"],
+        )
+        rec_model, out_model = create_all_models(cfg)
+
+        # Grounded nested SubRecord passes
+        good = out_model(
+            records=[
+                rec_model(
+                    compound_id="1a",
+                    primary={"ligand": "EDTA"},
+                    ligands=[{"ligand": "H2O"}],
+                )
+            ]
+        )
+        assert (
+            validate_structured_output_sanity(
+                good,
+                document_text="Compound 1a with EDTA and H2O.",
+                output_model=out_model,
+            )
+            is good
+        )
+
+        # Control character inside nested SubRecord is caught
+        bad_ctrl = out_model(
+            records=[rec_model(compound_id="1a", primary={"ligand": "ED\x00TA"})]
+        )
+        with pytest.raises(StructuredOutputSanityError, match="corrupted character"):
+            validate_structured_output_sanity(
+                bad_ctrl,
+                document_text="Compound 1a with EDTA.",
+                output_model=out_model,
+            )
+
+        # Ungrounded script inside list[SubRecord] is caught
+        bad_script = out_model(
+            records=[rec_model(compound_id="1a", ligands=[{"ligand": "文明"}])]
+        )
+        with pytest.raises(StructuredOutputSanityError, match="ungrounded script"):
+            validate_structured_output_sanity(
+                bad_script,
+                document_text="Compound 1a with EDTA.",
+                output_model=out_model,
+            )
+
+    def test_sanity_checks_dict_keys_for_corruption_and_ungrounded_scripts(self):
+        from ae.core.schema import FieldSpec, SchemaConfig, create_all_models
+
+        cfg = SchemaConfig(
+            name="dict_key_sanity",
+            fields={"conds": FieldSpec(type="dict[str, str]", description="Conditions")},
+            compare_fields=["conds"],
+        )
+        _, out_model = create_all_models(cfg)
+
+        with pytest.raises(StructuredOutputSanityError, match="corrupted character"):
+            validate_structured_output_sanity(
+                {"records": [{"conds": {"key\ufffd": "ok"}}]},
+                document_text="English paper text.",
+                output_model=out_model,
+            )
+
+        with pytest.raises(StructuredOutputSanityError, match="ungrounded script"):
+            validate_structured_output_sanity(
+                {"records": [{"conds": {"键": "ok"}}]},
+                document_text="English paper text.",
+                output_model=out_model,
+            )

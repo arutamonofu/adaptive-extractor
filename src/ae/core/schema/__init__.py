@@ -8,12 +8,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .config import FieldSpec, RowConverterConfig, SchemaConfig, ExtractionBundle
+from .config import (
+    VISUAL_DOMAIN_PRESETS,
+    ExtractionBundle,
+    FieldSpec,
+    RowConverterConfig,
+    SchemaConfig,
+    VisualDomainProfileConfig,
+    resolve_visual_domain_profile,
+)
 from .dynamic_models import (
     create_all_models,
     create_experiment_model,
-    create_record_model,
     create_output_model,
+    create_record_model,
     create_row_converter,
     extract_field_validators,
     extract_schema_tools,
@@ -63,6 +71,9 @@ __all__ = [
     "FieldSpec",
     "RowConverterConfig",
     "ExtractionBundle",
+    "VisualDomainProfileConfig",
+    "VISUAL_DOMAIN_PRESETS",
+    "resolve_visual_domain_profile",
     # Dynamic model generation
     "create_record_model",
     "create_experiment_model",

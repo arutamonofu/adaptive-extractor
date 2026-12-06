@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
-import os
+import os  # noqa: F401 (re-exported for test monkeypatching)
 import re
 import shutil
-import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -15,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field, field_validator
 
+from ae.core.schema.domain_tools import opsin_runner
 from ae.core.schema.tools import RegisteredToolProvider
 
 _MARKUSH_DUMMY_RE = re.compile(r"\[\*:\d+\]|\[\d+\*\]")
@@ -507,7 +507,8 @@ class ResolveIupacBatchInput(BaseModel):
 
 
 _OPSIN_LOCK = threading.Lock()
-_OPSIN_TIMEOUT_S = 30.0
+_OPSIN_SEMAPHORE = threading.Semaphore(2)
+_OPSIN_TIMEOUT_S = opsin_runner.DEFAULT_OPSIN_TIMEOUT_S
 _IUPAC_CACHE: OrderedDict[str, str] = OrderedDict()
 _IUPAC_CACHE_MAX_SIZE = 4096
 _IUPAC_NEGATIVE_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -594,25 +595,7 @@ def is_iupac_applicable(doc_text: str) -> bool:
 
 def _ensure_java_in_path() -> Optional[str]:
     """Ensure a Java runtime is discoverable in PATH before importing/calling py2opsin."""
-    java_exe = shutil.which("java")
-    if java_exe:
-        return java_exe
-
-    candidates = [
-        Path.home() / ".local" / "bin" / "java",
-        Path.home() / ".local" / "opt" / "temurin-jre" / "bin" / "java",
-    ]
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            bin_dir = str(candidate.parent)
-            cur_path = os.environ.get("PATH", "")
-            path_parts = cur_path.split(os.pathsep) if cur_path else []
-            if bin_dir not in path_parts:
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
-            java_exe = shutil.which("java")
-            if java_exe:
-                return java_exe
-    return None
+    return opsin_runner.ensure_java_in_path(which_fn=shutil.which, home_fn=Path.home)
 
 
 def _invoke_py2opsin_with_timeout(
@@ -622,26 +605,28 @@ def _invoke_py2opsin_with_timeout(
     timeout_s: float,
 ) -> Any:
     """Run py2opsin in a daemon thread with timeout so a hung JVM never deadlocks callers."""
-    result_box: Dict[str, Any] = {}
-    exc_box: List[BaseException] = []
+    return opsin_runner.invoke_py2opsin_with_timeout(
+        py2opsin_fn,
+        uncached_names,
+        tmp_fpath=tmp_fpath,
+        timeout_s=timeout_s,
+    )
 
-    def _worker() -> None:
-        try:
-            try:
-                result_box["value"] = py2opsin_fn(uncached_names, tmp_fpath=tmp_fpath)
-            except TypeError:
-                result_box["value"] = py2opsin_fn(uncached_names)
-        except BaseException as exc:  # noqa: BLE001
-            exc_box.append(exc)
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout=max(0.01, float(timeout_s)))
-    if t.is_alive():
-        raise TimeoutError(f"OPSIN conversion timed out after {timeout_s:.1f}s")
-    if exc_box:
-        raise exc_box[0]
-    return result_box.get("value")
+def _canonicalize_opsin_smiles(smi: str) -> Tuple[Optional[str], Optional[str]]:
+    """Validate and canonicalize an OPSIN SMILES string with RDKit when available."""
+    try:
+        from rdkit import Chem, rdBase
+
+        rdBase.DisableLog("rdApp.error")
+        rdBase.DisableLog("rdApp.warning")
+    except ImportError:
+        return smi, None
+
+    mol = Chem.MolFromSmiles(smi)
+    if mol is None:
+        return None, f"Invalid SMILES from OPSIN: {smi!r}"
+    return str(Chem.MolToSmiles(mol, isomericSmiles=True)), None
 
 
 def resolve_iupac_batch(
@@ -675,145 +660,46 @@ def resolve_iupac_batch(
         return {"resolved": [], "errors": [{"iupac_name": "", "error": "No IUPAC names provided."}]}
 
     name_to_key = {name: _normalize_iupac_cache_key(name) for _, name in entries}
-
-    with _OPSIN_LOCK:
-        cached_map: Dict[str, str] = {}
-        cached_err_map: Dict[str, str] = {}
-        for key in name_to_key.values():
-            if key in _IUPAC_CACHE and key not in cached_map:
-                _IUPAC_CACHE.move_to_end(key)
-                cached_map[key] = _IUPAC_CACHE[key]
-            elif key in _IUPAC_NEGATIVE_CACHE and key not in cached_err_map:
-                _IUPAC_NEGATIVE_CACHE.move_to_end(key)
-                cached_err_map[key] = _IUPAC_NEGATIVE_CACHE[key]
-
-    uncached_names: List[str] = []
-    seen_uncached: set[str] = set()
-    for _, name in entries:
-        key = name_to_key[name]
-        if key not in cached_map and key not in cached_err_map and key not in seen_uncached:
-            seen_uncached.add(key)
-            uncached_names.append(key)
-
-    fresh_resolved: Dict[str, str] = {}
-    fresh_parse_errors: Dict[str, str] = {}
-    fresh_io_errors: Dict[str, str] = {}
+    keys_and_names = [(key, key) for key in dict.fromkeys(name_to_key.values())]
     effective_timeout = _OPSIN_TIMEOUT_S if timeout_s is None else float(timeout_s)
 
-    if uncached_names:
-        if not _ensure_java_in_path():
-            for name in uncached_names:
-                fresh_io_errors[name] = (
-                    "Java runtime ('java') not found in PATH; py2opsin requires Java."
-                )
-        else:
-            py2opsin_fn: Any = None
-            try:
-                from py2opsin import py2opsin as py2opsin_fn
-            except ImportError as exc:
-                for name in uncached_names:
-                    fresh_io_errors[name] = f"py2opsin is required for IUPAC resolution: {exc}"
-
-            if py2opsin_fn is not None:
-                raw_results: Any = None
-                io_error_msg: Optional[str] = None
-                with _OPSIN_LOCK:
-                    tmp_fpath: Optional[str] = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="w+",
-                            suffix=".txt",
-                            prefix="ae_py2opsin_",
-                            delete=False,
-                            encoding="utf-8",
-                        ) as tmp_file:
-                            tmp_fpath = tmp_file.name
-                        raw_results = _invoke_py2opsin_with_timeout(
-                            py2opsin_fn,
-                            uncached_names,
-                            tmp_fpath,
-                            effective_timeout,
-                        )
-                    except Exception as exc:
-                        io_error_msg = f"OPSIN conversion failed: {exc}"
-                    finally:
-                        if tmp_fpath is not None:
-                            try:
-                                Path(tmp_fpath).unlink(missing_ok=True)
-                            except Exception:
-                                pass
-
-                if io_error_msg is not None:
-                    for name in uncached_names:
-                        fresh_io_errors[name] = io_error_msg
-                elif isinstance(raw_results, bool) or not isinstance(
-                    raw_results, (str, list, tuple)
-                ):
-                    for name in uncached_names:
-                        fresh_io_errors[name] = "OPSIN conversion failed: subprocess/I/O error"
-                else:
-                    if isinstance(raw_results, str):
-                        raw_list: List[Optional[str]] = [raw_results]
-                    else:
-                        raw_list = list(raw_results)
-
-                    try:
-                        from rdkit import Chem, rdBase
-
-                        rdBase.DisableLog("rdApp.error")
-                        rdBase.DisableLog("rdApp.warning")
-                    except ImportError:
-                        Chem = None  # type: ignore[assignment]
-
-                    for idx, name in enumerate(uncached_names):
-                        raw_smi = raw_list[idx] if idx < len(raw_list) else None
-                        smi = str(raw_smi).strip() if raw_smi else ""
-                        if not smi:
-                            fresh_parse_errors[name] = "OPSIN could not parse IUPAC name"
-                            continue
-                        if Chem is not None:
-                            mol = Chem.MolFromSmiles(smi)
-                            if mol is None:
-                                fresh_parse_errors[name] = f"Invalid SMILES from OPSIN: {smi!r}"
-                                continue
-                            smi = Chem.MolToSmiles(mol, isomericSmiles=True)
-                        fresh_resolved[name] = smi
-
-                    if fresh_resolved or fresh_parse_errors:
-                        with _OPSIN_LOCK:
-                            for key, smi in fresh_resolved.items():
-                                _IUPAC_NEGATIVE_CACHE.pop(key, None)
-                                if key in _IUPAC_CACHE:
-                                    _IUPAC_CACHE.move_to_end(key)
-                                _IUPAC_CACHE[key] = smi
-                                while len(_IUPAC_CACHE) > _IUPAC_CACHE_MAX_SIZE:
-                                    _IUPAC_CACHE.popitem(last=False)
-                            for key, err_msg in fresh_parse_errors.items():
-                                if key in _IUPAC_NEGATIVE_CACHE:
-                                    _IUPAC_NEGATIVE_CACHE.move_to_end(key)
-                                _IUPAC_NEGATIVE_CACHE[key] = err_msg
-                                while len(_IUPAC_NEGATIVE_CACHE) > _IUPAC_NEGATIVE_CACHE_MAX_SIZE:
-                                    _IUPAC_NEGATIVE_CACHE.popitem(last=False)
+    batch_res = opsin_runner.resolve_names_via_py2opsin(
+        keys_and_names,
+        cache=_IUPAC_CACHE,
+        cache_lock=_OPSIN_LOCK,
+        max_cache_size=_IUPAC_CACHE_MAX_SIZE,
+        negative_cache=_IUPAC_NEGATIVE_CACHE,
+        max_negative_cache_size=_IUPAC_NEGATIVE_CACHE_MAX_SIZE,
+        cache_none_on_miss=False,
+        timeout_s=effective_timeout,
+        semaphore=_OPSIN_SEMAPHORE,
+        which_fn=shutil.which,
+        home_fn=Path.home,
+        tmp_prefix="ae_py2opsin_",
+        postprocess_smiles=_canonicalize_opsin_smiles,
+        ensure_java_fn=_ensure_java_in_path,
+        invoke_fn=_invoke_py2opsin_with_timeout,
+    )
 
     resolved: List[Dict[str, str]] = []
     errors: List[Dict[str, str]] = []
     for cid, name in entries:
         key = name_to_key[name]
-        if key in cached_map:
-            entry_out: Dict[str, str] = {"iupac_name": name, "smiles": cached_map[key]}
+        if key in batch_res.cached_hits:
+            entry_out: Dict[str, str] = {"iupac_name": name, "smiles": batch_res.cached_hits[key]}
             if cid is not None:
                 entry_out["compound_id"] = cid
             resolved.append(entry_out)
-        elif key in fresh_resolved:
-            entry_out = {"iupac_name": name, "smiles": fresh_resolved[key]}
+        elif key in batch_res.fresh_results:
+            entry_out = {"iupac_name": name, "smiles": batch_res.fresh_results[key]}
             if cid is not None:
                 entry_out["compound_id"] = cid
             resolved.append(entry_out)
         else:
             err_text = (
-                cached_err_map.get(key)
-                or fresh_parse_errors.get(key)
-                or fresh_io_errors.get(key)
+                batch_res.cached_errors.get(key)
+                or batch_res.parse_errors.get(key)
+                or batch_res.io_errors.get(key)
                 or "OPSIN could not parse IUPAC name"
             )
             err_out: Dict[str, str] = {"iupac_name": name, "error": err_text}

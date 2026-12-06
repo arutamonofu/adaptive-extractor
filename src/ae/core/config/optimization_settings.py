@@ -276,6 +276,24 @@ class MoleculeValidationConfig(BaseModel):
         ge=0,
         description="Maximum self-correction retries when RDKit or oracle validation fails",
     )
+    enable_chembl_checks: bool = Field(
+        default=True,
+        description="Run ChEMBL structure pipeline checks in OCSR oracle",
+    )
+    chembl_severity_threshold: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Minimum ChEMBL penalty severity treated as validation failure",
+    )
+    chembl_exempt_macrocycles: bool = Field(
+        default=False,
+        description="Exempt macrocyclic ring-closure or crossed-bond ChEMBL warnings",
+    )
+    chembl_exempt_carbenes: bool = Field(
+        default=False,
+        description="Exempt carbene or metallocarbene valence ChEMBL warnings",
+    )
 
 
 # Alias for backward compatibility
@@ -590,6 +608,24 @@ class IngestionConfig(BaseModel):
                             )
                             if isinstance(molecules_raw, dict)
                             else getattr(molecules_raw, "max_retries", 1),
+                            "enable_chembl_checks": molecules_raw.get("enable_chembl_checks", True)
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "enable_chembl_checks", True),
+                            "chembl_severity_threshold": molecules_raw.get(
+                                "chembl_severity_threshold", 5
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "chembl_severity_threshold", 5),
+                            "chembl_exempt_macrocycles": molecules_raw.get(
+                                "chembl_exempt_macrocycles", False
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "chembl_exempt_macrocycles", False),
+                            "chembl_exempt_carbenes": molecules_raw.get(
+                                "chembl_exempt_carbenes", False
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "chembl_exempt_carbenes", False),
                         },
                     },
                 },
@@ -757,6 +793,14 @@ class ExtractionExecutionConfig(BaseModel):
         default="low",
         description="Thinking level override for agent tool-routing node (null uses model default)",
     )
+    agent_llm: Optional[ConfigurableModelSpec] = Field(
+        default=None,
+        description="Optional LLM config for agent tool-routing node",
+    )
+    repair_llm: Optional[ConfigurableModelSpec] = Field(
+        default=None,
+        description="Optional LLM config for local record repair",
+    )
 
 
 class ExtractionConfig(BaseModel):
@@ -864,6 +908,22 @@ class ExtractionConfig(BaseModel):
     def agent_thinking_level(self, value: Optional[Literal["minimal", "low", "medium", "high"]]) -> None:
         self.execution.agent_thinking_level = value
 
+    @property
+    def agent_llm(self) -> Optional[ConfigurableModelSpec]:
+        return self.execution.agent_llm
+
+    @agent_llm.setter
+    def agent_llm(self, value: Optional[ConfigurableModelSpec]) -> None:
+        self.execution.agent_llm = value
+
+    @property
+    def repair_llm(self) -> Optional[ConfigurableModelSpec]:
+        return self.execution.repair_llm
+
+    @repair_llm.setter
+    def repair_llm(self, value: Optional[ConfigurableModelSpec]) -> None:
+        self.execution.repair_llm = value
+
     def get_llm_config(self) -> LLMInstanceConfig:
         return self.model.to_instance_config(
             api_client=self.api_client,
@@ -897,6 +957,17 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     f1_threshold: float = Field(
         default=0.85, ge=0.0, le=1.0, description="F1 threshold for early stopping"
     )
+    min_train_docs: int = Field(
+        default=6,
+        ge=1,
+        description="Minimum active training documents required before early stopping",
+    )
+    strict_f1_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Minimum strict validation F1 required before early stopping",
+    )
     initial_docs: int = Field(
         default=2, ge=1, description="Number of documents processed in the first iteration"
     )
@@ -905,6 +976,9 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     )
     row_batch_size: int = Field(
         default=5, ge=1, description="Number of GT rows grouped per column analysis LLM call"
+    )
+    column_batch_size: int = Field(
+        default=10, ge=1, description="Number of schema columns grouped per LLM analysis call"
     )
     max_rows_per_doc: int = Field(
         default=20,
@@ -948,6 +1022,12 @@ class SemanticOptimizationExecutionConfig(BaseModel):
         ge=0.0,
         le=1.0,
         description="Zero-Delta Fast-Forward F1 threshold to skip reasoning analysis when discrepancies are absent/negligible",
+    )
+    residual_min_col_f1: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Minimum per-column F1 required for Zero-Delta Fast-Forward",
     )
     residual_max_examples_per_sig: int = Field(
         default=3,
@@ -1023,11 +1103,12 @@ class SemanticOptimizationConfig(BaseModel):
 
         if "execution" not in data and any(
             k in data for k in [
-                "use_split", "val_split", "f1_threshold", "initial_docs", "step_size",
-                "row_batch_size", "max_rows_per_doc", "harmonize_prompt", "infer_schema_constraints",
+                "use_split", "val_split", "f1_threshold", "min_train_docs", "strict_f1_threshold",
+                "initial_docs", "step_size", "row_batch_size", "column_batch_size",
+                "max_rows_per_doc", "harmonize_prompt", "infer_schema_constraints",
                 "min_enum_doc_support", "pareto_regression_threshold",
                 "enable_semantic_judge", "residual_enabled", "residual_fallback_threshold",
-                "residual_skip_f1", "residual_max_examples_per_sig",
+                "residual_skip_f1", "residual_min_col_f1", "residual_max_examples_per_sig",
                 "residual_max_fn_rows", "residual_max_fp_rows", "max_tool_iterations",
                 "artifacts_dir", "resume", "interactive", "corrected_gt_file",
                 "save_llm_history", "enable_cache", "use_cache",
@@ -1038,9 +1119,12 @@ class SemanticOptimizationConfig(BaseModel):
                 "use_split": data.get("use_split", "train"),
                 "val_split": data.get("val_split", "val"),
                 "f1_threshold": data.get("f1_threshold", 0.85),
+                "min_train_docs": data.get("min_train_docs", 6),
+                "strict_f1_threshold": data.get("strict_f1_threshold", 0.90),
                 "initial_docs": data.get("initial_docs", 2),
                 "step_size": data.get("step_size", 2),
                 "row_batch_size": data.get("row_batch_size", 5),
+                "column_batch_size": data.get("column_batch_size", 10),
                 "max_rows_per_doc": data.get("max_rows_per_doc", 20),
                 "harmonize_prompt": data.get("harmonize_prompt", True),
                 "infer_schema_constraints": data.get("infer_schema_constraints", True),
@@ -1050,6 +1134,7 @@ class SemanticOptimizationConfig(BaseModel):
                 "residual_enabled": data.get("residual_enabled", True),
                 "residual_fallback_threshold": data.get("residual_fallback_threshold", 0.35),
                 "residual_skip_f1": data.get("residual_skip_f1", 0.98),
+                "residual_min_col_f1": data.get("residual_min_col_f1", 0.90),
                 "residual_max_examples_per_sig": data.get("residual_max_examples_per_sig", 3),
                 "residual_max_fn_rows": data.get("residual_max_fn_rows", 8),
                 "residual_max_fp_rows": data.get("residual_max_fp_rows", 10),
@@ -1081,6 +1166,14 @@ class SemanticOptimizationConfig(BaseModel):
         return self.execution.f1_threshold
 
     @property
+    def min_train_docs(self) -> int:
+        return self.execution.min_train_docs
+
+    @property
+    def strict_f1_threshold(self) -> float:
+        return self.execution.strict_f1_threshold
+
+    @property
     def initial_docs(self) -> int:
         return self.execution.initial_docs
 
@@ -1091,6 +1184,10 @@ class SemanticOptimizationConfig(BaseModel):
     @property
     def row_batch_size(self) -> int:
         return self.execution.row_batch_size
+
+    @property
+    def column_batch_size(self) -> int:
+        return self.execution.column_batch_size
 
     @property
     def max_rows_per_doc(self) -> int:
@@ -1127,6 +1224,10 @@ class SemanticOptimizationConfig(BaseModel):
     @property
     def residual_skip_f1(self) -> float:
         return self.execution.residual_skip_f1
+
+    @property
+    def residual_min_col_f1(self) -> float:
+        return self.execution.residual_min_col_f1
 
     @property
     def residual_max_examples_per_sig(self) -> int:
@@ -1183,6 +1284,7 @@ class SemanticOptimizationConfig(BaseModel):
         if self.tier_4a_model is None:
             return None
         import os
+
         from pydantic import SecretStr
 
         spec = self.tier_4a_model.model_copy(deep=True)

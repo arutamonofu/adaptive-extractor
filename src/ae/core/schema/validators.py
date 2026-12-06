@@ -293,6 +293,9 @@ def _resolve_dotted_callable(callable_path: str) -> ValidatorCallable:
 # Optional domain-specific validators loaded lazily only when referenced by a schema.
 _LAZY_BUILTIN_PROVIDERS: Dict[str, str] = {
     "smiles": "ae.core.schema.domain_validators.chemistry:validate_smiles",
+    "inchi": "ae.core.schema.domain_validators.chemistry:validate_inchi",
+    "inchikey": "ae.core.schema.domain_validators.chemistry:validate_inchikey",
+    "inchi_key": "ae.core.schema.domain_validators.chemistry:validate_inchikey",
     "unit": "ae.core.schema.quantity_validators:validate_unit",
     "numeric_quantity": "ae.core.schema.quantity_validators:validate_numeric_quantity",
     "compute_validators": "ae.core.schema.quantity_validators:validate_compute_expression",
