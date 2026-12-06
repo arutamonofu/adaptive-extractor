@@ -21,6 +21,7 @@ from ae.ingestion.parsers.gemini.client import (
     BatchRequestSpec,
     GeminiClient,
 )
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import PlaceholderItem
 from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
     detect_parse_text_silent_error,
@@ -403,6 +404,7 @@ def assemble_parse_text_chunks(
     artifacts: ArtifactManager,
     *,
     save_artifacts: bool = True,
+    config: Any = None,
 ) -> tuple[str, list[PlaceholderItem]]:
     """Assemble chronological chunk outputs into text.md and placeholders.json."""
     id_counts: dict[str, int] = {}
@@ -461,6 +463,7 @@ def assemble_parse_text_chunks(
             artifacts.placeholders_json_path,
             [p.model_dump() for p in all_placeholders],
         )
+        artifacts.write_stage_meta("parse_text", build_stage_fingerprint("parse_text", config))
     return clean_md, all_placeholders
 
 
@@ -785,6 +788,7 @@ def run_chunked_parse_text(
         chunk_results,
         artifacts,
         save_artifacts=not unresolved_visual_errors,
+        config=config,
     )
     logger.info(
         f"Stage 1 [parse_text]: Finished chunked text parsing. "
@@ -801,6 +805,9 @@ def build_parse_text_batch_specs(
     chunk_pages: int = CHUNK_PAGES,
 ) -> tuple[list[tuple[int, int, Path]], list[BatchRequestSpec], Path]:
     """Prepare BatchRequestSpec objects for all uncached pages of a document."""
+    stage_fp = build_stage_fingerprint("parse_text", config)
+    if not artifacts.has_valid_stage_meta("parse_text", stage_fp):
+        artifacts.invalidate_from_stage("parse_text")
     stage_cfg = config.gemini.get_stage_config("parse_text")
     temp_dir = artifacts.artifact_dir / "tmp_chunks"
     static_system_prompt = _read_prompt_template()
@@ -860,6 +867,10 @@ def run_parse_text(
     pdf_path: Optional[Path] = None,
 ) -> tuple[str, list[PlaceholderItem]]:
     """Execute Stage 1: parse full text to Markdown and extract placeholders."""
+    stage_fp = build_stage_fingerprint("parse_text", config)
+    if not artifacts.has_valid_stage_meta("parse_text", stage_fp):
+        artifacts.invalidate_from_stage("parse_text")
+
     if artifacts.has_parse_text_artifact():
         logger.info(f"Stage 1 [parse_text]: Reusing cached artifacts for '{artifacts.doc_name}'")
         text_md = artifacts.load_text(artifacts.text_md_path)
@@ -917,6 +928,7 @@ def run_parse_text(
         artifacts.placeholders_json_path,
         [p.model_dump() for p in placeholders],
     )
+    artifacts.write_stage_meta("parse_text", stage_fp)
     logger.info(
         f"Stage 1 [parse_text]: Finished. Found {len(placeholders)} visual placeholders.",
     )

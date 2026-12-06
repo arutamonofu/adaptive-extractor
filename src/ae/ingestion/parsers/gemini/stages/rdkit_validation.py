@@ -15,6 +15,7 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     OracleFinding,
     _finding_expected_formulas,
     _is_markush_smiles,
+    _parse_oracle_mol,
     check_chembl_structure,
     check_chembl_structure_detailed,
     formulas_compatible,
@@ -112,7 +113,11 @@ def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
     )
 
 
-def validate_and_canonicalize(smiles: str) -> tuple[bool, str, Optional[str]]:
+def validate_and_canonicalize(
+    smiles: str,
+    *,
+    allow_coordination_complexes: bool = False,
+) -> tuple[bool, str, Optional[str]]:
     """Validate SMILES string using RDKit and return canonicalized representation.
 
     Returns:
@@ -129,7 +134,10 @@ def validate_and_canonicalize(smiles: str) -> tuple[bool, str, Optional[str]]:
         rdBase.DisableLog("rdApp.error")
         rdBase.DisableLog("rdApp.warning")
 
-        mol = Chem.MolFromSmiles(clean_smiles)
+        mol = _parse_oracle_mol(
+            clean_smiles,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
         if mol is None:
             return False, clean_smiles, f"RDKit Chem.MolFromSmiles failed to parse: {clean_smiles}"
 
@@ -206,6 +214,125 @@ def _resolve_molecule_stage_cfg(config: Any) -> Any:
     return None
 
 
+def _resolve_mol_validation_cfg(config: Any) -> Any:
+    """Resolve MoleculeValidationConfig from GeminiConfig / SchemaConfig / StageConfig."""
+    if config is None:
+        return None
+    gemini_cfg = getattr(config, "gemini", None)
+    mol_cfg = getattr(gemini_cfg, "molecules", None) if gemini_cfg is not None else None
+    if mol_cfg is not None:
+        return mol_cfg
+    direct_mol = getattr(config, "molecules", None)
+    if direct_mol is not None:
+        return direct_mol
+    stage_cfg = _resolve_molecule_stage_cfg(config)
+    return getattr(stage_cfg, "validation", None) if stage_cfg is not None else None
+
+
+def _call_chembl_detailed(
+    mol: Any,
+    *,
+    severity_threshold: int,
+    exempt_macrocycles: bool,
+    exempt_carbenes: bool,
+) -> list[tuple[int, str]]:
+    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+        return check_chembl_structure_detailed(mol)
+    try:
+        return check_chembl_structure_detailed(
+            mol,
+            severity_threshold=severity_threshold,
+            exempt_macrocycles=exempt_macrocycles,
+            exempt_carbenes=exempt_carbenes,
+        )
+    except TypeError:
+        return check_chembl_structure_detailed(mol)
+
+
+def _call_chembl_simple(
+    mol: Any,
+    *,
+    severity_threshold: int,
+    exempt_macrocycles: bool,
+    exempt_carbenes: bool,
+) -> list[str]:
+    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+        return check_chembl_structure(mol)
+    try:
+        return check_chembl_structure(
+            mol,
+            severity_threshold=severity_threshold,
+            exempt_macrocycles=exempt_macrocycles,
+            exempt_carbenes=exempt_carbenes,
+        )
+    except TypeError:
+        return check_chembl_structure(mol)
+
+
+def _call_verify_oracle(
+    entities: list[Any],
+    *,
+    context: str,
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+) -> list[OracleFinding]:
+    if (
+        enable_chembl
+        and chembl_severity_threshold == 5
+        and not chembl_exempt_macrocycles
+        and not chembl_exempt_carbenes
+        and not allow_coordination_complexes
+    ):
+        return verify_entities_with_oracle(entities, context=context)
+    try:
+        return verify_entities_with_oracle(
+            entities,
+            context=context,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+    except TypeError:
+        return verify_entities_with_oracle(entities, context=context)
+
+
+def _call_reverify_oracle(
+    ent: Any,
+    finding: OracleFinding,
+    *,
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+) -> OracleFinding:
+    if (
+        enable_chembl
+        and chembl_severity_threshold == 5
+        and not chembl_exempt_macrocycles
+        and not chembl_exempt_carbenes
+        and not allow_coordination_complexes
+    ):
+        return reverify_entity_with_finding(ent, finding)
+    try:
+        return reverify_entity_with_finding(
+            ent,
+            finding,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+    except TypeError:
+        return reverify_entity_with_finding(ent, finding)
+
+
 def validate_and_correct_entities(
     entities: list[ChemicalEntity],
     crop_paths: list[Any],
@@ -215,15 +342,38 @@ def validate_and_correct_entities(
     max_attempts: Optional[int] = None,
     stage_name: str = "rdkit_correction",
     context: str = "",
+    visual_domain_profile: Any = None,
 ) -> tuple[list[ChemicalEntity], dict[str, str]]:
     """Validate entities via RDKit with iterative self-correction retries.
 
     Returns:
         (updated_entities, smiles_replacements_map)
     """
-    mol_cfg = getattr(config.gemini, "molecules", None) if config and hasattr(config, "gemini") else None
+    mol_cfg = _resolve_mol_validation_cfg(config)
+    profile = (
+        visual_domain_profile
+        if visual_domain_profile is not None
+        else getattr(config, "visual_domain_profile", None)
+    )
     should_validate = getattr(mol_cfg, "validate_rdkit", True) if mol_cfg else True
     enable_oracle = getattr(mol_cfg, "enable_ocsr_oracle", True) if mol_cfg else True
+    enable_chembl = bool(getattr(mol_cfg, "enable_chembl_checks", True)) if mol_cfg else True
+    chembl_severity_threshold = (
+        int(getattr(mol_cfg, "chembl_severity_threshold", 5)) if mol_cfg else 5
+    )
+    chembl_exempt_macrocycles = (
+        bool(getattr(mol_cfg, "chembl_exempt_macrocycles", False)) if mol_cfg else False
+    )
+    chembl_exempt_carbenes = (
+        bool(getattr(mol_cfg, "chembl_exempt_carbenes", False)) if mol_cfg else False
+    )
+    allow_coordination_complexes = (
+        bool(getattr(profile, "allow_coordination_complexes", False)) if profile else False
+    )
+    if profile is not None and not getattr(profile, "enable_rdkit", True):
+        return entities, {}
+    if profile is not None and not getattr(profile, "enable_ocsr", True):
+        enable_oracle = False
     if max_attempts is not None:
         max_retries = max_attempts
     elif mol_cfg is not None:
@@ -273,7 +423,12 @@ def validate_and_correct_entities(
     # Initial RDKit validation pass
     for ent in entities:
         orig = ent.smiles
-        valid, can, err = validate_and_canonicalize(orig)
+        if allow_coordination_complexes:
+            valid, can, err = validate_and_canonicalize(
+                orig, allow_coordination_complexes=True
+            )
+        else:
+            valid, can, err = validate_and_canonicalize(orig)
         if valid:
             ent.smiles = can
             ent.smiles_valid = True
@@ -287,7 +442,15 @@ def validate_and_correct_entities(
     # Initial deterministic OCSR oracle check (ChEMBL, Formula/HRMS, py2opsin IUPAC/substituents)
     findings: Optional[list[OracleFinding]] = None
     if enable_oracle:
-        findings = verify_entities_with_oracle(entities, context=context)
+        findings = _call_verify_oracle(
+            entities,
+            context=context,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
         if len(findings) != len(entities):
             findings = None
 
@@ -442,14 +605,28 @@ def validate_and_correct_entities(
                             finding.reasons
                             and all(r.startswith("ChEMBL structure issue:") for r in finding.reasons)
                         )
-                        if is_chembl_only:
-                            from rdkit import Chem
-
-                            old_mol = Chem.MolFromSmiles(old_smiles)
-                            new_mol = Chem.MolFromSmiles(can)
+                        if is_chembl_only and enable_chembl:
+                            old_mol = _parse_oracle_mol(
+                                old_smiles,
+                                allow_coordination_complexes=allow_coordination_complexes,
+                            )
+                            new_mol = _parse_oracle_mol(
+                                can,
+                                allow_coordination_complexes=allow_coordination_complexes,
+                            )
                             if old_mol is not None and new_mol is not None:
-                                old_issues = check_chembl_structure_detailed(old_mol)
-                                new_issues = check_chembl_structure_detailed(new_mol)
+                                old_issues = _call_chembl_detailed(
+                                    old_mol,
+                                    severity_threshold=chembl_severity_threshold,
+                                    exempt_macrocycles=chembl_exempt_macrocycles,
+                                    exempt_carbenes=chembl_exempt_carbenes,
+                                )
+                                new_issues = _call_chembl_detailed(
+                                    new_mol,
+                                    severity_threshold=chembl_severity_threshold,
+                                    exempt_macrocycles=chembl_exempt_macrocycles,
+                                    exempt_carbenes=chembl_exempt_carbenes,
+                                )
                                 old_max = max((sev for sev, _ in old_issues), default=0)
                                 new_max = max((sev for sev, _ in new_issues), default=0)
                                 if len(new_issues) > len(old_issues) or new_max > old_max:
@@ -527,14 +704,38 @@ def validate_and_correct_entities(
                                 )
                                 for i in range(len(entities))
                             ]
-                            fresh_findings = verify_entities_with_oracle(probe_entities, context=context)
+                            fresh_findings = _call_verify_oracle(
+                                probe_entities,
+                                context=context,
+                                enable_chembl=enable_chembl,
+                                chembl_severity_threshold=chembl_severity_threshold,
+                                chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                                chembl_exempt_carbenes=chembl_exempt_carbenes,
+                                allow_coordination_complexes=allow_coordination_complexes,
+                            )
                             if len(fresh_findings) == len(entities):
                                 for idx in sorted(markush_to_concrete_indices):
                                     findings[idx] = fresh_findings[idx]
                         for idx in sorted(changed_indices - markush_to_concrete_indices):
-                            findings[idx] = reverify_entity_with_finding(entities[idx], findings[idx])
+                            findings[idx] = _call_reverify_oracle(
+                                entities[idx],
+                                findings[idx],
+                                enable_chembl=enable_chembl,
+                                chembl_severity_threshold=chembl_severity_threshold,
+                                chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                                chembl_exempt_carbenes=chembl_exempt_carbenes,
+                                allow_coordination_complexes=allow_coordination_complexes,
+                            )
                     else:
-                        findings = verify_entities_with_oracle(entities, context=context)
+                        findings = _call_verify_oracle(
+                            entities,
+                            context=context,
+                            enable_chembl=enable_chembl,
+                            chembl_severity_threshold=chembl_severity_threshold,
+                            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                            chembl_exempt_carbenes=chembl_exempt_carbenes,
+                            allow_coordination_complexes=allow_coordination_complexes,
+                        )
                         if len(findings) != len(entities):
                             findings = None
                 for idx in flagged_improvements:
@@ -574,11 +775,21 @@ def validate_and_correct_entities(
                 continue
             if _candidate_violations(can, f):
                 continue
-            from rdkit import Chem
             from rdkit.Chem import rdMolDescriptors
 
-            can_mol = Chem.MolFromSmiles(can)
-            if can_mol is None or check_chembl_structure(can_mol):
+            can_mol = _parse_oracle_mol(
+                can,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            if can_mol is None or (
+                enable_chembl
+                and _call_chembl_simple(
+                    can_mol,
+                    severity_threshold=chembl_severity_threshold,
+                    exempt_macrocycles=chembl_exempt_macrocycles,
+                    exempt_carbenes=chembl_exempt_carbenes,
+                )
+            ):
                 continue
             candidate_formulas = _finding_expected_formulas(f)
             if candidate_formulas:
@@ -595,7 +806,15 @@ def validate_and_correct_entities(
             override_notes[idx] = ["overridden from prose IUPAC heading (stereo may be lost)"]
         if override_notes:
             for idx in sorted(override_notes):
-                findings[idx] = reverify_entity_with_finding(entities[idx], findings[idx])
+                findings[idx] = _call_reverify_oracle(
+                    entities[idx],
+                    findings[idx],
+                    enable_chembl=enable_chembl,
+                    chembl_severity_threshold=chembl_severity_threshold,
+                    chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                    chembl_exempt_carbenes=chembl_exempt_carbenes,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
             _reappend_notes(entities, override_notes)
         if skipped_override_notes:
             _reappend_notes(entities, skipped_override_notes)

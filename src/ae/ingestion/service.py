@@ -16,6 +16,11 @@ import pymupdf as fitz
 from ae.core.config.settings import IngestionConfig
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.profile_utils import (
+    build_stage_fingerprint,
+    resolve_default_visual_type,
+    resolve_ingestion_profile,
+)
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
     ChemicalEntity,
@@ -35,11 +40,6 @@ from ae.ingestion.parsers.gemini.stages.context import (
     extract_element_callout_context,
     extract_element_template_context,
     extract_local_text_context,
-)
-from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
-    _is_markush_smiles,
-    build_markush_core_smarts,
-    same_connectivity,
 )
 from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     compose_parse_prompt,
@@ -118,6 +118,8 @@ def _entity_structural_signature(ent: Any) -> Optional[tuple[Any, ...]]:
     """Compute canonical structural signature for concrete or Markush ChemicalEntity."""
     from rdkit import Chem
 
+    from ae.ingestion.parsers.gemini.stages.ocsr_oracle import _is_markush_smiles
+
     smiles = getattr(ent, "smiles", "")
     smiles_valid = getattr(ent, "smiles_valid", True)
     if not smiles or not smiles_valid:
@@ -166,6 +168,11 @@ def _entity_structural_signature(ent: Any) -> Optional[tuple[Any, ...]]:
 
 def _signatures_compatible(sig_a: tuple[Any, ...], sig_b: tuple[Any, ...]) -> bool:
     """Compare two entity structural signatures for cross-visual consistency."""
+    from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
+        build_markush_core_smarts,
+        same_connectivity,
+    )
+
     kind_a, kind_b = sig_a[0], sig_b[0]
     if kind_a == "concrete" and kind_b == "concrete":
         if sig_a[1] and sig_b[1]:
@@ -284,8 +291,12 @@ class VisualParsingService:
         pdf_dir: Optional[Union[str, Path]] = None,
         ingestion_dir: Optional[Union[str, Path]] = None,
         parse_visuals_subdir: Optional[str] = None,
+        visual_domain_profile: Any = None,
     ) -> None:
         self.cfg = config
+        self.visual_domain_profile = resolve_ingestion_profile(
+            config, visual_domain_profile
+        )
         if ingestion_dir:
             self.ingestion_dir = Path(ingestion_dir)
         elif config and config.ingestion_dir:
@@ -404,6 +415,33 @@ class VisualParsingService:
             base_dir=self.ingestion_dir,
             parse_visuals_subdir=self.parse_visuals_subdir,
         )
+        profile = self.visual_domain_profile
+        default_vtype = resolve_default_visual_type(profile, fallback="mixed")
+        fp_s3 = build_stage_fingerprint(
+            "segment_and_crop_visuals_elements",
+            self.cfg,
+            visual_domain_profile=profile,
+        )
+        fp_s4 = build_stage_fingerprint(
+            "parse_visuals",
+            self.cfg,
+            visual_domain_profile=profile,
+        )
+        if not artifacts.has_valid_stage_meta("segment_and_crop_visuals_elements", fp_s3):
+            artifacts.invalidate_from_stage("segment_and_crop_visuals_elements")
+        elif not artifacts.has_valid_stage_meta("parse_visuals", fp_s4):
+            artifacts.invalidate_from_stage("parse_visuals")
+
+        stage3_touched = False
+        stage4_touched = False
+        callout_kwargs = (
+            {"enable_chemistry_callouts": bool(profile.enable_chemistry_callouts)}
+            if profile is not None
+            else {}
+        )
+        profile_kwargs = (
+            {"visual_domain_profile": profile} if profile is not None else {}
+        )
         pdf_path: Optional[Path] = None
 
         def _get_pdf_path() -> Path:
@@ -517,7 +555,7 @@ class VisualParsingService:
                             records[visual_id] = rec
                             for ea in explicit_elements:
                                 records[f"{visual_id}/{ea}"] = rec
-                            v_type = "table"
+                            v_type = default_vtype if profile is not None else "table"
                             if manifest and manifest.visuals:
                                 for mv in manifest.visuals:
                                     if mv.id == visual_id:
@@ -591,8 +629,15 @@ class VisualParsingService:
                                 if page_num in mv.pages:
                                     m_type = (
                                         mv.type
-                                        if mv.type in ["table", "chart", "molecular_structure"]
-                                        else "molecular_structure"
+                                        if mv.type
+                                        in (
+                                            "table",
+                                            "chart",
+                                            "molecular_structure",
+                                            "mixed",
+                                            "microscopy",
+                                        )
+                                        else default_vtype
                                     )
                                     desc = mv.description or caption_map.get(mv.id, "")
                                     page_visuals.append(
@@ -606,8 +651,15 @@ class VisualParsingService:
                         if not any(v.id == visual_id for v in page_visuals):
                             dummy_type = (
                                 visual_type
-                                if visual_type in ["table", "chart", "molecular_structure"]
-                                else "molecular_structure"
+                                if visual_type
+                                in (
+                                    "table",
+                                    "chart",
+                                    "molecular_structure",
+                                    "mixed",
+                                    "microscopy",
+                                )
+                                else default_vtype
                             )
                             page_visuals.append(
                                 ManifestVisual(
@@ -627,6 +679,7 @@ class VisualParsingService:
                         )
                         localizations[page_num] = page_loc
                         artifacts.save_page_bboxes(page_num, page_loc)
+                        stage3_touched = True
                         for bx in page_loc.boxes:
                             if bx.id == visual_id and bx.found:
                                 box = bx
@@ -649,6 +702,7 @@ class VisualParsingService:
                         crop_path.parent.mkdir(parents=True, exist_ok=True)
                         pix = p.get_pixmap(dpi=dpi, clip=clip_rect)
                         pix.save(str(crop_path))
+                        stage3_touched = True
                     visual_crops.append(crop_path)
 
                 local_context = (
@@ -657,12 +711,14 @@ class VisualParsingService:
                         visual_id,
                         caption_map=caption_map,
                         description=visual_obj.description if visual_obj else "",
+                        **callout_kwargs,
                     )
                     if context_source_md
                     else ""
                 )
 
                 # 5. Step T3: Analyze and Decompose Visual (with optional merged T4 boxes)
+                stage3_touched = True
                 decomp = decompose_visual(
                     _ensure_doc_scope(),
                     visual_id,
@@ -673,6 +729,7 @@ class VisualParsingService:
                     self.cfg,
                     description=visual_obj.description if visual_obj else "",
                     local_context=local_context,
+                    **profile_kwargs,
                 )
 
                 invalid_smiles_list: list[dict[str, Any]] = []
@@ -778,7 +835,7 @@ class VisualParsingService:
                             if visual_crops and visual_crops[0].exists():
                                 element_type_map = {e.element_id: e.type for e in decomp.elements}
                                 debug_boxes = [
-                                    (b.id, b.box_2d, element_type_map.get(b.id, "molecular_structure"))
+                                    (b.id, b.box_2d, element_type_map.get(b.id, default_vtype))
                                     for b in elem_loc.boxes
                                     if b.found
                                 ]
@@ -835,6 +892,7 @@ class VisualParsingService:
                             max_ref_chars=0,
                             max_callout_chars=0,
                             description=visual_obj.description if visual_obj else "",
+                            **callout_kwargs,
                         )
                         if context_source_md
                         else ""
@@ -867,7 +925,10 @@ class VisualParsingService:
                             try:
                                 raw_elem = artifacts.load_json(elem_cached)
                                 _, schema_cls = compose_parse_prompt(
-                                    elem_manifest_visual, caption, len(elem_crop_list)
+                                    elem_manifest_visual,
+                                    caption,
+                                    len(elem_crop_list),
+                                    **profile_kwargs,
                                 )
                                 cached_res = schema_cls.model_validate(raw_elem)
                                 if getattr(cached_res, "status", "success") != "failed":
@@ -893,6 +954,7 @@ class VisualParsingService:
                                     context_source_md,
                                     elem.label,
                                     exclude_text=elem_local_context,
+                                    **callout_kwargs,
                                 )
                                 if getattr(elem, "label", None) and context_source_md
                                 else ""
@@ -912,6 +974,7 @@ class VisualParsingService:
                             )
 
                     if pending_elements:
+                        stage4_touched = True
                         cli_for_parse = _ensure_doc_scope()
                         max_workers = (
                             getattr(self.cfg.gemini, "max_concurrent_requests", 4)
@@ -939,6 +1002,7 @@ class VisualParsingService:
                                     caption,
                                     self.cfg,
                                     elem_context,
+                                    **profile_kwargs,
                                 )
                                 future_to_elem[fut] = (elem_obj, cache_path)
                             for future in concurrent.futures.as_completed(future_to_elem):
@@ -986,10 +1050,18 @@ class VisualParsingService:
 
                 else:
                     # Single visual
+                    stage4_touched = True
                     single_type = decomp.single_type or (
                         visual_type
-                        if visual_type in ["table", "chart", "molecular_structure"]
-                        else "table"
+                        if visual_type
+                        in (
+                            "table",
+                            "chart",
+                            "molecular_structure",
+                            "mixed",
+                            "microscopy",
+                        )
+                        else default_vtype
                     )
                     single_visual = ManifestVisual(
                         id=visual_id,
@@ -1003,6 +1075,7 @@ class VisualParsingService:
                         caption,
                         self.cfg,
                         context=local_context,
+                        **profile_kwargs,
                     )
                     if hasattr(single_res, "invalid_smiles") and single_res.invalid_smiles:
                         for item in single_res.invalid_smiles:
@@ -1057,6 +1130,7 @@ class VisualParsingService:
                         pass
                 if should_save_cache:
                     artifacts.save_json(cached_file, record)
+                    stage4_touched = True
 
                 if should_save_cache:
                     if decomp.mode == "composite" and decomp.elements:
@@ -1089,108 +1163,122 @@ class VisualParsingService:
                 pdf_doc.close()
 
         # Cross-visual label consistency check across all parsed visuals of the document
+        run_consistency_checks = (
+            profile is None
+            or bool(profile.enable_rdkit)
+            or bool(profile.enable_ocsr)
+        )
         visual_entities_by_id: dict[str, list[Any]] = {}
         disk_visual_state: dict[str, dict[str, Any]] = {}
-        manifest_types = (
-            {mv.id: mv.type for mv in manifest.visuals}
-            if manifest and manifest.visuals
-            else {}
-        )
+        if run_consistency_checks:
+            manifest_types = (
+                {mv.id: mv.type for mv in manifest.visuals}
+                if manifest and manifest.visuals
+                else {}
+            )
 
-        for v_id, state in visual_runtime_state.items():
-            if state["mode"] == "composite":
-                ents = [
-                    ent
-                    for res in state["element_results"].values()
-                    if hasattr(res, "entities") and res.entities
-                    for ent in res.entities
-                ]
-            else:
-                ents = list(getattr(state.get("single_res"), "entities", None) or [])
-            if ents:
-                visual_entities_by_id[v_id] = ents
-
-        for rec_file in sorted(artifacts.parsed_visuals_dir.glob("*.json")):
-            v_id = rec_file.stem
-            if v_id in visual_runtime_state:
-                continue
-            try:
-                cached_rec = VisualParseRecord.model_validate(artifacts.load_json(rec_file))
-            except Exception:
-                continue
-            v_cap = caption_map.get(v_id, "")
-            v_type = manifest_types.get(v_id, "molecular_structure")
-            elem_files = sorted(artifacts.parsed_elements_dir.glob(f"{v_id}__*.json"))
-            decomp_path = artifacts.decompositions_dir / f"{v_id}.json"
-            if elem_files and decomp_path.exists():
-                try:
-                    cached_decomp = VisualDecomposition.model_validate(
-                        artifacts.load_json(decomp_path)
-                    )
-                    elem_type_map = {e.element_id: e.type for e in cached_decomp.elements}
-                    cached_elem_results: dict[str, Any] = {}
-                    for ef in elem_files:
-                        elem_id = ef.stem[len(f"{v_id}__") :]
-                        ef_raw = artifacts.load_json(ef)
-                        if not isinstance(ef_raw, dict):
-                            continue
-                        e_type = elem_type_map.get(elem_id)
-                        if e_type == "chart" or (
-                            e_type is None and ("data_table" in ef_raw or "chart_type" in ef_raw)
-                        ):
-                            parsed_obj: Any = ChartParseResult.model_validate(ef_raw)
-                        elif e_type == "table" or (
-                            e_type is None
-                            and "entities" not in ef_raw
-                            and ("content" in ef_raw or "table_body" in ef_raw)
-                        ):
-                            parsed_obj = TableParseResult.model_validate(ef_raw)
-                        elif "entities" in ef_raw or e_type == "molecular_structure":
-                            parsed_obj = MolecularParseResult.model_validate(ef_raw)
-                        else:
-                            continue
-                        if getattr(parsed_obj, "status", "success") != "failed":
-                            cached_elem_results[elem_id] = parsed_obj
+            for v_id, state in visual_runtime_state.items():
+                if state["mode"] == "composite":
                     ents = [
                         ent
-                        for res in cached_elem_results.values()
+                        for res in state["element_results"].values()
                         if hasattr(res, "entities") and res.entities
                         for ent in res.entities
                     ]
-                    if ents:
-                        visual_entities_by_id[v_id] = ents
+                else:
+                    ents = list(getattr(state.get("single_res"), "entities", None) or [])
+                if ents:
+                    visual_entities_by_id[v_id] = ents
+
+            for rec_file in sorted(artifacts.parsed_visuals_dir.glob("*.json")):
+                v_id = rec_file.stem
+                if v_id in visual_runtime_state:
+                    continue
+                try:
+                    cached_rec = VisualParseRecord.model_validate(artifacts.load_json(rec_file))
+                except Exception:
+                    continue
+                v_cap = caption_map.get(v_id, "")
+                v_type = manifest_types.get(v_id, default_vtype)
+                elem_files = sorted(artifacts.parsed_elements_dir.glob(f"{v_id}__*.json"))
+                decomp_path = artifacts.decompositions_dir / f"{v_id}.json"
+                if elem_files and decomp_path.exists():
+                    try:
+                        cached_decomp = VisualDecomposition.model_validate(
+                            artifacts.load_json(decomp_path)
+                        )
+                        elem_type_map = {e.element_id: e.type for e in cached_decomp.elements}
+                        cached_elem_results: dict[str, Any] = {}
+                        for ef in elem_files:
+                            elem_id = ef.stem[len(f"{v_id}__") :]
+                            ef_raw = artifacts.load_json(ef)
+                            if not isinstance(ef_raw, dict):
+                                continue
+                            e_type = elem_type_map.get(elem_id)
+                            if e_type == "chart" or (
+                                e_type is None
+                                and ("data_table" in ef_raw or "chart_type" in ef_raw)
+                            ):
+                                parsed_obj: Any = ChartParseResult.model_validate(ef_raw)
+                            elif e_type == "table" or (
+                                e_type is None
+                                and "entities" not in ef_raw
+                                and ("content" in ef_raw or "table_body" in ef_raw)
+                            ):
+                                parsed_obj = TableParseResult.model_validate(ef_raw)
+                            elif "entities" in ef_raw or e_type == "molecular_structure":
+                                parsed_obj = MolecularParseResult.model_validate(ef_raw)
+                            else:
+                                continue
+                            if getattr(parsed_obj, "status", "success") != "failed":
+                                cached_elem_results[elem_id] = parsed_obj
+                        ents = [
+                            ent
+                            for res in cached_elem_results.values()
+                            if hasattr(res, "entities") and res.entities
+                            for ent in res.entities
+                        ]
+                        if ents:
+                            visual_entities_by_id[v_id] = ents
+                            disk_visual_state[v_id] = {
+                                "mode": "composite",
+                                "decomp": cached_decomp,
+                                "element_results": cached_elem_results,
+                                "caption": v_cap,
+                                "visual_type": v_type,
+                                "explicit_elements": set(),
+                                "record": cached_rec,
+                                "cached_file": rec_file,
+                            }
+                        continue
+                    except Exception:
+                        pass
+
+                if cached_rec.rendered_markdown:
+                    md_ents = [
+                        ChemicalEntity(
+                            label=m.group("label").strip(),
+                            smiles=m.group("smiles").strip(),
+                        )
+                        for m in _MARKDOWN_ENTITY_ROW_RE.finditer(cached_rec.rendered_markdown)
+                    ]
+                    if md_ents:
+                        visual_entities_by_id[v_id] = md_ents
                         disk_visual_state[v_id] = {
-                            "mode": "composite",
-                            "decomp": cached_decomp,
-                            "element_results": cached_elem_results,
+                            "mode": "cached_single_md",
+                            "entities": md_ents,
                             "caption": v_cap,
                             "visual_type": v_type,
                             "explicit_elements": set(),
                             "record": cached_rec,
                             "cached_file": rec_file,
                         }
-                    continue
-                except Exception:
-                    pass
 
-            if cached_rec.rendered_markdown:
-                md_ents = [
-                    ChemicalEntity(label=m.group("label").strip(), smiles=m.group("smiles").strip())
-                    for m in _MARKDOWN_ENTITY_ROW_RE.finditer(cached_rec.rendered_markdown)
-                ]
-                if md_ents:
-                    visual_entities_by_id[v_id] = md_ents
-                    disk_visual_state[v_id] = {
-                        "mode": "cached_single_md",
-                        "entities": md_ents,
-                        "caption": v_cap,
-                        "visual_type": v_type,
-                        "explicit_elements": set(),
-                        "record": cached_rec,
-                        "cached_file": rec_file,
-                    }
-
-        flagged_cross_visuals = check_cross_visual_label_consistency(visual_entities_by_id)
+        flagged_cross_visuals = (
+            check_cross_visual_label_consistency(visual_entities_by_id)
+            if run_consistency_checks and visual_entities_by_id
+            else set()
+        )
         for v_id in sorted(flagged_cross_visuals):
             state = visual_runtime_state.get(v_id)
             if state is None:
@@ -1245,6 +1333,11 @@ class VisualParsingService:
         # Write updated document to disk
         if current_md:
             artifacts.save_text(artifacts.document_md_path, current_md)
+
+        if stage3_touched:
+            artifacts.write_stage_meta("segment_and_crop_visuals_elements", fp_s3)
+        if stage4_touched:
+            artifacts.write_stage_meta("parse_visuals", fp_s4)
 
         # Update summary.json (merging per-document stage deltas without overwriting stage 01/02)
         if artifacts.summary_json_path.exists():

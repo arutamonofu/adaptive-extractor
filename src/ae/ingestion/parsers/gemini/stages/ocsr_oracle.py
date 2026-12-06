@@ -12,18 +12,14 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 import re
 import shutil
 import sys
-import tempfile
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
-
-from ae.core.schema.domain_tools.chemistry import assemble_markush_single
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +48,13 @@ _VALID_ELEMENTS = frozenset({
     "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og", "D", "T",
 })
 _FORMULA_CANDIDATE_RE = re.compile(
-    r"(?i:\b(?:HRMS\b|ESI-?MS\b|MS\b|Anal\.?\s*Calcd\.?(?:\s+for\b)?|Calcd\.?\s+for\b|Molecular\s+Formula\b))"
+    r"(?i:\b(?:HRMS\b|ESI-?MS\b|MS\b|Anal\.?\s*Calcd\.?(?:\s+for\b)?|"
+    r"Calcd\.?\s+for\b|Molecular\s+Formula\b))"
     r"(?:[^.\n;]|\.(?=\d)){0,80}?\b"
     r"(?!IC\d|EC\d|LD\d|LC\d|GI\d|CC\d)"
-    r"([A-Z](?:[a-z]?(?:\d+|_\{?\d+\}?)[A-Z][A-Za-z0-9_{}\\]*|[A-Za-z0-9_{}\\]*H[A-Za-z0-9_{}\\]*\d[A-Za-z0-9_{}\\]*))",
+    r"([A-Z](?:[a-z]?(?:\d+|_\{?\d+\}?)[A-Z][A-Za-z0-9_{}()\[\]\\]*"
+    r"|[A-Za-z0-9_{}()\[\]\\]*H[A-Za-z0-9_{}()\[\]\\]*\d[A-Za-z0-9_{}()\[\]\\]*)"
+    r"(?:[·•・*](?:[nx]\s*)?(?:\d+(?:\.\d+)?)?[A-Z][A-Za-z0-9_{}()\[\]\\]*)*)",
 )
 _ADDUCT_TOKENS_RE = r"Na|K|NH4|Cl|HCOO|2H|H\s*-\s*H2O"
 _ADDUCT_SUFFIX_RE = re.compile(
@@ -115,23 +114,9 @@ def _warn_opsin_unavailable_once(reason: str) -> None:
 
 def _ensure_java_in_path() -> Optional[str]:
     """Ensure portable JRE java executable is discoverable on PATH."""
-    found = shutil.which("java")
-    if found:
-        return found
-    for candidate in (
-        Path.home() / ".local" / "bin" / "java",
-        Path.home() / ".local" / "opt" / "temurin-jre" / "bin" / "java",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            parent = str(candidate.parent)
-            cur_path = os.environ.get("PATH", "")
-            path_parts = cur_path.split(os.pathsep) if cur_path else []
-            if parent not in path_parts:
-                os.environ["PATH"] = (
-                    f"{parent}{os.pathsep}{cur_path}" if cur_path else parent
-                )
-            return shutil.which("java")
-    return None
+    from ae.core.schema.domain_tools.opsin_runner import ensure_java_in_path
+
+    return ensure_java_in_path(which_fn=shutil.which, home_fn=Path.home)
 
 
 def _log_opsin_availability_once() -> bool:
@@ -193,18 +178,130 @@ def _clean_latex_chemical_text(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_formula_counts(formula: str) -> dict[str, int]:
-    """Parse a chemical formula string into element counts."""
-    clean = _clean_latex_chemical_text(formula)
-    clean = re.sub(r"[^A-Za-z0-9]", "", clean)
-    if not clean or not _FORMULA_FULL_RE.match(clean):
+_COMP_LEADING_COEFF_RE = re.compile(r"^(?:([nxy])\s*|(\d+(?:\.\d+)?)\s*)?(?=[A-Z(\[])")
+_FORMULA_DOT_SPLIT_RE = re.compile(
+    r"[·•・*]|(?<![\s·•・*.]\d)\.(?=(?:[nxy]\s*)?(?:\d+(?:\.\d+)?\s*)?[A-Z(\[])"
+)
+
+
+def _parse_single_component_counts(comp: str) -> dict[str, int]:
+    """Parse a single formula component (supporting nested (...) and [...] multipliers)."""
+    text = comp.strip()
+    if not text:
         return {}
-    counts: dict[str, int] = {}
-    for elem, num_str in _FORMULA_ELEMENT_RE.findall(clean):
-        if not elem or elem not in _VALID_ELEMENTS:
+    # Strip trailing formal charge markers like +, -, 2+, 2- when not part of element counts
+    text = re.sub(r"\s*\^?\s*(?:\d+[+-]|[+-])$", "", text).strip()
+    if not text:
+        return {}
+
+    stack: list[tuple[Optional[str], dict[str, int]]] = [(None, {})]
+    i = 0
+    n = len(text)
+    pairs = {"(": ")", "[": "]"}
+
+    while i < n:
+        ch = text[i]
+        if ch in pairs:
+            stack.append((pairs[ch], {}))
+            i += 1
+        elif ch in (")", "]"):
+            expected_close, group_counts = stack.pop()
+            if expected_close != ch or not stack or not group_counts:
+                return {}
+            i += 1
+            m_num = re.match(r"\d+", text[i:])
+            mult = int(m_num.group(0)) if m_num else 1
+            if m_num:
+                i += len(m_num.group(0))
+            parent_counts = stack[-1][1]
+            for elem, cnt in group_counts.items():
+                parent_counts[elem] = parent_counts.get(elem, 0) + cnt * mult
+        elif ch.isupper():
+            m_elem = re.match(r"([A-Z][a-z]?)(\d*)", text[i:])
+            if not m_elem:
+                return {}
+            elem, num_str = m_elem.group(1), m_elem.group(2)
+            if elem not in _VALID_ELEMENTS:
+                return {}
+            cnt = int(num_str) if num_str else 1
+            cur_counts = stack[-1][1]
+            cur_counts[elem] = cur_counts.get(elem, 0) + cnt
+            i += len(m_elem.group(0))
+        else:
             return {}
-        counts[elem] = counts.get(elem, 0) + (int(num_str) if num_str else 1)
-    return counts
+
+    if len(stack) != 1:
+        return {}
+    return stack[0][1]
+
+
+def _parse_formula_components(
+    formula: str,
+) -> list[tuple[Optional[float], bool, dict[str, int], str]]:
+    """Parse multi-component formula into (numeric_coeff, is_variable, element_counts, raw_comp)."""
+    clean = _clean_latex_chemical_text(formula)
+    if not clean:
+        return []
+    # Normalize whitespace around dot separators before splitting
+    clean = re.sub(r"\s*([·•・*])\s*", r"\1", clean)
+    # Remove spaces inside single components when harmless
+    if " " in clean:
+        # Collapse spaces around parentheses/coefficients if valid formula
+        clean_compact = re.sub(r"\s+", "", clean)
+    else:
+        clean_compact = clean
+
+    raw_parts = [p.strip() for p in _FORMULA_DOT_SPLIT_RE.split(clean_compact) if p.strip()]
+    if not raw_parts:
+        return []
+
+    parsed: list[tuple[Optional[float], bool, dict[str, int], str]] = []
+    for part in raw_parts:
+        m = _COMP_LEADING_COEFF_RE.match(part)
+        if m is None:
+            return []
+        var_tok, num_tok = m.group(1), m.group(2)
+        body = part[m.end() :]
+        comp_counts = _parse_single_component_counts(body)
+        if not comp_counts:
+            return []
+        if var_tok:
+            parsed.append((None, True, comp_counts, part))
+        elif num_tok:
+            coeff = float(num_tok)
+            if coeff <= 0:
+                return []
+            parsed.append((coeff, False, comp_counts, part))
+        else:
+            parsed.append((1.0, False, comp_counts, part))
+    return parsed
+
+
+def parse_formula_counts(formula: str) -> dict[str, int]:
+    """Parse a chemical formula string into integer element counts."""
+    clean = _clean_latex_chemical_text(formula)
+    clean_simple = re.sub(r"[^A-Za-z0-9]", "", clean)
+    if clean_simple and _FORMULA_FULL_RE.match(clean_simple) and not any(
+        sep in clean for sep in ("·", "•", "・", "*", "(", ")", "[", "]", ".")
+    ):
+        counts: dict[str, int] = {}
+        for elem, num_str in _FORMULA_ELEMENT_RE.findall(clean_simple):
+            if not elem or elem not in _VALID_ELEMENTS:
+                return {}
+            counts[elem] = counts.get(elem, 0) + (int(num_str) if num_str else 1)
+        return counts
+
+    components = _parse_formula_components(formula)
+    if not components:
+        return {}
+    total: dict[str, int] = {}
+    for coeff, is_var, comp_counts, _ in components:
+        if is_var or coeff is None or abs(coeff - round(coeff)) > 1e-9:
+            return {}
+        int_coeff = int(round(coeff))
+        for elem, cnt in comp_counts.items():
+            total[elem] = total.get(elem, 0) + cnt * int_coeff
+    return total
 
 
 def _extract_adducts(text: str) -> set[str]:
@@ -220,35 +317,39 @@ def _extract_adducts(text: str) -> set[str]:
     return adducts
 
 
-def _formula_counts_match(pred_counts: dict[str, int], exp_counts: dict[str, int]) -> bool:
-    """Compare element counts allowing +/- 1 H difference ([M+H]+)."""
+def _formula_counts_match(
+    pred_counts: dict[str, int],
+    exp_counts: dict[str, int],
+    *,
+    h_tolerance: int = 1,
+) -> bool:
+    """Compare element counts allowing +/- h_tolerance H difference (default 1 for [M+H]+)."""
     pred_heavy = {k: v for k, v in pred_counts.items() if k != "H"}
     exp_heavy = {k: v for k, v in exp_counts.items() if k != "H"}
     if pred_heavy != exp_heavy:
         return False
     h_diff = abs(pred_counts.get("H", 0) - exp_counts.get("H", 0))
-    return h_diff <= 1
+    return h_diff <= h_tolerance
 
 
-def formulas_compatible(
-    predicted_formula: str,
-    expected_formula: str,
+def _extract_metal_symbol(metal: Optional[str]) -> Optional[str]:
+    if not metal or not isinstance(metal, str):
+        return None
+    m = re.search(r"([A-Z][a-z]?)", metal.strip())
+    if m and m.group(1) in _VALID_ELEMENTS:
+        return m.group(1)
+    return None
+
+
+def _matches_with_adducts(
+    pred_counts: dict[str, int],
+    exp_counts: dict[str, int],
+    adducts: set[str],
     *,
-    context: str = "",
+    h_tolerance: int = 1,
 ) -> bool:
-    """Compare predicted neutral formula against prose formula (allowing [M+H]+ and contextual adducts)."""
-    pred_counts = parse_formula_counts(predicted_formula)
-    exp_cleaned = _ADDUCT_SUFFIX_RE.sub(" ", _clean_latex_chemical_text(expected_formula))
-    exp_counts = parse_formula_counts(exp_cleaned)
-    if not exp_counts:
+    if _formula_counts_match(pred_counts, exp_counts, h_tolerance=h_tolerance):
         return True
-    if not pred_counts:
-        return False
-
-    if _formula_counts_match(pred_counts, exp_counts):
-        return True
-
-    adducts = _extract_adducts(f"{expected_formula}\n{context}")
     for adduct in adducts:
         adjusted = dict(exp_counts)
         if adduct == "NA" and adjusted.get("Na", 0) >= 1:
@@ -289,10 +390,137 @@ def formulas_compatible(
             adjusted["O"] = adjusted.get("O", 0) + 1
         else:
             continue
-        if _formula_counts_match(pred_counts, adjusted):
+        if _formula_counts_match(pred_counts, adjusted, h_tolerance=h_tolerance):
+            return True
+    return False
+
+
+def _matches_variable_component(
+    pred_counts: dict[str, int],
+    base_counts: dict[str, int],
+    var_comp_counts: dict[str, int],
+) -> bool:
+    """True if pred_counts == base_counts + k * var_comp_counts (+/-1 H) for integer k >= 0."""
+    # Determine candidate non-negative integer k from any heavy atom in var_comp_counts
+    heavy_var = {e: c for e, c in var_comp_counts.items() if e != "H" and c > 0}
+    if not heavy_var:
+        return False
+    probe_elem, probe_cnt = next(iter(heavy_var.items()))
+    diff_probe = pred_counts.get(probe_elem, 0) - base_counts.get(probe_elem, 0)
+    if diff_probe < 0 or diff_probe % probe_cnt != 0:
+        return False
+    k = diff_probe // probe_cnt
+    candidate = dict(base_counts)
+    for elem, cnt in var_comp_counts.items():
+        candidate[elem] = candidate.get(elem, 0) + k * cnt
+    return _formula_counts_match(pred_counts, candidate)
+
+
+def formulas_compatible(
+    predicted_formula: str,
+    expected_formula: str,
+    *,
+    context: str = "",
+    metal: Optional[str] = None,
+) -> bool:
+    """Compare predicted formula against prose formula (hydrates, salts, adducts, metals)."""
+    exp_cleaned = _ADDUCT_SUFFIX_RE.sub(" ", _clean_latex_chemical_text(expected_formula))
+    exp_components = _parse_formula_components(exp_cleaned)
+    if not exp_components:
+        return True
+
+    pred_counts = parse_formula_counts(predicted_formula)
+    if not pred_counts:
+        return False
+
+    adducts = _extract_adducts(f"{expected_formula}\n{context}")
+
+    # Primary component (parent molecule/complex)
+    base_coeff, base_is_var, base_raw_counts, _ = exp_components[0]
+    if base_is_var or base_coeff is None or abs(base_coeff - round(base_coeff)) > 1e-9:
+        return False
+    base_mult = int(round(base_coeff))
+    base_counts = {e: c * base_mult for e, c in base_raw_counts.items()}
+
+    # Build exact candidate count dicts: base alone + subsets of fixed integer trailing components
+    candidate_counts: list[dict[str, int]] = [base_counts]
+    fixed_extras: list[dict[str, int]] = []
+    var_extras: list[dict[str, int]] = []
+    for coeff, is_var, comp_counts, _ in exp_components[1:]:
+        if is_var or coeff is None:
+            var_extras.append(comp_counts)
+        elif abs(coeff - round(coeff)) <= 1e-9:
+            int_c = int(round(coeff))
+            fixed_extras.append({e: c * int_c for e, c in comp_counts.items()})
+
+    for extra in fixed_extras:
+        new_cands: list[dict[str, int]] = []
+        for existing in candidate_counts:
+            combined = dict(existing)
+            for e, cnt in extra.items():
+                combined[e] = combined.get(e, 0) + cnt
+            new_cands.append(combined)
+        candidate_counts.extend(new_cands)
+
+    for exp_cand in candidate_counts:
+        if _matches_with_adducts(pred_counts, exp_cand, adducts):
             return True
 
+    for var_comp in var_extras:
+        for exp_cand in candidate_counts:
+            if _matches_variable_component(pred_counts, exp_cand, var_comp):
+                return True
+
+    # Optional metal column fallback: ligand-only SMILES vs metal-complex prose formula
+    metal_sym = _extract_metal_symbol(metal)
+    if metal_sym and metal_sym not in pred_counts:
+        pred_with_metal = dict(pred_counts)
+        pred_with_metal[metal_sym] = 1
+        for exp_cand in candidate_counts:
+            if _matches_with_adducts(pred_with_metal, exp_cand, adducts, h_tolerance=4):
+                return True
+
     return False
+
+
+def _parse_oracle_mol(smiles: str, *, allow_coordination_complexes: bool = False) -> Any:
+    """Parse SMILES into an RDKit Mol, with partial-sanitization coordination fallback."""
+    from rdkit import Chem
+
+    s = str(smiles or "").strip()
+    if not s:
+        return None
+    mol = Chem.MolFromSmiles(s)
+    if mol is not None or not allow_coordination_complexes:
+        return mol
+    try:
+        mol = Chem.MolFromSmiles(s, sanitize=False)
+        if mol is None:
+            return None
+        flags = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+        Chem.SanitizeMol(mol, sanitizeOps=flags)
+        mol.UpdatePropertyCache(strict=False)
+        return mol
+    except Exception:
+        return None
+
+
+def smiles_formula_compatible(
+    smiles: str,
+    expected_formula: str,
+    *,
+    context: str = "",
+    metal: Optional[str] = None,
+    allow_coordination_complexes: bool = False,
+) -> bool:
+    """Compute molecular formula from SMILES and check compatibility against expected_formula."""
+    mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
+    if mol is None:
+        return False
+    from rdkit.Chem import rdMolDescriptors
+
+    pred_formula = rdMolDescriptors.CalcMolFormula(mol)
+    return formulas_compatible(pred_formula, expected_formula, context=context, metal=metal)
 
 
 def _radical_pattern(rad_mol: Any):
@@ -304,11 +532,37 @@ def _radical_pattern(rad_mol: Any):
     return Chem.MolFromSmarts(Chem.MolToSmarts(stripped).replace("[#0]", "[!#1]"))
 
 
+def _normalize_dative_to_single(mol: Any) -> Any:
+    """Return a copy of mol with dative bonds normalized to single bonds for graph comparison."""
+    from rdkit import Chem
+
+    dative_types = {
+        getattr(Chem.BondType, name, None)
+        for name in ("DATIVE", "DATIVEL", "DATIVER", "DATIVEONE")
+    }
+    dative_types.discard(None)
+    rw = Chem.RWMol(mol)
+    changed = False
+    for bond in rw.GetBonds():
+        if bond.GetBondType() in dative_types:
+            bond.SetBondType(Chem.BondType.SINGLE)
+            changed = True
+    if not changed:
+        return rw.GetMol()
+    out = rw.GetMol()
+    try:
+        out.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+    return out
+
+
 def same_connectivity(mol_a: Any, mol_b: Any) -> bool:
     """True when two molecules share graph connectivity (tautomer/stereo-invariant).
 
-    Checks InChIKey[:14] first, falling back to stereo-stripped bidirectional SMARTS
-    matching only when InChIKey is unavailable (e.g., dummy-atom radicals).
+    Checks InChIKey[:14] first, falling back to stereo-stripped canonical SMILES,
+    dative-normalized canonical SMILES, and bidirectional SMARTS matching when InChIKey
+    is unavailable (e.g., dummy-atom radicals or coordination/metal complexes).
     """
     from rdkit import Chem
 
@@ -326,6 +580,31 @@ def same_connectivity(mol_a: Any, mol_b: Any) -> bool:
 
     if len(ik_a) >= 14 and len(ik_b) >= 14:
         return ik_a[:14] == ik_b[:14]
+
+    has_dummy = any(
+        atom.GetAtomicNum() == 0
+        for m in (mol_a, mol_b)
+        for atom in m.GetAtoms()
+    )
+    if not has_dummy:
+        try:
+            smi_a = Chem.MolToSmiles(mol_a, isomericSmiles=False, canonical=True)
+            smi_b = Chem.MolToSmiles(mol_b, isomericSmiles=False, canonical=True)
+            if smi_a and smi_a == smi_b:
+                return True
+        except Exception:
+            pass
+        try:
+            norm_a = _normalize_dative_to_single(mol_a)
+            norm_b = _normalize_dative_to_single(mol_b)
+            smi_a = Chem.MolToSmiles(norm_a, isomericSmiles=False, canonical=True)
+            smi_b = Chem.MolToSmiles(norm_b, isomericSmiles=False, canonical=True)
+            if smi_a and smi_a == smi_b:
+                return True
+            if norm_a.HasSubstructMatch(norm_b) and norm_b.HasSubstructMatch(norm_a):
+                return True
+        except Exception:
+            pass
 
     pat_a, pat_b = _radical_pattern(mol_a), _radical_pattern(mol_b)
     if pat_a is None or pat_b is None:
@@ -626,29 +905,19 @@ def _invoke_py2opsin_with_timeout(
     tmp_fpath: str,
     timeout_s: float,
 ) -> Any:
-    """Invoke py2opsin in a daemon thread with timeout so a hung JVM never blocks ingestion."""
-    result_box: dict[str, Any] = {}
-    exc_box: list[BaseException] = []
+    """Delegate py2opsin execution to the shared domain opsin runner."""
+    from ae.core.schema.domain_tools.opsin_runner import invoke_py2opsin_with_timeout
 
-    def _worker() -> None:
-        try:
-            result_box["value"] = py2opsin_fn(
-                names,
-                allow_radicals=wildcard_radicals,
-                wildcard_radicals=wildcard_radicals,
-                tmp_fpath=tmp_fpath,
-            )
-        except BaseException as exc:  # noqa: BLE001
-            exc_box.append(exc)
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout=max(0.01, float(timeout_s)))
-    if t.is_alive():
-        raise TimeoutError(f"py2opsin oracle timed out after {timeout_s:.1f}s")
-    if exc_box:
-        raise exc_box[0]
-    return result_box.get("value")
+    try:
+        return invoke_py2opsin_with_timeout(
+            py2opsin_fn,
+            names,
+            tmp_fpath=tmp_fpath,
+            timeout_s=timeout_s,
+            wildcard_radicals=wildcard_radicals,
+        )
+    except TimeoutError as exc:
+        raise TimeoutError(f"py2opsin oracle timed out after {timeout_s:.1f}s") from exc
 
 
 def _resolve_iupac_via_opsin(
@@ -658,96 +927,60 @@ def _resolve_iupac_via_opsin(
     timeout_s: float = _OPSIN_TIMEOUT_S,
 ) -> dict[str, Optional[str]]:
     """Resolve IUPAC names or radical substituents via local py2opsin with thread-safe LRU caching."""
-    results: dict[str, Optional[str]] = {}
-    missing: list[str] = []
-    with _OPSIN_CACHE_LOCK:
-        for name in names:
-            key = (name, wildcard_radicals)
-            if key in _OPSIN_CACHE:
-                if hasattr(_OPSIN_CACHE, "move_to_end"):
-                    _OPSIN_CACHE.move_to_end(key)
-                results[name] = _OPSIN_CACHE[key]
-            elif name not in missing:
-                missing.append(name)
+    if not names:
+        return {}
 
-    if not missing:
-        return results
+    from ae.core.schema.domain_tools.opsin_runner import resolve_names_via_py2opsin
 
-    if not _ensure_java_in_path():
-        _warn_opsin_unavailable_once("java binary not found in PATH")
-        for name in missing:
-            results[name] = None
-        return results
+    keys_and_names = [((name, wildcard_radicals), name) for name in names]
 
-    try:
-        from py2opsin import py2opsin
-    except ImportError:
-        _warn_opsin_unavailable_once("py2opsin package is not installed")
-        for name in missing:
-            results[name] = None
-        return results
+    def _invoke_adapter(
+        py2opsin_fn: Any,
+        uncached_names: list[str],
+        tmp_fpath: str,
+        t_s: float,
+    ) -> Any:
+        return _invoke_py2opsin_with_timeout(
+            py2opsin_fn,
+            uncached_names,
+            wildcard_radicals=wildcard_radicals,
+            tmp_fpath=tmp_fpath,
+            timeout_s=t_s,
+        )
 
-    tmp_fpath: Optional[str] = None
-    raw_list: list[Optional[str]] = [None] * len(missing)
-    succeeded = False
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            prefix="ae_oracle_opsin_",
-            suffix=".txt",
-            delete=False,
-            encoding="utf-8",
-        ) as tmp_file:
-            tmp_fpath = tmp_file.name
+    batch = resolve_names_via_py2opsin(
+        keys_and_names,
+        cache=_OPSIN_CACHE,
+        cache_lock=_OPSIN_CACHE_LOCK,
+        max_cache_size=_OPSIN_CACHE_MAX_SIZE,
+        cache_none_on_miss=True,
+        timeout_s=timeout_s,
+        semaphore=_OPSIN_SEMAPHORE,
+        wildcard_radicals=wildcard_radicals,
+        which_fn=shutil.which,
+        tmp_prefix="ae_oracle_opsin_",
+        ensure_java_fn=_ensure_java_in_path,
+        invoke_fn=_invoke_adapter,
+    )
 
-        with _OPSIN_SEMAPHORE:
-            raw = _invoke_py2opsin_with_timeout(
-                py2opsin,
-                missing,
-                wildcard_radicals=wildcard_radicals,
-                tmp_fpath=tmp_fpath,
-                timeout_s=timeout_s,
-            )
-        if isinstance(raw, bool) or raw is None:
-            logger.debug("py2opsin oracle lookup returned failure sentinel")
-        elif isinstance(raw, str):
-            raw_list = [raw]
-            succeeded = len(missing) == 1
+    if batch.unavailable_reason:
+        _warn_opsin_unavailable_once(batch.unavailable_reason)
+    if batch.io_errors:
+        sample_err = next(iter(batch.io_errors.values()))
+        if "timed out" in sample_err.lower():
+            logger.warning(f"py2opsin oracle lookup timed out: {sample_err}")
         else:
-            raw_seq = list(raw)
-            if len(raw_seq) == len(missing):
-                raw_list = raw_seq
-                succeeded = True
-            else:
-                logger.debug(
-                    f"py2opsin oracle lookup length mismatch: expected {len(missing)}, got {len(raw_seq)}"
-                )
-    except TimeoutError as exc:
-        logger.warning(f"py2opsin oracle lookup timed out: {exc}")
-    except Exception as exc:
-        logger.debug(f"py2opsin oracle lookup failed: {exc}")
-    finally:
-        if tmp_fpath:
-            try:
-                Path(tmp_fpath).unlink(missing_ok=True)
-            except Exception:
-                pass
+            logger.debug(f"py2opsin oracle lookup failed: {sample_err}")
 
-    for idx, name in enumerate(missing):
-        val = str(raw_list[idx]).strip() if idx < len(raw_list) and raw_list[idx] else None
-        if succeeded:
-            with _OPSIN_CACHE_LOCK:
-                key = (name, wildcard_radicals)
-                _OPSIN_CACHE[key] = val
-                if hasattr(_OPSIN_CACHE, "move_to_end"):
-                    _OPSIN_CACHE.move_to_end(key)
-                while len(_OPSIN_CACHE) > _OPSIN_CACHE_MAX_SIZE:
-                    if isinstance(_OPSIN_CACHE, OrderedDict):
-                        _OPSIN_CACHE.popitem(last=False)
-                    else:
-                        _OPSIN_CACHE.pop(next(iter(_OPSIN_CACHE)))
-        results[name] = val
-
+    results: dict[str, Optional[str]] = {}
+    for name in names:
+        key = (name, wildcard_radicals)
+        if key in batch.cached_hits:
+            results[name] = batch.cached_hits[key]
+        elif key in batch.fresh_results:
+            results[name] = batch.fresh_results[key]
+        else:
+            results[name] = None
     return results
 
 
@@ -802,23 +1035,84 @@ def _resolve_iupac_names_with_fallback(names: list[str]) -> dict[str, tuple[str,
     return resolved
 
 
-def check_chembl_structure_detailed(mol: Any) -> list[tuple[int, str]]:
-    """Run ChEMBL structure pipeline checker on an RDKit Mol and return severe (sev >= 5) pairs."""
+def _is_macrocycle(mol: Any, min_ring_size: int = 12) -> bool:
+    """True when the molecule contains at least one ring of >= min_ring_size atoms."""
+    try:
+        ring_info = mol.GetRingInfo()
+        return any(len(ring) >= min_ring_size for ring in ring_info.AtomRings())
+    except Exception:
+        return False
+
+
+def _has_carbene_center(mol: Any) -> bool:
+    """True when the molecule contains a divalent/monovalent carbon radical center."""
+    try:
+        for atom in mol.GetAtoms():
+            if (
+                atom.GetSymbol() == "C"
+                and atom.GetNumRadicalElectrons() > 0
+                and atom.GetTotalDegree() <= 2
+                and atom.GetTotalNumHs() == 0
+            ):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def check_chembl_structure_detailed(
+    mol: Any,
+    *,
+    severity_threshold: int = 5,
+    exempt_macrocycles: bool = False,
+    exempt_carbenes: bool = False,
+) -> list[tuple[int, str]]:
+    """Run ChEMBL structure pipeline checker on an RDKit Mol and return filtered pairs."""
     try:
         from chembl_structure_pipeline import checker
         from rdkit import Chem
 
         molblock = Chem.MolToMolBlock(mol)
         issues = checker.check_molblock(molblock)
-        return [(int(sev), msg) for sev, msg in issues if int(sev) >= 5]
+        is_macro = exempt_macrocycles and _is_macrocycle(mol)
+        has_carbene = exempt_carbenes and _has_carbene_center(mol)
+        filtered: list[tuple[int, str]] = []
+        for sev, msg in issues:
+            sev_int = int(sev)
+            if sev_int < severity_threshold:
+                continue
+            msg_lower = str(msg).lower()
+            if is_macro and ("crossed bond" in msg_lower or "macrocycl" in msg_lower):
+                continue
+            if has_carbene and ("radical" in msg_lower or "carbene" in msg_lower):
+                continue
+            filtered.append((sev_int, msg))
+        return filtered
     except Exception as exc:
         logger.debug(f"ChEMBL structure check skipped/failed: {exc}")
         return []
 
 
-def check_chembl_structure(mol: Any) -> list[str]:
-    """Run ChEMBL structure pipeline checker on an RDKit Mol and return severe issues (sev >= 5)."""
-    return [msg for _, msg in check_chembl_structure_detailed(mol)]
+def check_chembl_structure(
+    mol: Any,
+    *,
+    severity_threshold: int = 5,
+    exempt_macrocycles: bool = False,
+    exempt_carbenes: bool = False,
+) -> list[str]:
+    """Run ChEMBL structure pipeline checker on an RDKit Mol and return severe issues."""
+    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+        return [msg for _, msg in check_chembl_structure_detailed(mol)]
+    try:
+        pairs = check_chembl_structure_detailed(
+            mol,
+            severity_threshold=severity_threshold,
+            exempt_macrocycles=exempt_macrocycles,
+            exempt_carbenes=exempt_carbenes,
+        )
+    except TypeError:
+        pairs = check_chembl_structure_detailed(mol)
+    return [msg for _, msg in pairs]
 
 
 def _has_other_compound_ids(text: str, target_label: str) -> bool:
@@ -968,7 +1262,7 @@ def extract_context_cues_for_labels(
                 target_lbl = sent_labels[0]
                 for fm in _FORMULA_CANDIDATE_RE.finditer(sent):
                     raw_f = fm.group(1)
-                    if parse_formula_counts(raw_f):
+                    if _parse_formula_components(raw_f):
                         if raw_f not in cues[target_lbl]["formulas"]:
                             cues[target_lbl]["formulas"].append(raw_f)
                         sent_adducts = _extract_adducts(sent)
@@ -995,11 +1289,40 @@ def _is_markush_smiles(smiles: str) -> bool:
     return bool(re.search(r"\[\*:\d+\]|\[\d+\*\]", smiles or ""))
 
 
+def _resolve_chembl_settings(
+    validation_config: Any,
+    *,
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+) -> tuple[bool, int, bool, bool]:
+    """Resolve effective ChEMBL flags from MoleculeValidationConfig when supplied."""
+    if validation_config is None:
+        return (
+            enable_chembl,
+            chembl_severity_threshold,
+            chembl_exempt_macrocycles,
+            chembl_exempt_carbenes,
+        )
+    return (
+        bool(getattr(validation_config, "enable_chembl_checks", enable_chembl)),
+        int(getattr(validation_config, "chembl_severity_threshold", chembl_severity_threshold)),
+        bool(getattr(validation_config, "chembl_exempt_macrocycles", chembl_exempt_macrocycles)),
+        bool(getattr(validation_config, "chembl_exempt_carbenes", chembl_exempt_carbenes)),
+    )
+
+
 def reverify_entity_with_finding(
     ent: Any,
     finding: OracleFinding,
     *,
     enable_chembl: bool = True,
+    chembl_severity_threshold: int = 5,
+    chembl_exempt_macrocycles: bool = False,
+    chembl_exempt_carbenes: bool = False,
+    allow_coordination_complexes: bool = False,
+    validation_config: Any = None,
 ) -> OracleFinding:
     """Re-verify a single entity against pre-resolved prose expectations in ``finding``.
 
@@ -1007,6 +1330,19 @@ def reverify_entity_with_finding(
     without re-parsing prose context or touching other entities.
     """
     from rdkit import Chem
+
+    (
+        eff_enable_chembl,
+        eff_sev_threshold,
+        eff_exempt_macro,
+        eff_exempt_carbene,
+    ) = _resolve_chembl_settings(
+        validation_config,
+        enable_chembl=enable_chembl,
+        chembl_severity_threshold=chembl_severity_threshold,
+        chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+        chembl_exempt_carbenes=chembl_exempt_carbenes,
+    )
 
     smiles = getattr(ent, "smiles", "")
     smiles_valid = getattr(ent, "smiles_valid", True)
@@ -1026,7 +1362,7 @@ def reverify_entity_with_finding(
         ent.oracle_notes = "; ".join(finding.reasons)
         return finding
 
-    mol = Chem.MolFromSmiles(smiles)
+    mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
     if mol is None:
         finding.passed = False
         finding.provenance_status = "mismatch_flagged"
@@ -1038,8 +1374,19 @@ def reverify_entity_with_finding(
         return finding
 
     # 1. ChEMBL structure check (skip dummy-atom Markush templates)
-    if enable_chembl and not is_markush:
-        chembl_issues = check_chembl_structure(mol)
+    if eff_enable_chembl and not is_markush:
+        if eff_sev_threshold == 5 and not eff_exempt_macro and not eff_exempt_carbene:
+            chembl_issues = check_chembl_structure(mol)
+        else:
+            try:
+                chembl_issues = check_chembl_structure(
+                    mol,
+                    severity_threshold=eff_sev_threshold,
+                    exempt_macrocycles=eff_exempt_macro,
+                    exempt_carbenes=eff_exempt_carbene,
+                )
+            except TypeError:
+                chembl_issues = check_chembl_structure(mol)
         if chembl_issues:
             finding.passed = False
             finding.reasons.append(f"ChEMBL structure issue: {', '.join(chembl_issues)}")
@@ -1076,7 +1423,10 @@ def reverify_entity_with_finding(
 
     # 2. Image vs prose-name connectivity conflict (gates the deterministic override)
     if finding.expected_smiles and not is_markush:
-        exp_mol = Chem.MolFromSmiles(finding.expected_smiles)
+        exp_mol = _parse_oracle_mol(
+            finding.expected_smiles,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
         if exp_mol is not None and not same_connectivity(mol, exp_mol):
             finding.connectivity_conflict = True
 
@@ -1152,6 +1502,11 @@ def verify_entities_with_oracle(
     context: str = "",
     *,
     enable_chembl: bool = True,
+    chembl_severity_threshold: int = 5,
+    chembl_exempt_macrocycles: bool = False,
+    chembl_exempt_carbenes: bool = False,
+    allow_coordination_complexes: bool = False,
+    validation_config: Any = None,
 ) -> list[OracleFinding]:
     """Run deterministic OCSR oracle checks on RDKit-valid entities.
 
@@ -1160,6 +1515,19 @@ def verify_entities_with_oracle(
     Sets ``provenance_status`` and ``oracle_notes`` directly on each entity.
     """
     from rdkit import Chem
+
+    (
+        eff_enable_chembl,
+        eff_sev_threshold,
+        eff_exempt_macro,
+        eff_exempt_carbene,
+    ) = _resolve_chembl_settings(
+        validation_config,
+        enable_chembl=enable_chembl,
+        chembl_severity_threshold=chembl_severity_threshold,
+        chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+        chembl_exempt_carbenes=chembl_exempt_carbenes,
+    )
 
     findings: list[OracleFinding] = []
     if not entities:
@@ -1226,7 +1594,10 @@ def verify_entities_with_oracle(
                     if not pair:
                         continue
                     eff_name, cand_smi = pair
-                    cand_mol = Chem.MolFromSmiles(cand_smi)
+                    cand_mol = _parse_oracle_mol(
+                    cand_smi,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
                     if cand_mol is None:
                         continue
                     finding.expected_member_iupac.append(eff_name)
@@ -1246,7 +1617,10 @@ def verify_entities_with_oracle(
                 if not pair:
                     continue
                 eff_name, cand_smi = pair
-                cand_mol = Chem.MolFromSmiles(cand_smi)
+                cand_mol = _parse_oracle_mol(
+                    cand_smi,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
                 if cand_mol is None:
                     continue
                 try:
@@ -1264,7 +1638,15 @@ def verify_entities_with_oracle(
                     finding.expected_substructure_smiles.append(rad_smi)
                     finding.expected_substructure_names.append(sub_name)
 
-        reverify_entity_with_finding(ent, finding, enable_chembl=enable_chembl)
+        reverify_entity_with_finding(
+            ent,
+            finding,
+            enable_chembl=eff_enable_chembl,
+            chembl_severity_threshold=eff_sev_threshold,
+            chembl_exempt_macrocycles=eff_exempt_macro,
+            chembl_exempt_carbenes=eff_exempt_carbene,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
         findings.append(finding)
 
     return findings
@@ -1279,6 +1661,8 @@ def verify_markush_example(
 ) -> tuple[Optional[str], OracleFinding]:
     """Assemble a Markush compound via `assemble_markush_single` and verify with the OCSR oracle."""
     from types import SimpleNamespace
+
+    from ae.core.schema.domain_tools.chemistry import assemble_markush_single
 
     assembled_smi, err = assemble_markush_single(scaffold_smiles, substituents)
     if assembled_smi is None:

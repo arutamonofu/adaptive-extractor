@@ -15,6 +15,10 @@ from typing import Any, Optional, Union
 
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.profile_utils import (
+    build_stage_fingerprint,
+    resolve_ingestion_profile,
+)
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
     Manifest,
@@ -23,9 +27,6 @@ from ae.ingestion.parsers.gemini.schemas import (
     TableParseResult,
 )
 from ae.ingestion.parsers.gemini.stages.context import extract_local_text_context
-from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
-    validate_and_correct_entities,
-)
 from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
     detect_visual_parse_silent_error,
 )
@@ -49,12 +50,18 @@ def _prepare_parse_prompt_components(
     caption: str,
     crops_count: int,
     context: str = "",
+    *,
+    visual_domain_profile: Any = None,
+    config: Any = None,
 ) -> tuple[str, str, str, str, str, type[VisualParseResult]]:
     """Load template and dynamic metadata/suffixes for a visual parse request."""
     desc = visual.description
     panel = f"Panel {getattr(visual, 'panel_label', '')}" if getattr(visual, "panel_label", None) else ""
     full_desc = f"{panel}: {desc}".strip(": ")
     ctx_text = context.strip() if context and context.strip() else "(none)"
+
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
+    enable_markush = True if profile is None else bool(profile.enable_markush)
 
     suffix_notes = ""
     panel_lbl = getattr(visual, "panel_label", None)
@@ -70,20 +77,58 @@ def _prepare_parse_prompt_components(
     elif visual.type == "chart":
         template = _read_prompt("chart.txt")
         schema_class = ChartParseResult
+    elif visual.type == "microscopy":
+        template = _read_prompt("chart.txt")
+        suffix_notes += (
+            "\n\nNote: This is a microscopy/characterization image. Extract any printed "
+            "scale bars, particle/feature dimensions, morphology descriptors, and embedded "
+            "quantitative overlays/annotations into chart_type, data_table, and annotations."
+        )
+        schema_class = ChartParseResult
+    elif visual.type == "mixed":
+        if profile is not None and str(profile.default_visual_type).lower() == "table":
+            template = _read_prompt("table.txt")
+            schema_class = TableParseResult
+        else:
+            template = _read_prompt("chart.txt")
+            schema_class = ChartParseResult
+        suffix_notes += (
+            "\n\nNote: Extract all visible quantitative data, labels, and annotations accurately."
+        )
     elif visual.type == "molecular_structure":
         template = _read_prompt("molecular_structure.txt")
+        if not enable_markush:
+            template = template.replace(" or expanded Markush series", "")
+            template = _strip_markush_guidelines(template)
         if panel_lbl:
-            suffix_notes += (
-                f"\n\nFocus: Extract ONLY the chemical entity/series for label '{panel_lbl}' "
-                f"as described in '{desc}'. Do not extract neighboring structures from the wider scheme "
-                f"or bare substituent fragments from a shared R-group legend as standalone entities."
-            )
+            if enable_markush:
+                suffix_notes += (
+                    f"\n\nFocus: Extract ONLY the chemical entity/series for label '{panel_lbl}' "
+                    f"as described in '{desc}'. Do not extract neighboring structures from the "
+                    "wider scheme or bare substituent fragments from a shared R-group legend as "
+                    "standalone entities."
+                )
+            else:
+                suffix_notes += (
+                    f"\n\nFocus: Extract ONLY the structure/entity for label '{panel_lbl}' "
+                    f"as described in '{desc}'."
+                )
         if crops_count > 1:
-            suffix_notes += (
-                "\n\nNote: Multiple cropped images are provided for this element "
-                "(e.g., core scaffold + separated R-group legend). Use all images together to assemble full structures."
-            )
+            if enable_markush:
+                suffix_notes += (
+                    "\n\nNote: Multiple cropped images are provided for this element "
+                    "(e.g., core scaffold + separated R-group legend). Use all images together "
+                    "to assemble full structures."
+                )
+            else:
+                suffix_notes += (
+                    "\n\nNote: Multiple cropped images are provided for this element. "
+                    "Use all images together to extract the complete structure."
+                )
         schema_class = MolecularParseResult
+    elif profile is not None:
+        template = _read_prompt("chart.txt")
+        schema_class = ChartParseResult
     else:
         raise ValueError(f"Unknown visual type: {visual.type}")
 
@@ -103,13 +148,35 @@ def compose_parse_prompt(
     caption: str,
     crops_count: int,
     context: str = "",
+    *,
+    visual_domain_profile: Any = None,
+    config: Any = None,
 ) -> tuple[str, type[VisualParseResult]]:
     """Compose the prompt and select the response schema based on visual type."""
     template, cap, full_desc, ctx_text, suffix_notes, schema_class = (
-        _prepare_parse_prompt_components(visual, caption, crops_count, context=context)
+        _prepare_parse_prompt_components(
+            visual,
+            caption,
+            crops_count,
+            context=context,
+            visual_domain_profile=visual_domain_profile,
+            config=config,
+        )
     )
     prompt = _substitute_parse_template(template, cap, full_desc, ctx_text) + suffix_notes
     return prompt, schema_class
+
+
+def _strip_markush_guidelines(sys_prompt: str) -> str:
+    """Remove Markush/R-group expansion rules when enable_markush is False."""
+    if "4. **Series & Markush expansion**:" in sys_prompt:
+        sys_prompt = sys_prompt.split("4. **Series & Markush expansion**:", 1)[0].rstrip()
+    filtered = [
+        ln
+        for ln in sys_prompt.splitlines()
+        if "markush" not in ln.lower() and "[*:1]" not in ln and "attachment_points" not in ln
+    ]
+    return "\n".join(filtered).strip()
 
 
 def split_parse_prompt(
@@ -117,11 +184,22 @@ def split_parse_prompt(
     caption: str,
     crops_count: int,
     context: str = "",
+    *,
+    visual_domain_profile: Any = None,
+    config: Any = None,
 ) -> tuple[str, str, type[VisualParseResult]]:
     """Split a visual parse prompt into static system_instruction and dynamic user prompt."""
     template, cap, full_desc, ctx_text, suffix_notes, schema_class = (
-        _prepare_parse_prompt_components(visual, caption, crops_count, context=context)
+        _prepare_parse_prompt_components(
+            visual,
+            caption,
+            crops_count,
+            context=context,
+            visual_domain_profile=visual_domain_profile,
+            config=config,
+        )
     )
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
     cap_marker = "Caption:"
     rules_marker = "\n### "
     if cap_marker in template and rules_marker in template:
@@ -130,6 +208,13 @@ def split_parse_prompt(
         task_line = template[:idx_cap].strip()
         dyn_tpl = template[idx_cap:idx_rules].strip()
         rules_block = template[idx_rules:].strip()
+        if (
+            visual.type == "molecular_structure"
+            and profile is not None
+            and not profile.enable_markush
+        ):
+            task_line = task_line.replace(" or expanded Markush series", "")
+            rules_block = _strip_markush_guidelines(rules_block)
         static_sys_prompt = f"{task_line}\n\n{rules_block}".strip()
         dynamic_user_prompt = _substitute_parse_template(dyn_tpl, cap, full_desc, ctx_text) + suffix_notes
         return static_sys_prompt, dynamic_user_prompt, schema_class
@@ -144,12 +229,25 @@ def parse_single_visual(
     config: Any,
     context: str = "",
     doc_id: Optional[str] = None,
+    *,
+    visual_domain_profile: Any = None,
 ) -> VisualParseResult:
     """Execute Gemini parsing for a single visual."""
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
     static_sys_prompt, dynamic_user_prompt, schema_class = split_parse_prompt(
-        visual, caption, len(crop_paths), context=context
+        visual,
+        caption,
+        len(crop_paths),
+        context=context,
+        visual_domain_profile=profile,
+        config=config,
     )
-    stage_cfg = config.gemini.get_stage_config("parse_visuals", sub_stage=visual.type)
+    stage_sub = (
+        visual.type
+        if visual.type in ("table", "chart", "molecule", "molecular_structure")
+        else "chart"
+    )
+    stage_cfg = config.gemini.get_stage_config("parse_visuals", sub_stage=stage_sub)
 
     # Adaptive thinking_level: single-page tables use 'low', multi-page tables keep configured level
     adaptive_tbl = getattr(getattr(config, "execution", None), "adaptive_table_thinking", None)
@@ -226,10 +324,21 @@ def parse_single_visual(
                 logger.warning(f"Silent-Error Guard retry failed for '{visual.id}': {retry_exc}")
 
     # Step 4: RDKit validation & semantic OCSR oracle self-correction for chemical structures
-    if isinstance(res, MolecularParseResult) and res.entities:
+    mol_cfg = getattr(config.gemini, "molecules", None) if hasattr(config, "gemini") else None
+    cfg_validate_rdkit = getattr(mol_cfg, "validate_rdkit", True) if mol_cfg is not None else True
+    should_run_rdkit = (
+        bool(profile.enable_rdkit) if profile is not None else bool(cfg_validate_rdkit)
+    )
+    if isinstance(res, MolecularParseResult) and res.entities and should_run_rdkit:
+        from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
+            validate_and_correct_entities,
+        )
+
         logger.info(f"Validating {len(res.entities)} chemical entities via RDKit for '{visual.id}'…")
-        mol_cfg = getattr(config.gemini, "molecules", None) if hasattr(config, "gemini") else None
         max_attempts = getattr(mol_cfg, "max_retries", 1) if mol_cfg is not None else 1
+        val_kwargs: dict[str, Any] = {}
+        if profile is not None:
+            val_kwargs["visual_domain_profile"] = profile
         corrected_entities, _ = validate_and_correct_entities(
             entities=res.entities,
             crop_paths=crop_paths,
@@ -239,6 +348,7 @@ def parse_single_visual(
             max_attempts=max_attempts,
             stage_name="rdkit_correction",
             context=context,
+            **val_kwargs,
         )
         res.entities = corrected_entities
 
@@ -251,8 +361,19 @@ def run_parse_visuals(
     crops: dict[str, list[Path]],
     artifacts: ArtifactManager,
     config: Any,
+    *,
+    visual_domain_profile: Any = None,
 ) -> dict[str, VisualParseResult]:
     """Execute Stage 04: parse data from cropped visuals in parallel."""
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
+    stage_fp = build_stage_fingerprint(
+        "parse_visuals",
+        config,
+        visual_domain_profile=profile,
+    )
+    if not artifacts.has_valid_stage_meta("parse_visuals", stage_fp):
+        artifacts.invalidate_from_stage("parse_visuals")
+
     results: dict[str, VisualParseResult] = {}
     pending_visuals: list[ManifestVisual] = []
 
@@ -262,7 +383,13 @@ def run_parse_visuals(
         if cached_file.exists():
             try:
                 raw_data = artifacts.load_json(cached_file)
-                _, schema_cls = compose_parse_prompt(vis, "", 1)
+                _, schema_cls = compose_parse_prompt(
+                    vis,
+                    "",
+                    1,
+                    visual_domain_profile=profile,
+                    config=config,
+                )
                 results[vis.id] = schema_cls.model_validate(raw_data)
                 continue
             except Exception as e:
@@ -288,6 +415,24 @@ def run_parse_visuals(
         f"Stage 04 [parse_visuals]: Parsing {len(pending_visuals)} visual(s) in parallel (workers={max_workers})…",
     )
 
+    def _fail_stub(v: ManifestVisual) -> VisualParseResult:
+        if v.type == "table":
+            return TableParseResult(status="failed", content="")
+        if v.type in ("chart", "microscopy", "mixed"):
+            return ChartParseResult(status="failed")
+        return MolecularParseResult(status="failed")
+
+    def _ctx_for(vis_item: ManifestVisual) -> str:
+        if not source_md:
+            return ""
+        ctx_kwargs: dict[str, Any] = {
+            "caption_map": caption_map,
+            "description": vis_item.description,
+        }
+        if profile is not None:
+            ctx_kwargs["enable_chemistry_callouts"] = profile.enable_chemistry_callouts
+        return extract_local_text_context(source_md, vis_item.id, **ctx_kwargs)
+
     failed_visuals: dict[str, Exception] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_id = {}
@@ -295,24 +440,15 @@ def run_parse_visuals(
             crop_list = crops.get(vis.id, [])
             if not crop_list:
                 logger.warning(f"No crop images found for visual '{vis.id}'. Marking as failed.")
-                results[vis.id] = (
-                    TableParseResult(status="failed", content="")
-                    if vis.type == "table"
-                    else ChartParseResult(status="failed")
-                    if vis.type == "chart"
-                    else MolecularParseResult(status="failed")
-                )
+                results[vis.id] = _fail_stub(vis)
                 continue
 
             cap = caption_map.get(vis.id, "")
-            vis_ctx = (
-                extract_local_text_context(
-                    source_md, vis.id, caption_map=caption_map, description=vis.description
-                )
-                if source_md
-                else ""
-            )
+            vis_ctx = _ctx_for(vis)
             ctx = contextvars.copy_context()
+            pv_kwargs: dict[str, Any] = {}
+            if profile is not None:
+                pv_kwargs["visual_domain_profile"] = profile
             future = executor.submit(
                 ctx.run,
                 parse_single_visual,
@@ -322,6 +458,7 @@ def run_parse_visuals(
                 cap,
                 config,
                 vis_ctx,
+                **pv_kwargs,
             )
             future_to_id[future] = vis.id
 
@@ -347,30 +484,28 @@ def run_parse_visuals(
             if not crop_list:
                 continue
             cap = caption_map.get(v_id, "")
-            vis_ctx = (
-                extract_local_text_context(
-                    source_md, vis.id, caption_map=caption_map, description=vis.description
-                )
-                if source_md
-                else ""
-            )
+            vis_ctx = _ctx_for(vis)
             time.sleep(2.0)
             try:
-                res = parse_single_visual(client, vis, crop_list, cap, config, context=vis_ctx)
+                pv_kwargs = {"visual_domain_profile": profile} if profile is not None else {}
+                res = parse_single_visual(
+                    client,
+                    vis,
+                    crop_list,
+                    cap,
+                    config,
+                    context=vis_ctx,
+                    **pv_kwargs,
+                )
                 results[v_id] = res
                 artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", res)
                 del failed_visuals[v_id]
             except Exception as retry_exc:
                 logger.error(f"Retry failed for visual '{v_id}': {retry_exc}")
-                results[v_id] = (
-                    TableParseResult(status="failed", content="")
-                    if vis.type == "table"
-                    else ChartParseResult(status="failed")
-                    if vis.type == "chart"
-                    else MolecularParseResult(status="failed")
-                )
+                results[v_id] = _fail_stub(vis)
                 artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", results[v_id])
 
+    artifacts.write_stage_meta("parse_visuals", stage_fp)
     logger.info(f"Stage 04 [parse_visuals]: Completed parsing for {len(results)} visual(s).")
     return results
 

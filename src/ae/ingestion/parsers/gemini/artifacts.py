@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -19,9 +20,17 @@ STAGES = [
     "parse_visuals",
 ]
 
+_STAGE_ALIASES = {
+    "classify": "manifest_visuals",
+    "segment_and_crop_visuals_atoms": "segment_and_crop_visuals_elements",
+}
+
 
 class ArtifactManager:
     """Manages reading, writing, and stage invalidation for ingestion artifacts."""
+
+    STAGE_META_VERSION: int = 1
+    STAGE_META_FILENAME: str = ".stage_meta.json"
 
     def __init__(
         self,
@@ -360,20 +369,113 @@ class ArtifactManager:
         )
 
     # ------------------------------------------------------------------
+    # Stage Metadata Fingerprinting (.stage_meta.json)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _canonicalize_stage_name(stage_name: str) -> str:
+        canonical = _STAGE_ALIASES.get(stage_name, stage_name)
+        if canonical not in STAGES:
+            raise ValueError(f"Unknown stage: {stage_name}. Valid stages: {STAGES}")
+        return canonical
+
+    def stage_dir(self, stage_name: str) -> Path:
+        """Return the directory path for a canonical ingestion stage."""
+        canonical = self._canonicalize_stage_name(stage_name)
+        if canonical == "parse_text":
+            return self.parse_text_dir
+        if canonical == "manifest_visuals":
+            return self.manifest_dir
+        if canonical == "segment_and_crop_visuals_elements":
+            return self.segment_and_crop_dir
+        return self.parse_dir
+
+    def stage_meta_path(self, stage_name: str) -> Path:
+        """Return the .stage_meta.json path for a stage."""
+        return self.stage_dir(stage_name) / self.STAGE_META_FILENAME
+
+    @classmethod
+    def compute_fingerprint_hash(cls, fingerprint: Any) -> str:
+        """Compute deterministic SHA-256 hex digest of a fingerprint payload."""
+        payload = cls._to_jsonable(fingerprint)
+        serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    def write_stage_meta(
+        self,
+        stage_name: str,
+        fingerprint: Any,
+        *,
+        schema_version: Optional[int] = None,
+    ) -> Path:
+        """Write versioned .stage_meta.json fingerprint into the stage directory."""
+        canonical = self._canonicalize_stage_name(stage_name)
+        version = self.STAGE_META_VERSION if schema_version is None else int(schema_version)
+        norm_fp = self._to_jsonable(fingerprint)
+        meta_path = self.stage_meta_path(canonical)
+        payload = {
+            "schema_version": version,
+            "meta_version": version,
+            "stage": canonical,
+            "fingerprint_hash": self.compute_fingerprint_hash(norm_fp),
+            "fingerprint": norm_fp,
+        }
+        self.save_json(meta_path, payload)
+        return meta_path
+
+    def is_stage_cache_valid(
+        self,
+        stage_name: str,
+        fingerprint: Any = None,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> bool:
+        """Return True iff .stage_meta.json matches schema_version and fingerprint."""
+        canonical = self._canonicalize_stage_name(stage_name)
+        meta_path = self.stage_meta_path(canonical)
+        if not meta_path.exists() or meta_path.stat().st_size == 0:
+            return False
+        try:
+            data = self.load_json(meta_path)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+
+        target_version = (
+            self.STAGE_META_VERSION if expected_version is None else int(expected_version)
+        )
+        stored_version = data.get("schema_version", data.get("meta_version"))
+        if stored_version != target_version:
+            return False
+
+        if fingerprint is not None:
+            expected_hash = self.compute_fingerprint_hash(fingerprint)
+            if "fingerprint_hash" in data:
+                if data["fingerprint_hash"] != expected_hash:
+                    return False
+            elif "fingerprint" in data:
+                if self.compute_fingerprint_hash(data["fingerprint"]) != expected_hash:
+                    return False
+            else:
+                return False
+
+        return True
+
+    def has_valid_stage_meta(self, stage_name: str, fingerprint: Any = None) -> bool:
+        """Validate existing .stage_meta.json without invalidating legacy metadata-free caches."""
+        meta_path = self.stage_meta_path(stage_name)
+        if not meta_path.exists():
+            return True
+        return self.is_stage_cache_valid(stage_name, fingerprint=fingerprint)
+
+    # ------------------------------------------------------------------
     # Invalidation & Resumption
     # ------------------------------------------------------------------
 
     def invalidate_from_stage(self, stage_name: str) -> None:
         """Delete artifacts for stage_name and all subsequent stages."""
-        stage_aliases = {
-            "classify": "manifest_visuals",
-            "segment_and_crop_visuals_atoms": "segment_and_crop_visuals_elements",
-        }
-        stage_name = stage_aliases.get(stage_name, stage_name)
-        if stage_name not in STAGES:
-            raise ValueError(
-                f"Unknown stage: {stage_name}. Valid stages: {STAGES}",
-            )
+        stage_name = self._canonicalize_stage_name(stage_name)
 
         start_idx = STAGES.index(stage_name)
         stages_to_clear = STAGES[start_idx:]

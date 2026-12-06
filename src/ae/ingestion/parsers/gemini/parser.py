@@ -6,7 +6,7 @@ import contextlib
 import logging
 import shutil
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import pymupdf as fitz
 
@@ -15,6 +15,10 @@ from ae.core.exceptions import GeminiEmptyResponseError, GeminiMaxTokensError
 from ae.ingestion.parsers.base import BaseParser
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchRequestSpec, GeminiClient
+from ae.ingestion.parsers.gemini.profile_utils import (
+    build_stage_fingerprint,
+    resolve_ingestion_profile,
+)
 from ae.ingestion.parsers.gemini.schemas import Manifest
 from ae.ingestion.parsers.gemini.stages import (
     run_manifest_visuals,
@@ -55,7 +59,11 @@ class GeminiParser(BaseParser):
     4. render_manifest: Lightweight manifest stubs <visual id="{id}" type="{type}"> into document.md
     """
 
-    def __init__(self, config: IngestionConfig) -> None:
+    def __init__(
+        self,
+        config: IngestionConfig,
+        visual_domain_profile: Any = None,
+    ) -> None:
         if config is None:
             raise ValueError("IngestionConfig is required for GeminiParser")
 
@@ -64,6 +72,9 @@ class GeminiParser(BaseParser):
         if self._gemini_cfg is None:
             raise ValueError("GeminiParser requires a 'gemini' section in IngestionConfig")
 
+        self.visual_domain_profile = resolve_ingestion_profile(
+            config, visual_domain_profile
+        )
         self._api_key = self._resolve_api_key()
         self._client: Optional[GeminiClient] = None
         logger.info("Initialised GeminiParser (Ingestion v2).")
@@ -149,12 +160,18 @@ class GeminiParser(BaseParser):
                 self.cfg,
             )
 
+            manifest_kwargs = (
+                {"visual_domain_profile": self.visual_domain_profile}
+                if self.visual_domain_profile is not None
+                else {}
+            )
             manifest = run_manifest_visuals(
                 self.client,
                 placeholders,
                 artifacts,
                 self.cfg,
                 total_pages=total_pages,
+                **manifest_kwargs,
             )
 
             # Stage 4: render_manifest (embeds lightweight manifest stubs)
@@ -203,6 +220,10 @@ class GeminiParser(BaseParser):
 
                 with fitz.open(pdf_path) as pdf_doc:
                     total_pages = len(pdf_doc)
+
+                fp_s1 = build_stage_fingerprint("parse_text", self.cfg)
+                if not artifacts.has_valid_stage_meta("parse_text", fp_s1):
+                    artifacts.invalidate_from_stage("parse_text")
 
                 if artifacts.has_parse_text_artifact():
                     clean_md, placeholders = run_parse_text(
@@ -358,6 +379,7 @@ class GeminiParser(BaseParser):
                         chunk_texts,
                         artifacts,
                         save_artifacts=not has_unresolved_visual_errors,
+                        config=self.cfg,
                     )
                     state["clean_md"] = clean_md
                     state["placeholders"] = placeholders
@@ -370,13 +392,29 @@ class GeminiParser(BaseParser):
                     shutil.rmtree(td, ignore_errors=True)
 
         # 2. Render page previews and prepare Stage 2 (classify) batch specs
+        fp_s2 = build_stage_fingerprint(
+            "manifest_visuals",
+            self.cfg,
+            visual_domain_profile=self.visual_domain_profile,
+        )
+        classify_kwargs = (
+            {"visual_domain_profile": self.visual_domain_profile}
+            if self.visual_domain_profile is not None
+            else {}
+        )
         classify_specs: list[BatchRequestSpec] = []
         for pdf_path, state in doc_states.items():
             artifacts = state["artifacts"]
             placeholders = state["placeholders"]
+            if not artifacts.has_valid_stage_meta("manifest_visuals", fp_s2):
+                artifacts.invalidate_from_stage("manifest_visuals")
             run_render_pages_with_visuals(pdf_path, placeholders, artifacts, self.cfg)
             spec = build_manifest_visuals_batch_spec(
-                placeholders, artifacts, self.cfg, total_pages=state.get("total_pages")
+                placeholders,
+                artifacts,
+                self.cfg,
+                total_pages=state.get("total_pages"),
+                **classify_kwargs,
             )
             if spec is not None:
                 classify_specs.append(spec)
@@ -397,7 +435,12 @@ class GeminiParser(BaseParser):
             with self.client.doc_scope(artifacts.doc_name):
                 if artifacts.has_manifest_artifact():
                     manifest = run_manifest_visuals(
-                        self.client, placeholders, artifacts, self.cfg, total_pages=total_pages
+                        self.client,
+                        placeholders,
+                        artifacts,
+                        self.cfg,
+                        total_pages=total_pages,
+                        **classify_kwargs,
                     )
                 else:
                     c_key = f"{artifacts.doc_name}__classify"
@@ -410,8 +453,10 @@ class GeminiParser(BaseParser):
                             artifacts,
                             self.cfg,
                             total_pages=total_pages,
+                            **classify_kwargs,
                         )
                         artifacts.save_json(artifacts.manifest_json_path, manifest)
+                        artifacts.write_stage_meta("manifest_visuals", fp_s2)
                     elif (
                         c_res is not None
                         and getattr(c_res, "error_type", None) == "GeminiMaxTokensError"
@@ -430,15 +475,22 @@ class GeminiParser(BaseParser):
                             self.cfg,
                             total_pages=total_pages,
                             initial_max_tokens_exc=exc,
+                            **classify_kwargs,
                         )
                         artifacts.save_json(artifacts.manifest_json_path, manifest)
+                        artifacts.write_stage_meta("manifest_visuals", fp_s2)
                     else:
                         logger.warning(
                             f"Batch classify failed for '{artifacts.doc_name}' "
                             f"({getattr(c_res, 'error', None)}); falling back to sync."
                         )
                         manifest = run_manifest_visuals(
-                            self.client, placeholders, artifacts, self.cfg, total_pages=total_pages
+                            self.client,
+                            placeholders,
+                            artifacts,
+                            self.cfg,
+                            total_pages=total_pages,
+                            **classify_kwargs,
                         )
 
                 manifest_md = run_render_manifest(clean_md, manifest, artifacts, self.client)

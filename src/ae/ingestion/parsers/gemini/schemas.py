@@ -34,7 +34,7 @@ class PlaceholderItem(BaseModel):
 # Stage 2: Manifest & Classification
 # ---------------------------------------------------------------------------
 
-VisualType = Literal["table", "chart", "molecular_structure", "mixed"]
+VisualType = Literal["table", "chart", "molecular_structure", "mixed", "microscopy"]
 
 
 class ManifestVisual(BaseModel):
@@ -85,7 +85,9 @@ class ElementManifestItem(BaseModel):
         validation_alias=AliasChoices("element_id", "atom_id"),
         description="Unique element ID, e.g. 'elem_1', 'mol_4a_4l', 'panel_a'",
     )
-    type: Literal["table", "chart", "molecular_structure"] = Field(description="Element modality")
+    type: Literal["table", "chart", "molecular_structure", "microscopy"] = Field(
+        description="Element modality"
+    )
     page_index: int = Field(default=0, description="0-based index of visual crop page fragment")
     label: str = Field(default="", description="Label visible on image, e.g. '1', '3a-3j', '(a)'")
     description: str = Field(description="Guidance for what to tightly include in element bbox")
@@ -117,7 +119,7 @@ class VisualDecomposition(BaseModel):
             "embedded drawings in tables, multi-panel figures, or annotation callout boxes"
         ),
     )
-    single_type: Optional[Literal["table", "chart", "molecular_structure"]] = None
+    single_type: Optional[Literal["table", "chart", "molecular_structure", "microscopy"]] = None
     composition_template: Optional[str] = Field(
         default=None,
         description=(

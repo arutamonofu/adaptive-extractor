@@ -17,6 +17,10 @@ import pymupdf as fitz
 from ae.core.exceptions import GeminiMaxTokensError
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchRequestSpec, GeminiClient
+from ae.ingestion.parsers.gemini.profile_utils import (
+    build_stage_fingerprint,
+    resolve_ingestion_profile,
+)
 from ae.ingestion.parsers.gemini.schemas import (
     Manifest,
     ManifestVisual,
@@ -45,14 +49,54 @@ def _read_prompt_template() -> str:
     return prompt_file.read_text(encoding="utf-8")
 
 
-def _split_manifest_prompt_template() -> tuple[str, str]:
-    """Split manifest_visuals.txt into static system_instruction and dynamic user prompt."""
+def build_manifest_system_instruction(
+    config: Any = None,
+    *,
+    keep_microscopy: Optional[bool] = None,
+    visual_domain_profile: Any = None,
+) -> str:
+    """Build the Stage 02 manifest system instruction conditioned on visual_domain_profile."""
     template = _read_prompt_template()
     marker = "Placeholders:"
     if marker in template:
+        sys_inst = template[: template.index(marker)].strip()
+    else:
+        sys_inst = template.replace("{placeholders_list}", "").strip()
+
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
+    eff_keep_microscopy = (
+        bool(keep_microscopy)
+        if keep_microscopy is not None
+        else (bool(profile.keep_microscopy) if profile is not None else False)
+    )
+    if eff_keep_microscopy:
+        sys_inst = sys_inst.replace("microscopy/gels, ", "")
+        sys_inst = sys_inst.replace(
+            "or combinations thereof (`mixed`).",
+            "characterization/microscopy images (`microscopy`, e.g. TEM/SEM/AFM with scale bars "
+            "or morphology data), or combinations thereof (`mixed`).",
+        )
+    return sys_inst
+
+
+def _split_manifest_prompt_template(
+    config: Any = None,
+    *,
+    keep_microscopy: Optional[bool] = None,
+    visual_domain_profile: Any = None,
+) -> tuple[str, str]:
+    """Split manifest_visuals.txt into profile-conditioned instructions and user prompt."""
+    template = _read_prompt_template()
+    marker = "Placeholders:"
+    sys_inst = build_manifest_system_instruction(
+        config,
+        keep_microscopy=keep_microscopy,
+        visual_domain_profile=visual_domain_profile,
+    )
+    if marker in template:
         idx = template.index(marker)
-        return template[:idx].strip(), template[idx:].strip()
-    return template.replace("{placeholders_list}", "").strip(), "Placeholders:\n{placeholders_list}"
+        return sys_inst, template[idx:].strip()
+    return sys_inst, "Placeholders:\n{placeholders_list}"
 
 
 def get_required_pages(
@@ -385,6 +429,7 @@ def validate_and_retry_manifest(
     *,
     total_pages: Optional[int] = None,
     initial_max_tokens_exc: Optional[GeminiMaxTokensError] = None,
+    visual_domain_profile: Any = None,
 ) -> Manifest:
     """Reconcile manifest and retry once at temperature >= 0.5 if Stage 2 silent/truncation error occurs."""
     manifest: Optional[Manifest] = None
@@ -409,7 +454,10 @@ def validate_and_retry_manifest(
     if hasattr(client, "record_event"):
         client.record_event("silent_error_retries")
 
-    static_sys_prompt, user_tpl = _split_manifest_prompt_template()
+    static_sys_prompt, user_tpl = _split_manifest_prompt_template(
+        cfg,
+        visual_domain_profile=visual_domain_profile,
+    )
     contents = _build_manifest_contents(
         placeholders, artifacts, user_template=user_tpl, total_pages=total_pages
     )
@@ -474,6 +522,7 @@ def run_manifest_visuals(
     file_handle: Any = None,
     *,
     total_pages: Optional[int] = None,
+    visual_domain_profile: Any = None,
 ) -> Manifest:
     """Execute Stage 02: manifest visuals from placeholders and page previews."""
     if isinstance(placeholders_or_handle, list):
@@ -485,6 +534,14 @@ def run_manifest_visuals(
         artifacts = config_or_artifacts
         cfg = config
 
+    stage_fp = build_stage_fingerprint(
+        "manifest_visuals",
+        cfg,
+        visual_domain_profile=visual_domain_profile,
+    )
+    if not artifacts.has_valid_stage_meta("manifest_visuals", stage_fp):
+        artifacts.invalidate_from_stage("manifest_visuals")
+
     if artifacts.has_manifest_artifact():
         logger.info(f"Stage 02 [manifest_visuals]: Reusing cached manifest for '{artifacts.doc_name}'")
         raw = artifacts.load_json(artifacts.manifest_json_path)
@@ -494,13 +551,17 @@ def run_manifest_visuals(
         logger.info("Stage 02 [manifest_visuals]: No placeholders found. Creating empty manifest.")
         empty_manifest = Manifest(visuals=[], discarded_ids=[])
         artifacts.save_json(artifacts.manifest_json_path, empty_manifest)
+        artifacts.write_stage_meta("manifest_visuals", stage_fp)
         return empty_manifest
 
     logger.info(
         f"Stage 02 [manifest_visuals]: Classifying {len(placeholders)} placeholders via Gemini…",
     )
     stage_cfg = cfg.gemini.get_stage_config("classify")
-    static_sys_prompt, user_tpl = _split_manifest_prompt_template()
+    static_sys_prompt, user_tpl = _split_manifest_prompt_template(
+        cfg,
+        visual_domain_profile=visual_domain_profile,
+    )
     contents = _build_manifest_contents(
         placeholders, artifacts, user_template=user_tpl, total_pages=total_pages
     )
@@ -533,8 +594,10 @@ def run_manifest_visuals(
         cfg,
         total_pages=total_pages,
         initial_max_tokens_exc=initial_max_tokens_exc,
+        visual_domain_profile=visual_domain_profile,
     )
     artifacts.save_json(artifacts.manifest_json_path, manifest)
+    artifacts.write_stage_meta("manifest_visuals", stage_fp)
 
     total_visuals = len(manifest.visuals)
     logger.info(
@@ -554,17 +617,30 @@ def build_manifest_visuals_batch_spec(
     cfg: Any,
     *,
     total_pages: Optional[int] = None,
+    visual_domain_profile: Any = None,
 ) -> Optional[BatchRequestSpec]:
     """Prepare a BatchRequestSpec for Stage 02 manifest classification if not already cached."""
+    stage_fp = build_stage_fingerprint(
+        "manifest_visuals",
+        cfg,
+        visual_domain_profile=visual_domain_profile,
+    )
+    if not artifacts.has_valid_stage_meta("manifest_visuals", stage_fp):
+        artifacts.invalidate_from_stage("manifest_visuals")
+
     if artifacts.has_manifest_artifact():
         return None
     if not placeholders:
         empty_manifest = Manifest(visuals=[], discarded_ids=[])
         artifacts.save_json(artifacts.manifest_json_path, empty_manifest)
+        artifacts.write_stage_meta("manifest_visuals", stage_fp)
         return None
 
     stage_cfg = cfg.gemini.get_stage_config("classify")
-    static_sys_prompt, user_tpl = _split_manifest_prompt_template()
+    static_sys_prompt, user_tpl = _split_manifest_prompt_template(
+        cfg,
+        visual_domain_profile=visual_domain_profile,
+    )
     contents = _build_manifest_contents(
         placeholders, artifacts, user_template=user_tpl, total_pages=total_pages
     )

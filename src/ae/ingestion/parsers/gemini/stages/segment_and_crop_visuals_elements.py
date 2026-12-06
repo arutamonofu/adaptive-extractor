@@ -19,6 +19,10 @@ from PIL import Image, ImageDraw
 
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.profile_utils import (
+    build_stage_fingerprint,
+    resolve_ingestion_profile,
+)
 from ae.ingestion.parsers.gemini.schemas import (
     ElementLocalizationResult,
     ElementManifestItem,
@@ -226,11 +230,22 @@ def run_localize_visuals(
     artifacts: ArtifactManager,
     config: Any,
     pdf_path: Optional[Path] = None,
+    *,
+    visual_domain_profile: Any = None,
 ) -> dict[int, PageLocalization]:
     """Stage 03: Localize bounding boxes for each page containing visuals."""
+    stage_fp = build_stage_fingerprint(
+        "segment_and_crop_visuals_elements",
+        config,
+        visual_domain_profile=visual_domain_profile,
+    )
+    if not artifacts.has_valid_stage_meta("segment_and_crop_visuals_elements", stage_fp):
+        artifacts.invalidate_from_stage("segment_and_crop_visuals_elements")
+
     if not manifest.visuals:
         logger.info("Manifest has zero visuals. Skipping localization.")
         artifacts.mark_visual_bboxes_empty()
+        artifacts.write_stage_meta("segment_and_crop_visuals_elements", stage_fp)
         return {}
 
     needed_pages = sorted({p for v in manifest.visuals for p in v.pages})
@@ -263,6 +278,7 @@ def run_localize_visuals(
         artifacts.save_page_bboxes(p_num, loc)
         results[p_num] = loc
 
+    artifacts.write_stage_meta("segment_and_crop_visuals_elements", stage_fp)
     return results
 
 
@@ -375,6 +391,7 @@ def generate_debug_overlay(
         "table": "blue",
         "chart": "green",
         "mixed": "purple",
+        "microscopy": "teal",
     }
 
     try:
@@ -461,6 +478,9 @@ def run_crop_visuals(
     finally:
         doc.close()
 
+    stage_fp = build_stage_fingerprint("segment_and_crop_visuals_elements", config)
+    artifacts.write_stage_meta("segment_and_crop_visuals_elements", stage_fp)
+
     logger.info(
         f"Completed cropping {sum(len(c) for c in crops_by_visual.values())} crop file(s) "
         f"across {len(crops_by_visual)} visual(s).",
@@ -487,6 +507,46 @@ def run_segment_and_crop(
 # ==============================================================================
 
 
+def build_decomposition_system_instruction(
+    config: Any = None,
+    *,
+    visual_domain_profile: Any = None,
+) -> tuple[str, str]:
+    """Build profile-conditioned (system_instruction, user_template) for visual decomposition."""
+    static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_visuals_segmentations_prompt())
+    profile = resolve_ingestion_profile(config, visual_domain_profile)
+    if profile is not None:
+        if not profile.enable_markush or not profile.enable_ocsr:
+            filtered_lines: list[str] = []
+            for line in static_sys_prompt.splitlines():
+                lower = line.lower()
+                if not profile.enable_ocsr and (
+                    "molecular_structure" in lower
+                    or "reaction scheme" in lower
+                    or "bioactivity callout" in lower
+                    or "chemical structures" in lower
+                ):
+                    continue
+                if not profile.enable_markush and (
+                    "markush" in lower or "r-group" in lower or "substituent" in lower
+                ):
+                    continue
+                filtered_lines.append(line)
+            static_sys_prompt = "\n".join(filtered_lines).strip()
+            if not profile.enable_ocsr:
+                static_sys_prompt += (
+                    "\n\n### Domain Scope\n"
+                    "- Focus strictly on charts, tables, microscopy/characterization panels, "
+                    "and printed measurements/annotations without inventing molecular SMILES."
+                )
+        if profile.keep_microscopy:
+            static_sys_prompt += (
+                "\n- **`microscopy`**: A single micrograph/characterization image "
+                "(e.g. TEM/SEM/AFM) with its scale bar and embedded annotations."
+            )
+    return static_sys_prompt, user_tpl
+
+
 def decompose_visual(
     client: GeminiClient,
     visual_id: str,
@@ -497,6 +557,8 @@ def decompose_visual(
     config: Any,
     description: str = "",
     local_context: str = "",
+    *,
+    visual_domain_profile: Any = None,
 ) -> VisualDecomposition:
     """Analyze and segment/decompose a cropped visual into single or composite with elements."""
     cached_path = artifacts.decompositions_dir / f"{visual_id}.json"
@@ -505,7 +567,10 @@ def decompose_visual(
         data = artifacts.load_json(cached_path)
         return VisualDecomposition.model_validate(data)
 
-    static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_visuals_segmentations_prompt())
+    static_sys_prompt, user_tpl = build_decomposition_system_instruction(
+        config,
+        visual_domain_profile=visual_domain_profile,
+    )
     prompt = (
         user_tpl.replace("{visual_id}", visual_id)
         .replace("{block_id}", visual_id)
@@ -691,7 +756,7 @@ def extract_element_localization_from_decomposition(
             element_type_map = {e.element_id: e.type for e in decomp.elements}
             debug_boxes: list[tuple[str, list[int], str]] = []
             for box in valid_boxes:
-                e_type = element_type_map.get(box.id, "molecular_structure")
+                e_type = element_type_map.get(box.id, "mixed")
                 debug_boxes.append((box.id, box.box_2d, e_type))
                 for idx, extra in enumerate(box.extra_boxes_2d, start=1):
                     debug_boxes.append((f"{box.id}[+{idx}]", extra, e_type))
@@ -768,7 +833,7 @@ def localize_elements(
         for box in loc_result.boxes:
             if not box.found:
                 continue
-            e_type = element_type_map.get(box.id, "molecular_structure")
+            e_type = element_type_map.get(box.id, "mixed")
             debug_boxes.append((box.id, box.box_2d, e_type))
             for idx, extra in enumerate(box.extra_boxes_2d, start=1):
                 debug_boxes.append((f"{box.id}[+{idx}]", extra, e_type))

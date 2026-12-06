@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from ae.core.cli import run_cli_use_case
+from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
 from ae.core.storage import DocumentRepository
 from ae.ingestion.use_case import (
@@ -83,6 +83,8 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help="Override output ingestion directory (defaults to configured paths.ingestion_dir)",
     )
 
+    add_dataset_arguments(parser)
+
     parser.add_argument(
         "paths",
         nargs="*",
@@ -153,6 +155,11 @@ def ingest_command(argv: Optional[list] = None) -> int:
         cancel_event: threading.Event,
     ) -> IngestDocumentsRequest:
         args_container["args"] = args
+
+        if getattr(args, "dataset_root", None):
+            ds_root = settings.paths.dataset_root or Path(args.dataset_root)
+            if not ds_root.exists():
+                raise FileNotFoundError(f"Dataset root directory does not exist: {ds_root}")
 
         # Get PDF directory from config
         pdf_dir = settings.paths.pdf_dir

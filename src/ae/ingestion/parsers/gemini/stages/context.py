@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Any, Optional
+
+from ae.ingestion.parsers.gemini.profile_utils import resolve_ingestion_profile
 
 _ANY_VISUAL_RE = re.compile(
     r"<visual\s+id=[\"'](?P<id>[^\"']+)[\"'][^>]*>(?P<body>.*?)</visual>"
@@ -250,14 +252,35 @@ def _select_callout_paragraphs(
     return callout_paras
 
 
+def _should_extract_chemistry_callouts(
+    *,
+    enable_chemistry_callouts: Optional[bool] = None,
+    visual_domain_profile: Any = None,
+) -> bool:
+    if enable_chemistry_callouts is not None:
+        return bool(enable_chemistry_callouts)
+    if visual_domain_profile is not None:
+        resolved = resolve_ingestion_profile(explicit_profile=visual_domain_profile)
+        if resolved is not None:
+            return bool(resolved.enable_chemistry_callouts)
+    return True
+
+
 def extract_element_callout_context(
     doc_md: str,
     element_label: str,
     *,
     exclude_text: str = "",
     max_callout_chars: int = 1200,
+    enable_chemistry_callouts: Optional[bool] = None,
+    visual_domain_profile: Any = None,
 ) -> str:
     """Extract callout paragraphs focused specifically on a composite element's compound label/range."""
+    if not _should_extract_chemistry_callouts(
+        enable_chemistry_callouts=enable_chemistry_callouts,
+        visual_domain_profile=visual_domain_profile,
+    ):
+        return ""
     if not doc_md or not doc_md.strip() or not element_label or not element_label.strip():
         return ""
     tokens = _extract_target_compound_tokens("", extra_tokens=[element_label])
@@ -287,6 +310,8 @@ def extract_local_text_context(
     max_callout_chars: int = 2000,
     description: str = "",
     extra_tokens: Optional[list[str]] = None,
+    enable_chemistry_callouts: Optional[bool] = None,
+    visual_domain_profile: Any = None,
 ) -> str:
     """Extract N±1 page-window prose, cross-referenced paragraphs, and in-text callouts.
 
@@ -368,21 +393,25 @@ def extract_local_text_context(
         if ref_paras:
             sections.append("Cross-referenced paragraphs:\n" + "\n\n".join(ref_paras))
 
-    # Extract in-text callouts for compound IDs mentioned in caption/description (e.g. experimental IUPAC/HRMS)
-    caption = (caption_map or {}).get(visual_id, "")
-    compound_tokens = _extract_target_compound_tokens(
-        caption, description, extra_tokens=extra_tokens
-    )
-    if compound_tokens and (extra_tokens or not visual_id.lower().startswith("unlabeled")):
-        already_included = window_text + "\n" + "\n".join(ref_paras)
-        callout_paras = _select_callout_paragraphs(
-            paragraphs,
-            compound_tokens,
-            already_included=already_included,
-            max_callout_chars=max_callout_chars,
+    # Extract in-text callouts for compound IDs only when chemistry callout extraction is active
+    if _should_extract_chemistry_callouts(
+        enable_chemistry_callouts=enable_chemistry_callouts,
+        visual_domain_profile=visual_domain_profile,
+    ):
+        caption = (caption_map or {}).get(visual_id, "")
+        compound_tokens = _extract_target_compound_tokens(
+            caption, description, extra_tokens=extra_tokens
         )
-        if callout_paras:
-            sections.append("In-text callouts:\n" + "\n\n".join(callout_paras))
+        if compound_tokens and (extra_tokens or not visual_id.lower().startswith("unlabeled")):
+            already_included = window_text + "\n" + "\n".join(ref_paras)
+            callout_paras = _select_callout_paragraphs(
+                paragraphs,
+                compound_tokens,
+                already_included=already_included,
+                max_callout_chars=max_callout_chars,
+            )
+            if callout_paras:
+                sections.append("In-text callouts:\n" + "\n\n".join(callout_paras))
 
     return "\n\n".join(sections).strip()
 
