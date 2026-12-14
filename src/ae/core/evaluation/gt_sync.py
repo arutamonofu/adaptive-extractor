@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any, Sequence
@@ -11,7 +13,38 @@ import pandas as pd
 
 from ae.core.storage.ground_truth import ID_COLUMNS
 from ae.core.storage.splits import load_all_splits
-from ae.core.utils import normalize_document_key
+from ae.core.utils import atomic_write_bytes, normalize_document_key
+
+
+def _split_csv_raw_records(data: bytes) -> list[bytes]:
+    """Split CSV bytes into exact raw record byte slices (header + rows)."""
+    records: list[bytes] = []
+    start = 0
+    in_quotes = False
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        if b == 0x22:  # '"'
+            if in_quotes and i + 1 < n and data[i + 1] == 0x22:
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes and b == 0x0A:  # '\n'
+            records.append(data[start : i + 1])
+            start = i + 1
+        i += 1
+    if start < n:
+        records.append(data[start:n])
+    return records
+
+
+def _serialize_csv_row(values: Sequence[str], lineterminator: str) -> bytes:
+    """Serialize a single CSV row using standard quoting and target line terminator."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator=lineterminator)
+    writer.writerow(values)
+    return buf.getvalue().encode("utf-8")
 
 
 def _find_id_column(df: pd.DataFrame, csv_path: Path) -> str:
@@ -63,19 +96,35 @@ def sync_interim_gt_splits(
         if not required_path.exists():
             raise FileNotFoundError(f"Required GT sync file not found: {required_path}")
 
+    if any(s.strip().lower() == "test" for s in sync_splits):
+        raise ValueError("Cannot include 'test' in sync_splits; test split must remain immutable.")
+
     all_splits = load_all_splits(splits_path, normalize_keys=True)
+    sync_splits_lower = {s.strip().lower() for s in sync_splits}
     sync_doc_keys: set[str] = set()
-    for split_name in sync_splits:
-        if split_name in all_splits:
-            sync_doc_keys.update(all_splits[split_name])
-        elif split_name.strip().lower() in all_splits:
-            sync_doc_keys.update(all_splits[split_name.strip().lower()])
+    test_doc_keys: set[str] = set()
+    for split_name, split_keys in all_splits.items():
+        norm_split = split_name.strip().lower()
+        if norm_split == "test":
+            test_doc_keys.update(split_keys)
+        if norm_split in sync_splits_lower:
+            sync_doc_keys.update(split_keys)
+
+    if not sync_doc_keys.isdisjoint(test_doc_keys):
+        overlap = sorted(sync_doc_keys & test_doc_keys)
+        raise RuntimeError(
+            f"GT sync invariant violated: sync_splits overlap with test split for {overlap}"
+        )
 
     raw_bytes = interim_gt_path.read_bytes()
-    lineterminator = "\r\n" if b"\r\n" in raw_bytes else "\n"
+    bom_bytes = b"\xef\xbb\xbf" if raw_bytes.startswith(b"\xef\xbb\xbf") else b""
+    body_bytes = raw_bytes[len(bom_bytes) :]
+    lineterminator = "\r\n" if b"\r\n" in body_bytes else "\n"
 
-    raw_df = pd.read_csv(raw_gt_path, dtype=str, keep_default_na=False)
-    interim_df = pd.read_csv(interim_gt_path, dtype=str, keep_default_na=False)
+    raw_df = pd.read_csv(raw_gt_path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    interim_df = pd.read_csv(
+        interim_gt_path, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+    )
 
     raw_id_col = _find_id_column(raw_df, raw_gt_path)
     interim_id_col = _find_id_column(interim_df, interim_gt_path)
@@ -106,6 +155,13 @@ def sync_interim_gt_splits(
         {str(k): str(v) for k, v in row.items()}
         for row in interim_df.to_dict(orient="records")
     ]
+    raw_chunks = _split_csv_raw_records(body_bytes)
+    header_chunk = (
+        raw_chunks[0] if raw_chunks else _serialize_csv_row(target_columns, lineterminator)
+    )
+    non_blank_chunks = [c for c in raw_chunks[1:] if c.strip(b"\r\n") != b""]
+    use_raw_chunks = len(non_blank_chunks) == len(interim_records)
+
     interim_sync_rows: list[dict[str, str]] = []
     interim_sync_by_doc: dict[str, list[dict[str, str]]] = {}
     for row in interim_records:
@@ -114,12 +170,20 @@ def sync_interim_gt_splits(
             interim_sync_rows.append(row)
             interim_sync_by_doc.setdefault(doc_key, []).append(row)
 
-    test_doc_keys = all_splits.get("test", set())
     test_rows_before = [
         row
         for row in interim_records
         if normalize_document_key(row.get(interim_id_col, "")) in test_doc_keys
     ]
+    test_raw_before = (
+        [
+            non_blank_chunks[idx]
+            for idx, row in enumerate(interim_records)
+            if normalize_document_key(row.get(interim_id_col, "")) in test_doc_keys
+        ]
+        if use_raw_chunks
+        else []
+    )
 
     updated_doc_ids = sorted(
         doc_key
@@ -127,46 +191,81 @@ def sync_interim_gt_splits(
         if interim_sync_by_doc.get(doc_key, []) != raw_sync_by_doc.get(doc_key, [])
     )
 
-    # Preserve non-synced rows verbatim in their original positions while
+    # Preserve non-synced rows byte-for-byte in their original positions while
     # filling synced slots in raw_df order (appending any overflow synced rows).
     new_records: list[dict[str, str]] = []
+    new_chunks: list[bytes] = []
     raw_idx = 0
     last_sync_out_idx: int | None = None
-    for row in interim_records:
+    for idx, row in enumerate(interim_records):
         doc_key = normalize_document_key(row.get(interim_id_col, ""))
         if doc_key in sync_doc_keys:
             if raw_idx < len(raw_sync_rows):
-                new_records.append(raw_sync_rows[raw_idx])
+                synced_row = raw_sync_rows[raw_idx]
+                new_records.append(synced_row)
+                new_chunks.append(
+                    _serialize_csv_row([synced_row[col] for col in target_columns], lineterminator)
+                )
                 last_sync_out_idx = len(new_records)
                 raw_idx += 1
         else:
             new_records.append(row)
+            new_chunks.append(
+                non_blank_chunks[idx]
+                if use_raw_chunks
+                else _serialize_csv_row([row[col] for col in target_columns], lineterminator)
+            )
 
     if raw_idx < len(raw_sync_rows):
         remaining = raw_sync_rows[raw_idx:]
+        remaining_chunks = [
+            _serialize_csv_row([r[col] for col in target_columns], lineterminator)
+            for r in remaining
+        ]
         if last_sync_out_idx is not None:
             new_records[last_sync_out_idx:last_sync_out_idx] = remaining
+            new_chunks[last_sync_out_idx:last_sync_out_idx] = remaining_chunks
         else:
             new_records.extend(remaining)
+            new_chunks.extend(remaining_chunks)
 
     test_rows_after = [
         row
         for row in new_records
         if normalize_document_key(row.get(interim_id_col, "")) in test_doc_keys
     ]
-    if test_rows_before != test_rows_after:
+    test_raw_after = (
+        [
+            new_chunks[idx]
+            for idx, row in enumerate(new_records)
+            if normalize_document_key(row.get(interim_id_col, "")) in test_doc_keys
+        ]
+        if use_raw_chunks
+        else []
+    )
+    if test_rows_before != test_rows_after or (
+        use_raw_chunks and test_raw_before != test_raw_after
+    ):
         raise RuntimeError("GT sync invariant violated: test split rows changed!")
 
     new_df = pd.DataFrame(new_records, columns=target_columns)
     changed = not new_df.equals(interim_df)
     if changed:
-        new_df.to_csv(interim_gt_path, index=False, lineterminator=lineterminator)
+        lt_bytes = lineterminator.encode("utf-8")
+        assembled_parts: list[bytes] = [bom_bytes, header_chunk]
+        if header_chunk and not header_chunk.endswith(b"\n") and new_chunks:
+            assembled_parts.append(lt_bytes)
+        for idx, chunk in enumerate(new_chunks):
+            if idx > 0 and assembled_parts[-1] and not assembled_parts[-1].endswith(b"\n"):
+                assembled_parts.append(lt_bytes)
+            assembled_parts.append(chunk)
+        atomic_write_bytes(interim_gt_path, b"".join(assembled_parts))
 
     preserved_rows_by_split: dict[str, int] = {}
     known_split_docs: set[str] = set()
     for split_name, split_keys in all_splits.items():
         known_split_docs.update(split_keys)
-        if split_name not in sync_splits:
+        if split_name.strip().lower() not in sync_splits_lower:
             preserved_rows_by_split[split_name] = sum(
                 1
                 for row in new_records

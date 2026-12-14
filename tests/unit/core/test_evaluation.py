@@ -177,20 +177,38 @@ class TestSemanticJudgeAuditImprovements:
 
     def test_judge_prompt_domain_neutral_and_schema_compliant(self):
         """Judge prompt and examples must be domain-agnostic and enforce schema constraints."""
-        for forbidden in ("km_value", "μM", "\\u03bcM", "mM", "Deductive Equivalence", "Implicit Nulls", "IRRELEVANT"):
+        for forbidden in (
+            "km_value",
+            "μM",
+            "\\u03bcM",
+            "mM",
+            "Deductive Equivalence",
+            "Implicit Nulls",
+            "IRRELEVANT",
+        ):
             assert forbidden not in _SEMANTIC_JUDGE_EXAMPLE
 
         matcher = RecordMatcher(
             fields_to_compare=["endpoint", "code"],
             float_tolerance=0.05,
-            field_descriptions={"endpoint": "Primary clinical endpoint", "code": "Record identifier"},
+            field_descriptions={
+                "endpoint": "Primary clinical endpoint",
+                "code": "Record identifier",
+            },
             field_constraints={
                 "endpoint": {"choices": ["OS", "PFS"]},
                 "code": {"pattern": r"^CT-\d+$"},
             },
         )
         prompt = matcher._build_judge_system_prompt("clinical_trials", is_batch=False)
-        for forbidden in ("km_value", "μM", "mM", "Deductive Equivalence", "Implicit Nulls", "IRRELEVANT"):
+        for forbidden in (
+            "km_value",
+            "μM",
+            "mM",
+            "Deductive Equivalence",
+            "Implicit Nulls",
+            "IRRELEVANT",
+        ):
             assert forbidden not in prompt
         assert "CRITICAL SCHEMA COMPLIANCE RULE" in prompt
         assert "allowed choices: ['OS', 'PFS']" in prompt
@@ -200,7 +218,10 @@ class TestSemanticJudgeAuditImprovements:
         assert 'pair IDs ("0", "1", ...)' in batch_prompt
 
     def test_short_circuit_pure_miss_and_pure_addition(self):
-        """Pure Miss (Pred is None/empty) and Pure Addition (GT is None) must never invoke LLM judge."""
+        (
+            "Pure Miss (Pred is None/empty) and Pure Addition (GT is None) must never invoke LLM "
+            "judge."
+        )
         calls = []
 
         class SpyLLM:
@@ -238,12 +259,16 @@ class TestSemanticJudgeAuditImprovements:
         ]
         report = matcher.get_detailed_report(preds, gts, task_name="materials")
         assert len(calls) == 0
-        # 3 strict formula matches (TP=3), 2 missed activities (FN=2, including "" mismatch FP+FN? Wait: "" is pred!=None, gt!=None -> FP=1,FN=1), 1 hallucinated activity (FP=1)
+        # 3 strict formula matches (TP=3), 2 missed activities (FN=2, including "" mismatch FP+FN?
+        # Wait: "" is pred!=None, gt!=None -> FP=1,FN=1), 1 hallucinated activity (FP=1)
         assert report["precision"] < 1.0
         assert report["recall"] < 1.0
 
     def test_verdict_cache_deduplication_and_coupled_keys(self):
-        """Identical full-context discrepancies hit cache; differing context or units do not collide."""
+        (
+            "Identical full-context discrepancies hit cache; differing context or units do not "
+            "collide."
+        )
         calls = []
 
         class CountingLLM:
@@ -251,7 +276,10 @@ class TestSemanticJudgeAuditImprovements:
 
             def __call__(self, messages, **kwargs):
                 calls.append(messages)
-                return ['{"target_value": {"reasoning": "ok", "match": "YES"}, "target_units": {"reasoning": "ok", "match": "YES"}}']
+                return [
+                    "{\"target_value\": {\"reasoning\": \"ok\", \"match\": \"YES\"}, "
+                    "\"target_units\": {\"reasoning\": \"ok\", \"match\": \"YES\"}}"
+                ]
 
         matcher = RecordMatcher(
             fields_to_compare=["compound_id", "target_value", "target_units"],
@@ -278,13 +306,17 @@ class TestSemanticJudgeAuditImprovements:
         assert len(calls) == 1
 
         # Changing non-discrepant context field (C1 -> C2) produces a distinct cache key
-        preds_diff_ctx = [SimpleNamespace(compound_id="C2", target_value="0.091", target_units="mM")]
+        preds_diff_ctx = [
+            SimpleNamespace(compound_id="C2", target_value="0.091", target_units="mM")
+        ]
         gts_diff_ctx = [SimpleNamespace(compound_id="C2", target_value="91", target_units="uM")]
         matcher.get_detailed_report(preds_diff_ctx, gts_diff_ctx, task_name="bioassay")
         assert len(calls) == 2
 
         # Changing coupled unit field produces a distinct cache key and triggers a new call
-        preds_diff_unit = [SimpleNamespace(compound_id="C1", target_value="0.091", target_units="nM")]
+        preds_diff_unit = [
+            SimpleNamespace(compound_id="C1", target_value="0.091", target_units="nM")
+        ]
         gts_diff_unit = [SimpleNamespace(compound_id="C1", target_value="91", target_units="uM")]
         matcher.get_detailed_report(preds_diff_unit, gts_diff_unit, task_name="bioassay")
         assert len(calls) == 3
@@ -336,7 +368,10 @@ class TestSemanticJudgeAuditImprovements:
         assert report["recall"] == pytest.approx(5 / 6)
 
     def test_batch_judge_failure_no_retry_storm_or_cache_poisoning(self):
-        """API/network/CircuitBreakerError batch failures must NOT trigger 15x single-pair fallback."""
+        (
+            "API/network/CircuitBreakerError batch failures must NOT trigger 15x single-pair "
+            "fallback."
+        )
         from ae.core.llm.circuit_breaker import CircuitBreakerError
 
         for exc_factory in (
@@ -410,12 +445,22 @@ class TestSemanticJudgeAuditImprovements:
         assert report["recall"] == pytest.approx(3 / 4)
 
     def test_response_cleaning_json_robustness_and_no_forced_kwargs(self):
-        """Strip <think>/<thinking>/dangling </think>, handle booleans/trailing commas, avoid forced kwargs."""
-        assert _clean_judge_response("<think>internal {brace}</think>\n{\"a\": \"YES\"}") == '{"a": "YES"}'
-        assert _clean_judge_response("<THINKING>plan</THINKING> {\"a\": \"NO\"}") == '{"a": "NO"}'
-        assert _clean_judge_response("reasoning with {fake: json}\n</think>\n{\"a\": true}") == '{"a": true}'
+        (
+            "Strip <think>/<thinking>/dangling </think>, handle booleans/trailing commas, avoid "
+            "forced kwargs."
+        )
+        assert (
+            _clean_judge_response('<think>internal {brace}</think>\n{"a": "YES"}') == '{"a": "YES"}'
+        )
+        assert _clean_judge_response('<THINKING>plan</THINKING> {"a": "NO"}') == '{"a": "NO"}'
+        assert (
+            _clean_judge_response('reasoning with {fake: json}\n</think>\n{"a": true}')
+            == '{"a": true}'
+        )
 
-        parsed = _parse_judge_json('{"a": {"reasoning": "ok", "match": true,}, "b": {"match": false}}')
+        parsed = _parse_judge_json(
+            '{"a": {"reasoning": "ok", "match": true,}, "b": {"match": false}}'
+        )
         assert parsed is not None
         assert _extract_field_verdict(parsed["a"]) == "YES"
         assert _extract_field_verdict(parsed["b"]) == "NO"
@@ -439,7 +484,10 @@ class TestSemanticJudgeAuditImprovements:
         assert received_kwargs == [{}]  # No forced reasoning/enable_thinking/prompt_caching kwargs
 
     def test_schema_field_constraints_reject_without_llm(self):
-        """Predictions violating choices/pattern/range constraints are rejected deterministically."""
+        (
+            "Predictions violating choices/pattern/range constraints are rejected "
+            "deterministically."
+        )
         calls = []
 
         class SpyLLM:
@@ -479,7 +527,10 @@ class TestSemanticJudgeAuditImprovements:
         assert len(calls) == 1
 
     def test_align_pairs_soft_similarity_and_shared_null_tie_breaking(self):
-        """Hungarian alignment must prioritize real matches over shared None and break ties cleanly."""
+        (
+            "Hungarian alignment must prioritize real matches over shared None and break ties "
+            "cleanly."
+        )
         matcher = RecordMatcher(
             fields_to_compare=["id", "value", "note1", "note2", "note3"],
             float_tolerance=0.05,
@@ -513,7 +564,10 @@ class TestSemanticJudgeAuditImprovements:
         assert paired_nocut["B2"] == "Z9"
 
     def test_field_validators_canonical_equivalence_and_deterministic_reject(self):
-        """SMILES validator canonicalization resolves equivalent forms and rejects mismatches with 0 judge calls."""
+        (
+            "SMILES validator canonicalization resolves equivalent forms and rejects mismatches "
+            "with 0 judge calls."
+        )
         pytest.importorskip("rdkit")
         from ae.core.schema.validators import FieldValidatorSpec
 
@@ -547,7 +601,10 @@ class TestSemanticJudgeAuditImprovements:
         assert len(calls) == 0
 
     def test_evaluate_pairs_returns_indices_and_respects_equivalence_fn(self):
-        """evaluate_pairs returns pred/gt indices, mismatch reasons, and short-circuits via field_equivalence_fn."""
+        (
+            "evaluate_pairs returns pred/gt indices, mismatch reasons, and short-circuits via "
+            "field_equivalence_fn."
+        )
         calls = []
 
         class SpyLLM:
@@ -598,12 +655,17 @@ class TestSemanticJudgeAuditImprovements:
             task_name="bioassay",
             field_equivalence_fn=equiv_fn,
         )
-        fn_statuses = {(r["pred_index"], r["gt_index"]): r["status"] for r in fn_res["pair_results"]}
+        fn_statuses = {
+            (r["pred_index"], r["gt_index"]): r["status"] for r in fn_res["pair_results"]
+        }
         assert fn_statuses[(0, 0)] == "tp"
         assert any(k[0] is None and k[1] is not None and v == "fn" for k, v in fn_statuses.items())
 
     def test_smiles_unassigned_stereo_vs_conflict_reason(self):
-        """Unassigned E/Z stereo matches as TP; explicit (E) vs (Z) conflict yields reason='stereo_diff'."""
+        (
+            "Unassigned E/Z stereo matches as TP; explicit (E) vs (Z) conflict yields "
+            "reason='stereo_diff'."
+        )
         pytest.importorskip("rdkit")
         from ae.core.schema.validators import FieldValidatorSpec
 
@@ -632,14 +694,18 @@ class TestSemanticJudgeAuditImprovements:
             assert res_tp["pair_results"][0]["status"] == "tp"
             assert res_tp["f1"] == 1.0
 
-            # Explicit (E) vs (Z) conflict -> field_mismatch with reason="stereo_diff" and 0 judge calls
+            # Explicit (E) vs (Z) conflict -> field_mismatch with reason="stereo_diff" and 0 judge
+            # calls
             res_diff = matcher.evaluate_pairs(
                 [SimpleNamespace(compound_id="12", smiles="C/C=C/C")],
                 [SimpleNamespace(compound_id="12", smiles="C/C=C\\C")],
                 task_name="chemistry",
             )
             assert res_diff["pair_results"][0]["status"] == "field_mismatch"
-            assert res_diff["pair_results"][0]["mismatched_fields"]["smiles"]["reason"] == "stereo_diff"
+            assert (
+                res_diff["pair_results"][0]["mismatched_fields"]["smiles"]["reason"]
+                == "stereo_diff"
+            )
             assert len(calls) == 0
 
 
@@ -648,7 +714,10 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
     """Tests for EXP-03 dual strict/semantic F1, soft matches, cache pinning, cutoff, and POT."""
 
     def test_dual_strict_and_semantic_f1_soft_matches_and_judge_reasoning(self):
-        """One evaluation pass yields strict_f1, semantic_f1, soft_matched_fields, and judge_reasoning."""
+        (
+            "One evaluation pass yields strict_f1, semantic_f1, soft_matched_fields, and "
+            "judge_reasoning."
+        )
         pytest.importorskip("rdkit")
         pytest.importorskip("pint")
         from ae.core.schema.validators import FieldValidatorSpec
@@ -658,7 +727,8 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
 
             def __call__(self, messages, **kwargs):
                 return [
-                    '{"bacteria": {"reasoning": "Punctuation artifact in genus name", "match": "YES"}}'
+                    "{\"bacteria\": {\"reasoning\": \"Punctuation artifact in genus name\", "
+                    "\"match\": \"YES\"}}"
                 ]
 
         matcher = RecordMatcher(
@@ -690,7 +760,8 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
         ]
 
         rep = matcher.get_detailed_report(preds, gts, task_name="antibiotics")
-        # 3 deterministic matches (compound_id, smiles via ignore_unassigned_stereo, target_units via pint)
+        # 3 deterministic matches (compound_id, smiles via ignore_unassigned_stereo, target_units
+        # via pint)
         # + 1 bacteria mismatch (FP=1, FN=1) -> strict precision=3/4, recall=3/4, f1=0.75
         assert rep["strict_f1"] == pytest.approx(0.75)
         assert rep["semantic_f1"] == pytest.approx(1.0)
@@ -706,7 +777,11 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
         assert len(rep["judge_reasonings"]) == 1
 
     def test_cache_key_pinned_to_judge_model_and_schema_constraints_hash(self):
-        """Cache key includes (judge_model_id, schema_constraints_hash) preventing cross-config collisions."""
+        (
+            "Cache key includes (judge_model_id, schema_constraints_hash) preventing cross-config "
+            "collisions."
+        )
+
         class ModelA:
             model = "model-a"
 
@@ -738,9 +813,15 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
             field_constraints={"bacteria": {"choices": ["S. aureus", "MRSA"]}},
         )
 
-        k1 = m1._make_discrepancy_cache_key("t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"])
-        k2 = m2._make_discrepancy_cache_key("t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"])
-        k3 = m3._make_discrepancy_cache_key("t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"])
+        k1 = m1._make_discrepancy_cache_key(
+            "t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"]
+        )
+        k2 = m2._make_discrepancy_cache_key(
+            "t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"]
+        )
+        k3 = m3._make_discrepancy_cache_key(
+            "t", {"bacteria": "S. aureus"}, {"bacteria": "S.a."}, ["bacteria"]
+        )
         assert k1[0] == "model-a"
         assert k2[0] == "model-b"
         assert k1 != k2
@@ -748,7 +829,10 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
         assert k1 != k3
 
     def test_hungarian_cutoff_splits_unrelated_fp_fn_sharing_constant_columns(self):
-        """Records sharing only constant columns (MIC, =, µg/mL) are not glued into field_mismatch."""
+        (
+            "Records sharing only constant columns (MIC, =, µg/mL) are not glued into "
+            "field_mismatch."
+        )
         matcher = RecordMatcher(
             fields_to_compare=[
                 "compound_id",
@@ -831,7 +915,9 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
         # 1. duplicate_of_tp
         preds_dup = [
             SimpleNamespace(compound_id="8b", target_value="8", bacteria="S. aureus ATCC 29213"),
-            SimpleNamespace(compound_id="8b", target_value="8", bacteria="MSSA S. aureus ATCC 29213"),
+            SimpleNamespace(
+                compound_id="8b", target_value="8", bacteria="MSSA S. aureus ATCC 29213"
+            ),
         ]
         gts_dup = [
             SimpleNamespace(compound_id="8b", target_value="8", bacteria="S. aureus ATCC 29213"),
@@ -870,7 +956,10 @@ class TestExp03DualMetricsCutoffAndPotDiagnostics:
 
 @pytest.mark.unit
 class TestContour4AuditFixes:
-    """Tests for P0/P1 fixes: cache key pinning, unit+numeric coordination, tolerance, and report contract."""
+    (
+        "Tests for P0/P1 fixes: cache key pinning, unit+numeric coordination, tolerance,"
+        " and report contract."
+    )
 
     def test_cache_key_sensitive_to_spaces_provider_temp_thinking_and_prompt(self):
         class LLMStub:
@@ -927,7 +1016,8 @@ class TestContour4AuditFixes:
                 calls.append(messages)
                 return [
                     '{"target_value": {"reasoning": "0.5 mg/mL == 500 ug/mL", "match": "YES"}, '
-                    '"target_units": {"reasoning": "compatible concentration units", "match": "YES"}}'
+                    "\"target_units\": {\"reasoning\": \"compatible concentration units\", "
+                    "\"match\": \"YES\"}}"
                 ]
 
         matcher = RecordMatcher(
@@ -941,7 +1031,8 @@ class TestContour4AuditFixes:
             },
         )
 
-        # 1. Compatible different-scale units ("mg/mL" vs "µg/mL"): must escalate BOTH fields to judge
+        # 1. Compatible different-scale units ("mg/mL" vs "µg/mL"): must escalate BOTH fields to
+        # judge
         rep_ok = matcher.get_detailed_report(
             [SimpleNamespace(target_value="0.5", target_units="mg/mL")],
             [SimpleNamespace(target_value="500", target_units="µg/mL")],
@@ -960,7 +1051,8 @@ class TestContour4AuditFixes:
         assert len(calls) == 1
         assert rep_incompat["semantic_f1"] == pytest.approx(0.0)
 
-        # 3. Same unit ("µg/mL" vs "µg/mL"), mismatched numeric value: deterministic NO, 0 extra judge calls
+        # 3. Same unit ("µg/mL" vs "µg/mL"), mismatched numeric value: deterministic NO, 0 extra
+        # judge calls
         rep_same_unit = matcher.get_detailed_report(
             [SimpleNamespace(target_value="0.5", target_units="µg/mL")],
             [SimpleNamespace(target_value="500", target_units="µg/mL")],
@@ -1017,7 +1109,10 @@ class TestContour4AuditFixes:
         assert rep_tight["strict_f1"] == pytest.approx(0.0)
 
     def test_discriminative_weights_in_hungarian_pot_and_equivalence_fn(self):
-        """Hungarian and POT must weight discriminative columns above constant ones and use field_equivalence_fn."""
+        (
+            "Hungarian and POT must weight discriminative columns above constant ones and use "
+            "field_equivalence_fn."
+        )
         matcher = RecordMatcher(
             fields_to_compare=["id", "c1", "c2", "c3", "c4", "val"],
             float_tolerance=0.05,
@@ -1027,7 +1122,8 @@ class TestContour4AuditFixes:
             SimpleNamespace(id="A1", c1="MIC", c2="=", c3="ug/mL", c4="broth", val="0.5"),
             SimpleNamespace(id="B2", c1="MIC", c2="=", c3="ug/mL", c4="broth", val="16"),
         ]
-        # Pred 0 matches GT 0 on discriminative 'id' and via equivalence_fn on 'val', but differs on c1..c4;
+        # Pred 0 matches GT 0 on discriminative 'id' and via equivalence_fn on 'val', but differs on
+        # c1..c4;
         # Pred 1 matches c1..c4 but mismatches discriminative 'id' and 'val'.
         preds = [
             SimpleNamespace(id="A1", c1="MBC", c2=">", c3="mM", c4="agar", val="0.500"),
@@ -1044,13 +1140,17 @@ class TestContour4AuditFixes:
         assert (1, None) in indexed
         assert (None, 1) in indexed
 
-        # Unrelated FP (Pred 1) and FN (GT 1) sharing 4 constant columns must NOT trigger false row_merge/split
+        # Unrelated FP (Pred 1) and FN (GT 1) sharing 4 constant columns must NOT trigger false
+        # row_merge/split
         rep = matcher.evaluate_pairs(preds, gts, field_equivalence_fn=equiv_fn)
         assert rep["diagnostics"]["row_merge"] == []
         assert rep["diagnostics"]["row_split"] == []
 
     def test_empty_strings_skipped_as_true_negative(self):
-        """Both pred and gt having empty/whitespace strings must skip as TN instead of inflating TP."""
+        (
+            "Both pred and gt having empty/whitespace strings must skip as TN instead of inflating "
+            "TP."
+        )
         matcher = RecordMatcher(
             fields_to_compare=["id", "note"],
             float_tolerance=0.05,
@@ -1067,6 +1167,7 @@ class TestContour4AuditFixes:
     def test_task_metric_disables_pot_diagnostics(self, monkeypatch):
         """TaskMetric.__call__ skips POT unbalanced OT since it only returns F1."""
         import dspy
+
         from ae.core.evaluation.metrics import TaskMetric
 
         metric = TaskMetric(
@@ -1076,16 +1177,26 @@ class TestContour4AuditFixes:
         )
 
         def _boom(*args, **kwargs):
-            raise AssertionError("POT _annotate_structural_errors should not run in TaskMetric.__call__")
+            raise AssertionError(
+                "POT _annotate_structural_errors should not run in TaskMetric.__call__"
+            )
 
         monkeypatch.setattr(metric.matcher, "_annotate_structural_errors", _boom)
-        ex = dspy.Example(extracted_data={"records": [{"id": "1", "val": "8"}, {"id": "2", "val": "16"}]})
-        pred = dspy.Prediction(extracted_data={"records": [{"id": "1", "val": "8"}, {"id": "9", "val": "99"}]})
+        ex = dspy.Example(
+            extracted_data={"records": [{"id": "1", "val": "8"}, {"id": "2", "val": "16"}]}
+        )
+        pred = dspy.Prediction(
+            extracted_data={"records": [{"id": "1", "val": "8"}, {"id": "9", "val": "99"}]}
+        )
         score = metric(ex, pred)
         assert 0.0 < score < 1.0
 
     def test_judge_signature_batch_cache_key_prompt_hash_cache_and_tolerance(self):
-        """Verify extended config signature, is_batch in cache key, prompt_hash caching, and tolerance in prompt."""
+        (
+            "Verify extended config signature, is_batch in cache key, prompt_hash caching, and "
+            "tolerance in prompt."
+        )
+
         class RichLLMStub:
             def __init__(
                 self,
@@ -1111,36 +1222,60 @@ class TestContour4AuditFixes:
         m_base = RecordMatcher(
             fields_to_compare=["val"],
             float_tolerance=0.05,
-            student_llm=RichLLMStub(response_format={"type": "json_object"}, provider_preferences={"order": ["DeepInfra"]}),
+            student_llm=RichLLMStub(
+                response_format={"type": "json_object"},
+                provider_preferences={"order": ["DeepInfra"]},
+            ),
         )
         m_top_p = RecordMatcher(
             fields_to_compare=["val"],
             float_tolerance=0.05,
-            student_llm=RichLLMStub(top_p=0.5, response_format={"type": "json_object"}, provider_preferences={"order": ["DeepInfra"]}),
+            student_llm=RichLLMStub(
+                top_p=0.5,
+                response_format={"type": "json_object"},
+                provider_preferences={"order": ["DeepInfra"]},
+            ),
         )
         m_max_tok = RecordMatcher(
             fields_to_compare=["val"],
             float_tolerance=0.05,
-            student_llm=RichLLMStub(max_tokens=2048, response_format={"type": "json_object"}, provider_preferences={"order": ["DeepInfra"]}),
+            student_llm=RichLLMStub(
+                max_tokens=2048,
+                response_format={"type": "json_object"},
+                provider_preferences={"order": ["DeepInfra"]},
+            ),
         )
         m_fmt = RecordMatcher(
             fields_to_compare=["val"],
             float_tolerance=0.05,
-            student_llm=RichLLMStub(response_format=None, provider_preferences={"order": ["DeepInfra"]}),
+            student_llm=RichLLMStub(
+                response_format=None, provider_preferences={"order": ["DeepInfra"]}
+            ),
         )
         m_pref = RecordMatcher(
             fields_to_compare=["val"],
             float_tolerance=0.05,
-            student_llm=RichLLMStub(response_format={"type": "json_object"}, provider_preferences={"order": ["Together"]}),
+            student_llm=RichLLMStub(
+                response_format={"type": "json_object"},
+                provider_preferences={"order": ["Together"]},
+            ),
         )
 
         k_base = m_base._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=False)
         k_batch = m_base._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=True)
         assert k_base != k_batch
-        assert k_base != m_top_p._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=False)
-        assert k_base != m_max_tok._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=False)
-        assert k_base != m_fmt._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=False)
-        assert k_base != m_pref._make_discrepancy_cache_key("assay", gt, pred, ["val"], is_batch=False)
+        assert k_base != m_top_p._make_discrepancy_cache_key(
+            "assay", gt, pred, ["val"], is_batch=False
+        )
+        assert k_base != m_max_tok._make_discrepancy_cache_key(
+            "assay", gt, pred, ["val"], is_batch=False
+        )
+        assert k_base != m_fmt._make_discrepancy_cache_key(
+            "assay", gt, pred, ["val"], is_batch=False
+        )
+        assert k_base != m_pref._make_discrepancy_cache_key(
+            "assay", gt, pred, ["val"], is_batch=False
+        )
 
         # Prompt includes configured float_tolerance
         sys_prompt = m_base._build_judge_system_prompt("assay", is_batch=False)
@@ -1164,10 +1299,14 @@ class TestContour4AuditFixes:
         assert build_calls == [("assay_fresh", False), ("assay_fresh", True)]
 
     def test_cutoff_uses_combined_score_pot_dash_case_and_field_mismatch_dup(self):
-        """Cutoff evaluates combined_score, POT normalizes dashes/case and catches dup on field_mismatch."""
+        (
+            "Cutoff evaluates combined_score, POT normalizes dashes/case and catches dup on "
+            "field_mismatch."
+        )
         # Cutoff on combined_score: 1 constant field (1.0) + 1 discriminative field (0.0)
         # disc_score=0.0, uniform_score=0.5 -> combined_score=0.15 < 0.25 (split),
-        # while with threshold=0.10, combined_score=0.15 >= 0.10 keeps pair even though disc_score=0.0!
+        # while with threshold=0.10, combined_score=0.15 >= 0.10 keeps pair even though
+        # disc_score=0.0!
         preds = [SimpleNamespace(id="X1", kind="MIC")]
         gts = [
             SimpleNamespace(id="Y1", kind="MIC"),
@@ -1181,13 +1320,20 @@ class TestContour4AuditFixes:
         indexed = m_low.align_pairs_with_indices(preds, gts)
         assert any(pi == 0 and gi is not None for pi, gi in indexed)
 
-        # POT duplicate_of_tp works when GT was matched as field_mismatch and across case/dash variants
+        # POT duplicate_of_tp works when GT was matched as field_mismatch and across case/dash
+        # variants
         preds_dup = [
-            SimpleNamespace(id="8b", t="MIC", r="=", u="ug/mL", val="10", bacteria="S. aureus—ATCC 29213"),
-            SimpleNamespace(id="8b", t="MIC", r="=", u="ug/mL", val="10", bacteria="s. aureus-atcc 29213"),
+            SimpleNamespace(
+                id="8b", t="MIC", r="=", u="ug/mL", val="10", bacteria="S. aureus—ATCC 29213"
+            ),
+            SimpleNamespace(
+                id="8b", t="MIC", r="=", u="ug/mL", val="10", bacteria="s. aureus-atcc 29213"
+            ),
         ]
         gts_dup = [
-            SimpleNamespace(id="8b", t="MIC", r="=", u="ug/mL", val="999", bacteria="S. aureus-ATCC 29213"),
+            SimpleNamespace(
+                id="8b", t="MIC", r="=", u="ug/mL", val="999", bacteria="S. aureus-ATCC 29213"
+            ),
         ]
         m_dup = RecordMatcher(
             fields_to_compare=["id", "t", "r", "u", "val", "bacteria"],
@@ -1198,8 +1344,13 @@ class TestContour4AuditFixes:
         assert len(rep["diagnostics"]["duplicate_of_tp"]) == 1
         assert rep["diagnostics"]["duplicate_of_tp"][0]["gt_index"] == 0
 
-    def test_missing_judge_fields_not_cached_lru_eviction_token_sig_and_openrouter_format(self, caplog):
-        """Missing JSON fields count as parse failures without cache poisoning; LRU, token attrs, and response_format work."""
+    def test_missing_judge_fields_not_cached_lru_eviction_token_sig_and_openrouter_format(
+        self, caplog
+    ):
+        (
+            "Missing JSON fields count as parse failures without cache poisoning; LRU, token attrs,"
+            " and response_format work."
+        )
         import logging
 
         calls = []
@@ -1251,7 +1402,8 @@ class TestContour4AuditFixes:
                 batch_calls.append(messages)
                 return [
                     '{"0": {"a": {"reasoning": "ok", "match": "YES"}}, '
-                    '"1": {"a": {"reasoning": "ok", "match": "YES"}, "b": {"reasoning": "ok", "match": "YES"}}}'
+                    "\"1\": {\"a\": {\"reasoning\": \"ok\", \"match\": \"YES\"}, \"b\": "
+                    "{\"reasoning\": \"ok\", \"match\": \"YES\"}}}"
                 ]
 
         m_batch = RecordMatcher(
@@ -1276,10 +1428,16 @@ class TestContour4AuditFixes:
         assert ("k", 0) not in m_batch._verdict_cache
 
         # Config signature reads max_output_tokens (Gemini) and num_predict (Ollama)
-        m_gem1 = RecordMatcher(["a"], 0.05, student_llm=SimpleNamespace(model="g", max_output_tokens=1024))
-        m_gem2 = RecordMatcher(["a"], 0.05, student_llm=SimpleNamespace(model="g", max_output_tokens=4096))
+        m_gem1 = RecordMatcher(
+            ["a"], 0.05, student_llm=SimpleNamespace(model="g", max_output_tokens=1024)
+        )
+        m_gem2 = RecordMatcher(
+            ["a"], 0.05, student_llm=SimpleNamespace(model="g", max_output_tokens=4096)
+        )
         m_oll1 = RecordMatcher(["a"], 0.05, student_llm=SimpleNamespace(model="o", num_predict=512))
-        m_oll2 = RecordMatcher(["a"], 0.05, student_llm=SimpleNamespace(model="o", num_predict=2048))
+        m_oll2 = RecordMatcher(
+            ["a"], 0.05, student_llm=SimpleNamespace(model="o", num_predict=2048)
+        )
         assert m_gem1._get_judge_config_signature() != m_gem2._get_judge_config_signature()
         assert m_oll1._get_judge_config_signature() != m_oll2._get_judge_config_signature()
 

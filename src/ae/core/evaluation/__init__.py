@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING
 from ae.core.evaluation.entities import ExtractionOutput, ExtractionResult, Record
 
 if TYPE_CHECKING:
-    from ae.core.evaluation.matcher import ExperimentEntity, ExperimentMatcher, RecordEntity, RecordMatcher
+    from ae.core.evaluation.matcher import (
+        ExperimentEntity,
+        ExperimentMatcher,
+        RecordEntity,
+        RecordMatcher,
+    )
     from ae.core.evaluation.metrics import TaskMetric
 
 

@@ -10,18 +10,23 @@ import math
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeAlias, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeAlias, TypeVar, Union
 
 from pydantic import BaseModel
 from tabulate import tabulate  # type: ignore[import-untyped]
 
 logger = logging.getLogger(__name__)
 
+_CacheK = TypeVar("_CacheK")
+_CacheV = TypeVar("_CacheV")
+
 _SEMANTIC_JUDGE_EXAMPLE = (
     '{\n'
     '  "field_a": {"reasoning": "1.5e3 is mathematically equivalent to 1500.", "match": "YES"},\n'
-    '  "field_b": {"reasoning": "GT lists 3 items, Pred extracted only 2. Incomplete list.", "match": "NO"},\n'
-    '  "field_c": {"reasoning": "Standard domain abbreviation matches full canonical term.", "match": "YES"}\n'
+    "  \"field_b\": {\"reasoning\": \"GT lists 3 items, Pred extracted only 2. Incomplete list.\", "
+    "\"match\": \"NO\"},\n"
+    "  \"field_c\": {\"reasoning\": \"Standard domain abbreviation matches full canonical term.\", "
+    "\"match\": \"YES\"}\n"
     '}'
 )
 
@@ -31,7 +36,8 @@ _SEMANTIC_JUDGE_BATCH_EXAMPLE = (
     '    "field_a": {"reasoning": "1.5e3 is mathematically equivalent to 1500.", "match": "YES"}\n'
     '  },\n'
     '  "1": {\n'
-    '    "field_b": {"reasoning": "GT lists 3 items, Pred extracted only 2. Incomplete list.", "match": "NO"}\n'
+    "    \"field_b\": {\"reasoning\": \"GT lists 3 items, Pred extracted only 2. Incomplete "
+    "list.\", \"match\": \"NO\"}\n"
     '  }\n'
     '}'
 )
@@ -108,6 +114,20 @@ def _clean_judge_response(response_text: Any) -> str:
     return cleaned.strip()
 
 
+_RE_JSON_LITERAL_OUTSIDE_QUOTES = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\b(null|true|false)\b'
+)
+_JSON_LITERAL_MAP = {"null": "None", "true": "True", "false": "False"}
+
+
+def _normalize_json_literals_outside_quotes(text: str) -> str:
+    """Replace bare JSON null/true/false with Python None/True/False outside quoted strings."""
+    return _RE_JSON_LITERAL_OUTSIDE_QUOTES.sub(
+        lambda m: _JSON_LITERAL_MAP[m.group(1)] if m.group(1) else m.group(0),
+        text,
+    )
+
+
 def _parse_judge_json(cleaned_text: str) -> Optional[Dict[str, Any]]:
     """Extract and parse the first JSON object from cleaned judge output."""
     json_str = _extract_first_json(cleaned_text)
@@ -128,24 +148,56 @@ def _parse_judge_json(cleaned_text: str) -> Optional[Dict[str, Any]]:
         pass
 
     try:
-        normalized = re.sub(r"\bnull\b", "None", no_trailing_commas)
-        normalized = re.sub(r"\btrue\b", "True", normalized)
-        normalized = re.sub(r"\bfalse\b", "False", normalized)
+        normalized = _normalize_json_literals_outside_quotes(no_trailing_commas)
         parsed = ast.literal_eval(normalized.strip())
         return parsed if isinstance(parsed, dict) else None
     except (ValueError, SyntaxError):
         return None
 
 
-def _extract_field_verdict(raw: Any) -> str:
-    """Normalize a raw field verdict (dict, bool, or str) to 'YES' or 'NO'."""
-    if raw is None:
-        return "NO"
+def _parse_field_verdict(raw: Any) -> Optional[str]:
+    """Strictly parse a raw field verdict into 'YES', 'NO', or None if malformed."""
     if isinstance(raw, dict):
-        raw = raw.get("match", "NO")
+        if "match" not in raw:
+            return None
+        raw = raw["match"]
+    if raw is None:
+        return None
     if isinstance(raw, bool):
         return "YES" if raw else "NO"
-    return "YES" if str(raw).strip().upper() in ("YES", "TRUE") else "NO"
+    if isinstance(raw, str):
+        norm = raw.strip().upper()
+        if norm in ("YES", "TRUE"):
+            return "YES"
+        if norm in ("NO", "FALSE"):
+            return "NO"
+    return None
+
+
+def _extract_field_verdict(raw: Any) -> str:
+    """Normalize a raw field verdict (dict, bool, or str) to 'YES' or 'NO'."""
+    return _parse_field_verdict(raw) or "NO"
+
+
+def _parse_judge_fields_response(
+    parsed: Dict[str, Any],
+    eval_fields: List[str],
+) -> Tuple[Dict[str, str], Dict[str, str], List[str], List[str]]:
+    """Parse per-field verdicts/reasonings and report missing or malformed fields."""
+    missing_fields = [f for f in eval_fields if f not in parsed]
+    malformed_fields: List[str] = []
+    evaluated_verdicts: Dict[str, str] = {}
+    evaluated_reasonings: Dict[str, str] = {}
+    for f in eval_fields:
+        if f not in parsed:
+            continue
+        verdict = _parse_field_verdict(parsed[f])
+        if verdict is None:
+            malformed_fields.append(f)
+            continue
+        evaluated_verdicts[f] = verdict
+        evaluated_reasonings[f] = _extract_field_reasoning(parsed[f])
+    return evaluated_verdicts, evaluated_reasonings, missing_fields, malformed_fields
 
 
 def _extract_field_reasoning(raw: Any) -> str:
@@ -294,9 +346,9 @@ class RecordMatcher:
         self._verdict_cache: OrderedDict[Tuple[Any, ...], Dict[str, str]] = OrderedDict()
         self._reasoning_cache: OrderedDict[Tuple[Any, ...], Dict[str, str]] = OrderedDict()
         self._prompt_hash_cache: Dict[Tuple[str, bool], str] = {}
-        self._validator_compare_cache: Dict[
+        self._validator_compare_cache: OrderedDict[
             Tuple[str, str, str], Tuple[Optional[bool], Optional[str]]
-        ] = {}
+        ] = OrderedDict()
 
     def _get_field_decimal_settings(
         self, field_name: Optional[str]
@@ -307,7 +359,10 @@ class RecordMatcher:
         return self._field_decimal_settings.get(field_name, (None, None))
 
     def _compute_schema_constraints_hash(self) -> str:
-        """Compute deterministic hash of fields, tolerance, constraints, descriptions, and validators."""
+        (
+            "Compute deterministic hash of fields, tolerance, constraints, descriptions, and "
+            "validators."
+        )
         payload: Dict[str, Any] = {
             "fields": list(self.fields),
             "float_tolerance": self.tolerance,
@@ -339,7 +394,10 @@ class RecordMatcher:
         return type(self.student_llm).__name__
 
     def _get_judge_config_signature(self) -> Tuple[Any, ...]:
-        """Return judge model, provider, sampling, thinking, and format signature for cache pinning."""
+        (
+            "Return judge model, provider, sampling, thinking, and format signature for cache "
+            "pinning."
+        )
         if self.student_llm is None:
             return ("none", "none", None, None, None, "", "")
         inner = getattr(self.student_llm, "provider", None)
@@ -402,8 +460,8 @@ class RecordMatcher:
         return {}
 
     def _cache_get(
-        self, cache: OrderedDict[Tuple[Any, ...], Dict[str, str]], key: Tuple[Any, ...]
-    ) -> Optional[Dict[str, str]]:
+        self, cache: OrderedDict[_CacheK, _CacheV], key: _CacheK
+    ) -> Optional[_CacheV]:
         """Get a cache entry and refresh its LRU recency (caller holds _cache_lock)."""
         val = cache.get(key)
         if val is not None:
@@ -412,9 +470,9 @@ class RecordMatcher:
 
     def _cache_set(
         self,
-        cache: OrderedDict[Tuple[Any, ...], Dict[str, str]],
-        key: Tuple[Any, ...],
-        value: Dict[str, str],
+        cache: OrderedDict[_CacheK, _CacheV],
+        key: _CacheK,
+        value: _CacheV,
     ) -> None:
         """Insert/update an LRU-bounded cache entry (caller holds _cache_lock)."""
         cache[key] = value
@@ -429,7 +487,10 @@ class RecordMatcher:
             counters[key] += delta
 
     def clear_cache(self) -> None:
-        """Clear the in-memory semantic judge verdict, reasoning, prompt hash, and validator caches."""
+        (
+            "Clear the in-memory semantic judge verdict, reasoning, prompt hash, and validator "
+            "caches."
+        )
         with self._cache_lock:
             self._verdict_cache.clear()
             self._reasoning_cache.clear()
@@ -644,8 +705,9 @@ class RecordMatcher:
 
         cache_key = (field_name, str(val_a), str(val_b))
         with self._cache_lock:
-            if cache_key in self._validator_compare_cache:
-                return self._validator_compare_cache[cache_key]
+            cached = self._cache_get(self._validator_compare_cache, cache_key)
+            if cached is not None:
+                return cached
 
         from ae.core.schema.validators import (
             FieldValidatorSpec,
@@ -654,6 +716,7 @@ class RecordMatcher:
         )
 
         outcome: Tuple[Optional[bool], Optional[str]] = (None, None)
+        had_exception = False
         for spec in specs:
             if not supports_value_comparison(spec):
                 continue
@@ -675,7 +738,14 @@ class RecordMatcher:
                 match_val, reason = compare_field_values_via_validator(
                     effective_spec, val_a, val_b
                 )
-            except Exception:
+            except Exception as exc:
+                had_exception = True
+                logger.debug(
+                    "Validator '%s' comparison failed for field '%s': %s",
+                    spec.name,
+                    field_name,
+                    exc,
+                )
                 continue
             if match_val is True:
                 outcome = (True, None)
@@ -684,8 +754,9 @@ class RecordMatcher:
                 outcome = (False, reason)
                 break
 
-        with self._cache_lock:
-            self._validator_compare_cache[cache_key] = outcome
+        if not had_exception:
+            with self._cache_lock:
+                self._cache_set(self._validator_compare_cache, cache_key, outcome)
         return outcome
 
     def _is_field_match(
@@ -795,7 +866,9 @@ class RecordMatcher:
                                 p_item, g_item, field_name=field_name
                             )
                 row_ind, col_ind = linear_sum_assignment(1.0 - sim_mat)
-                matched_sum = float(sum(sim_mat[r, c] for r, c in zip(row_ind, col_ind)))
+                matched_sum = float(
+                    sum(sim_mat[r, c] for r, c in zip(row_ind, col_ind, strict=True))
+                )
                 return matched_sum / max(n_p, n_g)
             # Large-list greedy fallback
             used: set[int] = set()
@@ -850,7 +923,7 @@ class RecordMatcher:
             if math.isclose(fp_val, fg_val, rel_tol=max(self.tolerance, 1e-9)):
                 return 0.45
             if fp_val != 0.0 and fg_val != 0.0:
-                log_ratio = abs(math.log10(abs(fp_val / fg_val)))
+                log_ratio = abs(math.log10(abs(fp_val)) - math.log10(abs(fg_val)))
                 if any(math.isclose(log_ratio, k, abs_tol=1e-2) for k in (3.0, 6.0, 9.0)):
                     return 0.35
 
@@ -998,7 +1071,7 @@ class RecordMatcher:
             and not self._is_empty_or_na(getattr(gts[0], self.fields[0], None))
         )
 
-        for r_raw, c_raw in zip(row_inds, col_inds):
+        for r_raw, c_raw in zip(row_inds, col_inds, strict=True):
             r, c = int(r_raw), int(c_raw)
             if threshold > 0.0 and not allow_single_judge_pair:
                 pair_score = float(1.0 - cost_matrix[r, c])
@@ -1062,62 +1135,102 @@ class RecordMatcher:
                 constraint_parts.append(f"required regex pattern: {constraints['pattern']}")
             if constraints.get("min_value") is not None or constraints.get("max_value") is not None:
                 constraint_parts.append(
-                    f"allowed range: [{constraints.get('min_value', '-inf')}, {constraints.get('max_value', '+inf')}]"
+                    f"allowed range: [{constraints.get('min_value', '-inf')}, "
+                    f"{constraints.get('max_value', '+inf')}]"
                 )
             constraint_str = f" [{'; '.join(constraint_parts)}]" if constraint_parts else ""
             if desc or constraint_str:
                 schema_lines.append(f"- {field_name}: {desc}{constraint_str}".rstrip())
-        schema_context = "\n".join(schema_lines) if schema_lines else "- (No additional field descriptions provided)"
+        schema_context = (
+            "\n".join(schema_lines)
+            if schema_lines
+            else "- (No additional field descriptions provided)"
+        )
         tolerance_pct = f"{self.tolerance * 100:g}%"
 
         if is_batch:
             output_section = (
                 "[OUTPUT FORMAT]\n"
-                'Return exactly ONE JSON object keyed by the string pair IDs ("0", "1", ...) — nothing before or after it. '
+                "Return exactly ONE JSON object keyed by the string pair IDs (\"0\", \"1\", ...) — "
+                "nothing before or after it. "
                 "Do not include markdown blocks like ```json.\n"
-                "For EACH pair ID and EACH listed discrepancy field in that pair, provide a nested object containing "
-                'brief mathematical/logical "reasoning" (max 15 words) and the final "match" verdict ("YES" or "NO").\n\n'
+                "For EACH pair ID and EACH listed discrepancy field in that pair, provide a nested "
+                "object containing "
+                "brief mathematical/logical \"reasoning\" (max 15 words) and the final \"match\" "
+                "verdict (\"YES\" or \"NO\").\n"
+                "\n"
                 f"Example structure:\n{_SEMANTIC_JUDGE_BATCH_EXAMPLE}"
             )
         else:
             output_section = (
                 "[OUTPUT FORMAT]\n"
-                "Return exactly ONE JSON object — nothing before or after it. Do not include markdown blocks like ```json.\n"
-                'For EACH discrepancy field, provide a nested object containing brief mathematical/logical "reasoning" '
+                "Return exactly ONE JSON object — nothing before or after it. Do not include "
+                "markdown blocks like ```json.\n"
+                "For EACH discrepancy field, provide a nested object containing brief "
+                "mathematical/logical \"reasoning\" "
                 '(max 15 words) and the final "match" verdict ("YES" or "NO").\n\n'
                 f"Example structure:\n{_SEMANTIC_JUDGE_EXAMPLE}"
             )
 
-        return f"""You are an analytical semantic equivalence judge and domain expert for the provided extraction task.
-Task Domain: {task_name}
-
-Adopt the appropriate technical terminology and standard conventions of this task domain to evaluate whether Predicted and Ground Truth values express the exact same underlying fact.
-
-Schema Definition (Field Meanings & Constraints):
-{schema_context}
-Numeric Relative Tolerance: {self.tolerance:g} ({tolerance_pct})
-
---- JUDGE ROLE & SCOPE ---
-You are a SEMANTIC EQUIVALENCE JUDGE. Your objective is to determine whether Predicted and Ground Truth values represent the exact same factual, quantitative, or conceptual reality within the context of the record.
-CRITICAL SCHEMA COMPLIANCE RULE: If the Schema Definition specifies an explicit canonical format, unit, regex pattern, or closed set of allowed choices for a field, predictions violating those schema constraints MUST be judged "NO". Semantic equivalence applies ONLY when the schema does not mandate a specific surface form.
-You DO NOT have access to the source document. Rely ONLY on the provided JSON record context and Schema Definition.
-
---- INSTRUCTIONS ---
-PRE-PROCESSING RULE: If the schema splits a single concept across multiple coupled fields (e.g., `value` and `unit`), evaluate them jointly as a single unit-bearing quantity using the full record context.
-
-Evaluate EACH discrepancy strictly using the following criteria:
-
-[ANSWER "YES" (SEMANTICS PRESERVED) ONLY IF IT FITS ONE OF THESE:]
-1. Quantitative Equivalence (Math/Ranges/Scaling): Values represent the exact same number, magnitude, interval, or relationship despite different scientific notation (e.g., 1.5e3 == 1500), equivalent unit conversions across coupled value/unit fields (e.g., 0.5 kg == 500 g), or equivalent precision/rounding within configured relative tolerance ({self.tolerance:g} / {tolerance_pct}). Zero equals zero across compatible units.
-2. Qualitative Equivalence (Synonyms/Ontology/Ordering): Terms are unambiguous domain synonyms, canonical vs. standard abbreviated forms, case variations (when case is not schema-constrained), or alternate orderings of identical sets/lists with the exact same elements.
-
-[ANSWER "NO" (SEMANTICS VIOLATED) IF IT FITS ONE OF THESE:]
-1. Factual Contradiction (Mutation): Both Ground Truth and Predicted contain values, but they convey different facts, magnitudes, entities, roles, or incomplete/extra list elements (e.g., GT lists 3 items, Pred lists 2).
-2. Schema / Format Violation: Predicted violates explicit schema constraints (e.g., invalid enum choice, wrong pattern, prohibited formatting) or changes a coupled unit without converting the numeric magnitude.
-3. Missing or Unsupported Value: Either Ground Truth or Predicted is null/empty while the other is populated, or Predicted introduces unverified information not present in Ground Truth.
-4. Dropped Uncertainty or Relation Qualifiers: Predicted drops or alters uncertainty/deviation bounds (e.g., "0.5" vs "0.5 ± 0.05"), interval endpoints, or inequality/relation signs (e.g., "128" vs ">128", "<10" vs "≤10").
-
-{output_section}"""
+        return (
+            "You are an analytical semantic equivalence judge and domain expert for the provided "
+            "extraction task.\n"
+            f"Task Domain: {task_name}\n"
+            "\n"
+            "Adopt the appropriate technical terminology and standard conventions of this task "
+            "domain to evaluate whether Predicted and Ground Truth values express the exact same "
+            "underlying fact.\n"
+            "\n"
+            "Schema Definition (Field Meanings & Constraints):\n"
+            f"{schema_context}\n"
+            f"Numeric Relative Tolerance: {self.tolerance:g} ({tolerance_pct})\n"
+            "\n"
+            "--- JUDGE ROLE & SCOPE ---\n"
+            "You are a SEMANTIC EQUIVALENCE JUDGE. Your objective is to determine whether "
+            "Predicted and Ground Truth values represent the exact same factual, quantitative, or "
+            "conceptual reality within the context of the record.\n"
+            "CRITICAL SCHEMA COMPLIANCE RULE: If the Schema Definition specifies an explicit "
+            "canonical format, unit, regex pattern, or closed set of allowed choices for a field, "
+            "predictions violating those schema constraints MUST be judged \"NO\". Semantic "
+            "equivalence applies ONLY when the schema does not mandate a specific surface form.\n"
+            "You DO NOT have access to the source document. Rely ONLY on the provided JSON record "
+            "context and Schema Definition.\n"
+            "\n"
+            "--- INSTRUCTIONS ---\n"
+            "PRE-PROCESSING RULE: If the schema splits a single concept across multiple coupled "
+            "fields (e.g., `value` and `unit`), evaluate them jointly as a single unit-bearing "
+            "quantity using the full record context.\n"
+            "\n"
+            "Evaluate EACH discrepancy strictly using the following criteria:\n"
+            "\n"
+            "[ANSWER \"YES\" (SEMANTICS PRESERVED) ONLY IF IT FITS ONE OF THESE:]\n"
+            "1. Quantitative Equivalence (Math/Ranges/Scaling): Values represent the exact same "
+            "number, magnitude, interval, or relationship despite different scientific notation "
+            "(e.g., 1.5e3 == 1500), equivalent unit conversions across coupled value/unit fields "
+            "(e.g., 0.5 kg == 500 g), or equivalent precision/rounding within configured relative "
+            f"tolerance ({self.tolerance:g} / {tolerance_pct}). Zero equals zero across compatible "
+            "units.\n"
+            "2. Qualitative Equivalence (Synonyms/Ontology/Ordering): Terms are unambiguous domain "
+            "synonyms, canonical vs. standard abbreviated forms, case variations (when case is not "
+            "schema-constrained), or alternate orderings of identical sets/lists with the exact "
+            "same elements.\n"
+            "\n"
+            "[ANSWER \"NO\" (SEMANTICS VIOLATED) IF IT FITS ONE OF THESE:]\n"
+            "1. Factual Contradiction (Mutation): Both Ground Truth and Predicted contain values, "
+            "but they convey different facts, magnitudes, entities, roles, or incomplete/extra "
+            "list elements (e.g., GT lists 3 items, Pred lists 2).\n"
+            "2. Schema / Format Violation: Predicted violates explicit schema constraints (e.g., "
+            "invalid enum choice, wrong pattern, prohibited formatting) or changes a coupled unit "
+            "without converting the numeric magnitude.\n"
+            "3. Missing or Unsupported Value: Either Ground Truth or Predicted is null/empty while "
+            "the other is populated, or Predicted introduces unverified information not present in "
+            "Ground Truth.\n"
+            "4. Dropped Uncertainty or Relation Qualifiers: Predicted drops or alters uncertainty/"
+            "deviation bounds (e.g., \"0.5\" vs \"0.5 ± 0.05\"), interval endpoints, or inequality/"
+            "relation signs (e.g., \"128\" vs \">128\", \"<10\" vs \"≤10\").\n"
+            "\n"
+            f"{output_section}"
+        )
 
     def _resolve_value_unit_pairs(
         self, candidate_keys: Optional[Sequence[str]] = None
@@ -1398,7 +1511,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             "pred": proj_pred,
         }
         context_hash = hashlib.sha256(
-            json.dumps(context_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            json.dumps(context_payload, sort_keys=True, ensure_ascii=False, default=str).encode(
+                "utf-8"
+            )
         ).hexdigest()
         return (
             self._get_judge_model_id(),
@@ -1475,29 +1590,21 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             if parsed is None:
                 self._record_judge_counter("judge_parse_failures")
                 logger.warning(
-                    f"[SemanticJudge] No valid JSON found. Raw response: {str(response_text)[:200]}..."
+                    f"[SemanticJudge] No valid JSON found. Raw response: {str(response_text)[:200]}"
+                    "..."
                 )
                 return {}
 
-            missing_fields = [f for f in eval_fields if f not in parsed]
-            evaluated_verdicts = {
-                f: _extract_field_verdict(parsed[f])
-                for f in eval_fields
-                if f in parsed
-            }
-            evaluated_reasonings = {
-                f: _extract_field_reasoning(parsed[f])
-                for f in eval_fields
-                if f in parsed
-            }
-            if missing_fields:
+            evaluated_verdicts, evaluated_reasonings, missing_fields, malformed_fields = (
+                _parse_judge_fields_response(parsed, eval_fields)
+            )
+            if missing_fields or malformed_fields:
                 self._record_judge_counter("judge_parse_failures")
                 logger.warning(
-                    f"[SemanticJudge] Missing field(s) {missing_fields} in judge JSON response; "
-                    "defaulting missing fields to 'NO' without caching."
+                    f"[SemanticJudge] Missing or malformed field(s) "
+                    f"(missing={missing_fields}, malformed={malformed_fields}) "
+                    "in judge JSON response; defaulting them to 'NO' without caching."
                 )
-                for f in missing_fields:
-                    verdicts[f] = "NO"
             else:
                 with self._cache_lock:
                     self._cache_set(self._verdict_cache, cache_key, dict(evaluated_verdicts))
@@ -1549,7 +1656,8 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 if parsed is None:
                     self._record_judge_counter("judge_parse_failures")
                     logger.warning(
-                        f"[SemanticJudge] No valid batch JSON found. Raw response: {str(response_text)[:200]}..."
+                        "[SemanticJudge] No valid batch JSON found. Raw response: "
+                        f"{str(response_text)[:200]}..."
                     )
                     for cache_key, gt_json, pred_json, eval_fields in chunk:
                         batch_results[cache_key] = self._call_semantic_judge(
@@ -1570,25 +1678,16 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                         )
                         continue
 
-                    missing_fields = [f for f in eval_fields if f not in pair_verdicts]
-                    evaluated = {
-                        f: _extract_field_verdict(pair_verdicts[f])
-                        for f in eval_fields
-                        if f in pair_verdicts
-                    }
-                    evaluated_reasonings = {
-                        f: _extract_field_reasoning(pair_verdicts[f])
-                        for f in eval_fields
-                        if f in pair_verdicts
-                    }
-                    if missing_fields:
+                    evaluated, evaluated_reasonings, missing_fields, malformed_fields = (
+                        _parse_judge_fields_response(pair_verdicts, eval_fields)
+                    )
+                    if missing_fields or malformed_fields:
                         self._record_judge_counter("judge_parse_failures")
                         logger.warning(
-                            f"[SemanticJudge] Missing field(s) {missing_fields} for batch pair '{idx}'; "
-                            "defaulting missing fields to 'NO' without caching."
+                            f"[SemanticJudge] Missing or malformed field(s) "
+                            f"(missing={missing_fields}, malformed={malformed_fields}) "
+                            f"for batch pair '{idx}'; defaulting them to 'NO' without caching."
                         )
-                        for f in missing_fields:
-                            evaluated[f] = "NO"
                     else:
                         with self._cache_lock:
                             self._cache_set(self._verdict_cache, cache_key, dict(evaluated))
@@ -1599,7 +1698,8 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             except json.JSONDecodeError as e:
                 self._record_judge_counter("judge_parse_failures")
                 logger.warning(
-                    f"[SemanticJudge] Batch JSON decode failed ({e}); falling back to single-pair judge calls."
+                    f"[SemanticJudge] Batch JSON decode failed ({e}); falling back to single-pair "
+                    "judge calls."
                 )
                 for cache_key, gt_json, pred_json, eval_fields in chunk:
                     batch_results[cache_key] = self._call_semantic_judge(
@@ -1731,7 +1831,10 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 discrepancies.append(f)  # Hallucinated value (Pure FP)
             elif self._is_match(val_p, val_g, field_name=f):
                 strict_matches.append(f)
-            elif f in self.field_validators and self._compare_via_validators(f, val_p, val_g)[0] is True:
+            elif (
+                f in self.field_validators
+                and self._compare_via_validators(f, val_p, val_g)[0] is True
+            ):
                 strict_matches.append(f)
                 soft_matched_fields.append(f)
                 method, soft_reason = self._classify_soft_validator_reason(f, val_p, val_g)
@@ -1776,7 +1879,7 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             strict_fn += s_fn_add
 
         # Handle discrepancies
-        if discrepancies and self.enable_semantic_judge:
+        if discrepancies and self.enable_semantic_judge and self.student_llm is not None:
             gt_json = {f: getattr(gold, f, None) for f in self.fields}
             pred_json = {f: getattr(pred, f, None) for f in self.fields}
             validator_reasons: Dict[str, Optional[str]] = {}
@@ -1785,6 +1888,7 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             )
 
             verdicts: Dict[str, str] = {f: "NO" for f in deterministic_no}
+            actually_evaluated_fields: set[str] = set()
             cached_reasonings: Dict[str, str] = {}
             if eval_fields:
                 resolved_task = task_name or "unknown"
@@ -1808,13 +1912,14 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                         discrepancies=eval_fields,
                     )
                     reasoning_key = single_key
+                actually_evaluated_fields = set(eval_fields) & set(judge_verdicts.keys())
                 verdicts.update(judge_verdicts)
                 with self._cache_lock:
-                    cached_reasonings = dict(
+                    cached_reasonings_hit = (
                         self._cache_get(self._reasoning_cache, reasoning_key)
                         or self._cache_get(self._reasoning_cache, single_key)
-                        or {}
                     )
+                    cached_reasonings = dict(cached_reasonings_hit or {})
 
             # Log comparison table
             self._log_comparison_table(pred, gold, strict_matches, discrepancies, verdicts)
@@ -1855,12 +1960,16 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                             else "value_mismatch"
                         )
                     )
-                    if reason == "value_mismatch" and validator_reasons.get(field_name) == "stereo_diff":
+                    if (
+                        reason == "value_mismatch"
+                        and validator_reasons.get(field_name) == "stereo_diff"
+                    ):
                         reason = "stereo_diff"
                     entry: Dict[str, Any] = {
                         "pred": val_p,
                         "gold": val_g,
                         "reason": reason,
+                        "judge_evaluated": field_name in actually_evaluated_fields,
                     }
                     if r_text:
                         entry["reasoning"] = r_text
@@ -1899,6 +2008,7 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                         "pred": val_p,
                         "gold": val_g,
                         "reason": reason,
+                        "judge_evaluated": False,
                     }
 
         if pair_detail is not None:
@@ -2022,7 +2132,8 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             )
             if not np.all(np.isfinite(transport)):
                 logger.warning(
-                    "POT sinkhorn_stabilized produced non-finite transport at reg=0.05; retrying with reg=0.1"
+                    "POT sinkhorn_stabilized produced non-finite transport at reg=0.05; retrying "
+                    "with reg=0.1"
                 )
                 transport = ot.unbalanced.sinkhorn_unbalanced(
                     np.ones(n_preds),
@@ -2033,7 +2144,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                     method="sinkhorn_stabilized",
                 )
             if not np.all(np.isfinite(transport)):
-                logger.warning("POT unbalanced OT produced non-finite transport; skipping diagnostics.")
+                logger.warning(
+                    "POT unbalanced OT produced non-finite transport; skipping diagnostics."
+                )
                 return diagnostics
         except Exception as exc:
             logger.warning(f"POT unbalanced OT skipped due to solver error: {exc}")
@@ -2051,7 +2164,8 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         fn_indices = {int(r["gt_index"]) for r in fn_entries}
         tagged_dup_preds: set[int] = set()
 
-        # 1. duplicate_of_tp: FP pred couples strongly to a GT already matched as TP (or partial field_mismatch)
+        # 1. duplicate_of_tp: FP pred couples strongly to a GT already matched as TP (or partial
+        # field_mismatch)
         for pi in sorted(fp_indices):
             j_best = int(np.argmax(transport[pi]))
             t_val = float(transport[pi, j_best])
@@ -2064,13 +2178,15 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 matched_pi = gt_entry.get("pred_index") if gt_entry is not None else None
                 if matched_pi is not None:
                     # Only treat FP as duplicate of a field_mismatch pair when the two predictions
-                    # are themselves near-duplicates (unlike row_split where predictions are disjoint fragments).
+                    # are themselves near-duplicates (unlike row_split where predictions are
+                    # disjoint fragments).
                     pred_dup_sim = _entity_pair_similarity(
                         preds[pi], preds[int(matched_pi)], weights, total_disc_weight
                     )
                     is_dup_target = pred_dup_sim >= 0.80
             if (
                 is_dup_target
+                and gt_entry is not None
                 and s_val >= 0.80
                 and (t_val >= 0.15 or row_share >= 0.35)
             ):
@@ -2108,16 +2224,18 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                         fn_entry["diagnostic_tag"] = "row_merge"
                         fn_entry["diagnostic_related_pred_indices"] = [pi]
                         fn_entry["diagnostic_score"] = round(float(sim_matrix[pi, gj]), 4)
-                pred_entry = pred_pair_by_idx.get(pi)
-                if pred_entry is not None and not pred_entry.get("diagnostic_tag"):
-                    pred_entry["diagnostic_tag"] = "row_merge"
-                    pred_entry["diagnostic_related_gt_indices"] = list(coupled_gts)
+                merged_pred_entry = pred_pair_by_idx.get(pi)
+                if merged_pred_entry is not None and not merged_pred_entry.get("diagnostic_tag"):
+                    merged_pred_entry["diagnostic_tag"] = "row_merge"
+                    merged_pred_entry["diagnostic_related_gt_indices"] = list(coupled_gts)
                 diagnostics["row_merge"].append(
                     {
                         "pred_index": pi,
                         "gt_indices": coupled_gts,
                         "fn_gt_indices": merged_fns,
-                        "similarities": {j: round(float(sim_matrix[pi, j]), 4) for j in coupled_gts},
+                        "similarities": {
+                            j: round(float(sim_matrix[pi, j]), 4) for j in coupled_gts
+                        },
                     }
                 )
 
@@ -2150,7 +2268,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                         "gt_index": gj,
                         "pred_indices": coupled_preds,
                         "fp_pred_indices": split_fps,
-                        "similarities": {i: round(float(sim_matrix[i, gj]), 4) for i in coupled_preds},
+                        "similarities": {
+                            i: round(float(sim_matrix[i, gj]), 4) for i in coupled_preds
+                        },
                     }
                 )
 
@@ -2158,7 +2278,7 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
 
     def _evaluate_pairs_core(
         self,
-        pair_items: List[Tuple[Optional[int], Optional[int], Optional[Any], Optional[Any]]],
+        pair_items: Sequence[Tuple[Optional[int], Optional[int], Optional[Any], Optional[Any]]],
         task_name: Optional[str] = None,
         field_equivalence_fn: Optional[Callable[[str, Any, Any], bool]] = None,
         collect_pair_results: bool = False,
@@ -2166,7 +2286,10 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         gts: Optional[List[ExperimentEntity]] = None,
         include_diagnostics: bool = True,
     ) -> Dict[str, Any]:
-        """Shared evaluation engine for `_compute_stats`, `evaluate_pairs`, and `get_detailed_report`."""
+        (
+            "Shared evaluation engine for `_compute_stats`, `evaluate_pairs`, and "
+            "`get_detailed_report`."
+        )
         tp, fp, fn = 0, 0, 0
         strict_tp, strict_fp, strict_fn = 0, 0, 0
         field_correct = {f: 0 for f in self.fields}
@@ -2189,7 +2312,8 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
                 resolved_task = task_name or "unknown"
                 pre_cached_verdicts: Dict[Tuple[Any, ...], Dict[str, str]] = {}
                 uncached_by_key: Dict[
-                    Tuple[Any, ...], Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any], List[str]]
+                    Tuple[Any, ...],
+                    Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any], List[str]],
                 ] = {}
                 for _, _, pred, gold in pair_items:
                     if pred is None or gold is None:
@@ -2356,7 +2480,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
 
-        strict_precision = strict_tp / (strict_tp + strict_fp) if (strict_tp + strict_fp) > 0 else 0.0
+        strict_precision = (
+            strict_tp / (strict_tp + strict_fp) if (strict_tp + strict_fp) > 0 else 0.0
+        )
         strict_recall = strict_tp / (strict_tp + strict_fn) if (strict_tp + strict_fn) > 0 else 0.0
         strict_f1 = (
             2 * strict_precision * strict_recall / (strict_precision + strict_recall)
@@ -2377,6 +2503,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             "precision": precision,
             "recall": recall,
             "f1": f1,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
             "field_scores": field_scores,
             "field_correct": dict(field_correct),
             "field_total": dict(field_total),
@@ -2387,6 +2516,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             "strict_precision": strict_precision,
             "strict_recall": strict_recall,
             "strict_f1": strict_f1,
+            "strict_tp": strict_tp,
+            "strict_fp": strict_fp,
+            "strict_fn": strict_fn,
             "strict_field_scores": strict_field_scores,
             "strict_field_correct": dict(strict_field_correct),
             "strict_field_total": dict(field_total),
@@ -2427,7 +2559,10 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
         field_equivalence_fn: Optional[Callable[[str, Any, Any], bool]] = None,
         include_diagnostics: bool = True,
     ) -> Dict[str, Any]:
-        """Align and evaluate predictions vs GT, returning detailed metrics and per-pair diagnostics."""
+        (
+            "Align and evaluate predictions vs GT, returning detailed metrics and per-pair "
+            "diagnostics."
+        )
         indexed = self.align_pairs_with_indices(
             preds, gts, field_equivalence_fn=field_equivalence_fn
         )
@@ -2512,6 +2647,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             "f1": stats["f1"],
             "precision": stats["precision"],
             "recall": stats["recall"],
+            "tp": stats["tp"],
+            "fp": stats["fp"],
+            "fn": stats["fn"],
             "fields": stats["field_scores"],
             "field_correct": stats["field_correct"],
             "field_total": stats["field_total"],
@@ -2522,6 +2660,9 @@ The following fields did not match strictly. Evaluate ONLY these fields based on
             "strict_f1": stats["strict_f1"],
             "strict_precision": stats["strict_precision"],
             "strict_recall": stats["strict_recall"],
+            "strict_tp": stats["strict_tp"],
+            "strict_fp": stats["strict_fp"],
+            "strict_fn": stats["strict_fn"],
             "strict_fields": stats["strict_field_scores"],
             "strict_field_correct": stats["strict_field_correct"],
             "strict_field_total": stats["strict_field_total"],

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import logging
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -15,13 +16,25 @@ from typing import Any, Dict, List, Optional, Sequence
 from tabulate import tabulate  # type: ignore[import-untyped]
 
 from ae.core.config.settings import Settings
+from ae.core.evaluation.hitl_audit import (
+    apply_audit_verdicts,
+    build_blind_audit_queue,
+    load_audit_verdicts_and_keys,
+    run_interactive_blind_audit,
+    save_blind_audit_queue,
+)
 from ae.core.evaluation.matcher import RecordMatcher
 from ae.core.schema.dynamic_models import create_row_converter
 from ae.core.schema.loader import load_schema_with_models
 from ae.core.storage.extractions import ExtractionRepository
 from ae.core.storage.ground_truth import load_ground_truth
 from ae.core.storage.splits import load_split_ordered
-from ae.core.utils import normalize_document_key
+from ae.core.utils import (
+    atomic_write_json,
+    atomic_write_text,
+    json_safe_value,
+    normalize_document_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +51,68 @@ def _sha256_file(path: Optional[Path]) -> Optional[str]:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _json_safe_row(row: Any) -> Any:
+    """Convert a pydantic record (or dict) into a JSON-serializable plain dict."""
+    return json_safe_value(row)
+
+
+def _json_safe_pair_results(pair_results: Any) -> List[Dict[str, Any]]:
+    """Normalize matcher ``pair_results`` so the report stays JSON-serializable.
+
+    The matcher stores raw ``ExperimentEntity``/``Record``/nested ``BaseModel``
+    instances in ``pred``, ``gold``, ``mismatched_fields``, and
+    ``soft_match_details``; those must be recursively converted before the
+    report is serialized to disk, otherwise ``json.dumps`` fails.
+    """
+    if not isinstance(pair_results, list):
+        return []
+    normalized: List[Dict[str, Any]] = []
+    for pair in pair_results:
+        if not isinstance(pair, dict):
+            continue
+        entry = json_safe_value(pair)
+        if isinstance(entry, dict):
+            normalized.append(entry)
+    return normalized
+
+
+def _format_metric(value: Any) -> str:
+    """Format an optional F1 metric for the Markdown report ('—' when absent)."""
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.4f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _write_report_outputs(
+    report: Dict[str, Any],
+    output_json: Optional[Path],
+    output_markdown: Optional[Path],
+) -> None:
+    """Serialize an evaluation report to JSON and/or Markdown."""
+    if output_json is not None:
+        out_json_path = Path(output_json)
+        atomic_write_json(out_json_path, report, indent=2, ensure_ascii=False)
+    if output_markdown is not None:
+        out_md_path = Path(output_markdown)
+        atomic_write_text(out_md_path, format_dual_report_markdown(report))
+
+
+def _read_lm_cumulative_cost(lm: Any) -> float:
+    """Read numeric ``cumulative_cost`` from an LLM adapter or its underlying provider."""
+    if lm is None:
+        return 0.0
+    for obj in (lm, getattr(lm, "provider", None)):
+        if obj is None:
+            continue
+        raw = getattr(obj, "cumulative_cost", None)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+    return 0.0
 
 
 def _collect_config_digests(config_path: Optional[Path]) -> Dict[str, str]:
@@ -61,9 +136,13 @@ def _collect_config_digests(config_path: Optional[Path]) -> Dict[str, str]:
 
 def _get_git_commit(cwd: Optional[Path] = None) -> Optional[str]:
     """Return current HEAD git commit hash if available."""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
     try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
+        # Trusted git binary resolved via shutil.which with static arguments
+        out = subprocess.check_output(  # noqa: S603
+            [git_bin, "rev-parse", "HEAD"],
             cwd=str(cwd) if cwd else None,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -75,9 +154,13 @@ def _get_git_commit(cwd: Optional[Path] = None) -> Optional[str]:
 
 def _get_git_dirty(cwd: Optional[Path] = None) -> Optional[bool]:
     """Return whether git working tree has uncommitted changes."""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
     try:
-        out = subprocess.check_output(
-            ["git", "status", "--porcelain"],
+        # Trusted git binary resolved via shutil.which with static arguments
+        out = subprocess.check_output(  # noqa: S603
+            [git_bin, "status", "--porcelain"],
             cwd=str(cwd) if cwd else None,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -264,10 +347,25 @@ def _resolve_judge_and_cache_guard(
             "when require_cache_disabled=True."
         )
 
+    def _obj_has_cache_enabled(obj: Any) -> bool:
+        if obj is None:
+            return False
+        if getattr(obj, "enable_cache", None) is True:
+            return True
+        if getattr(obj, "openrouter_cache", None) is True:
+            return True
+        cfg = getattr(obj, "_config", None)
+        if getattr(cfg, "enable_cache", None) is True:
+            return True
+        if getattr(getattr(cfg, "api", None), "openrouter_cache", None) is True:
+            return True
+        return False
+
     if student_llm is not None:
-        llm_cache = getattr(student_llm, "enable_cache", None)
-        prov_cache = getattr(getattr(student_llm, "provider", None), "enable_cache", None)
-        if require_cache_disabled and (llm_cache is True or prov_cache is True):
+        prov = getattr(student_llm, "provider", None)
+        if require_cache_disabled and (
+            _obj_has_cache_enabled(student_llm) or _obj_has_cache_enabled(prov)
+        ):
             raise ValueError(
                 "Frozen evaluation protocol requires student_llm with enable_cache=False."
             )
@@ -284,11 +382,45 @@ def _resolve_judge_and_cache_guard(
     from ae.core.config.llm_settings import LLMInstanceConfig
     from ae.core.llm.provider import DSPyLMAdapter, create_lm
 
+    top_judge = getattr(loaded_settings, "semantic_judge", None)
+    if require_cache_disabled and top_judge is not None:
+        if (
+            getattr(top_judge, "enable_cache", None) is True
+            or getattr(getattr(top_judge, "api", None), "openrouter_cache", None) is True
+        ):
+            raise ValueError(
+                "Frozen evaluation protocol requires semantic_judge.enable_cache=False "
+                "when require_cache_disabled=True."
+            )
+
     llm_cfg = getattr(loaded_settings, "llm", None) or getattr(
         getattr(loaded_settings, "syntactic_optimization", None), "llm", None
     )
-    judge_cfg = getattr(llm_cfg, "semantic_judge", None)
+    judge_cfg = None
+    if hasattr(loaded_settings, "get_semantic_judge_llm_config"):
+        try:
+            candidate = loaded_settings.get_semantic_judge_llm_config()
+            if isinstance(candidate, LLMInstanceConfig):
+                judge_cfg = candidate
+        except Exception as exc:
+            logger.warning(f"Could not resolve top-level semantic_judge config: {exc}")
+    if not isinstance(judge_cfg, LLMInstanceConfig):
+        judge_cfg = getattr(llm_cfg, "semantic_judge", None)
     student_cfg = getattr(llm_cfg, "student", None)
+
+    is_explicit_judge = top_judge is not None or (
+        isinstance(judge_cfg, LLMInstanceConfig) and judge_cfg is not student_cfg
+    )
+    if require_cache_disabled and is_explicit_judge and judge_cfg is not None:
+        if (
+            getattr(judge_cfg, "enable_cache", None) is True
+            or getattr(getattr(judge_cfg, "api", None), "openrouter_cache", None) is True
+        ):
+            raise ValueError(
+                "Frozen evaluation protocol requires semantic_judge.enable_cache=False "
+                "when require_cache_disabled=True."
+            )
+
     chosen_cfg: Optional[LLMInstanceConfig] = None
     if isinstance(judge_cfg, LLMInstanceConfig):
         chosen_cfg = judge_cfg
@@ -297,12 +429,18 @@ def _resolve_judge_and_cache_guard(
     else:
         chosen_cfg = loaded_settings.extraction.get_llm_config()
 
+    if not require_cache_disabled and enable_cache is None:
+        judge_cfg_cache = bool(getattr(chosen_cfg, "enable_cache", False))
+        judge_or_cache = bool(getattr(getattr(chosen_cfg, "api", None), "openrouter_cache", False))
+        effective_enable_cache = effective_enable_cache or judge_cfg_cache or judge_or_cache
+
     cb_cfg = getattr(loaded_settings, "circuit_breaker", None)
     if not effective_enable_cache:
         chosen_cfg = chosen_cfg.model_copy(deep=True)
         chosen_cfg.enable_cache = False
-        if getattr(chosen_cfg, "api", None) is not None:
-            chosen_cfg.api.openrouter_cache = False
+        api_cfg = chosen_cfg.api
+        if api_cfg is not None:
+            api_cfg.openrouter_cache = False
     judge_lm = create_lm(
         chosen_cfg,
         circuit_breaker_config=cb_cfg,
@@ -354,6 +492,7 @@ def evaluate_extractions(
         config_path=config_path,
         settings=settings,
     )
+    judge_cost_before = _read_lm_cumulative_cost(resolved_judge_llm)
 
     split_docs = load_split_ordered(splits_file, split, normalize_keys=True)
     if not split_docs:
@@ -433,6 +572,12 @@ def evaluate_extractions(
                 "judge_parse_failures": int(rep.get("judge_parse_failures", 0) or 0),
                 "judge_api_errors": int(rep.get("judge_api_errors", 0) or 0),
                 "diagnostics": rep.get("diagnostics", {}),
+                # Audit cascade inputs: raw tp/fp/fn counters and pair-level
+                # evidence used to rebuild a blinded Selective HITL queue.
+                "tp": int(rep.get("tp", 0) or 0),
+                "fp": int(rep.get("fp", 0) or 0),
+                "fn": int(rep.get("fn", 0) or 0),
+                "pair_results": _json_safe_pair_results(rep.get("pair_results")),
             }
 
         overall_summary = _aggregate_doc_metrics(split_docs, per_doc, compare_fields)
@@ -448,6 +593,9 @@ def evaluate_extractions(
             "per_doc": per_doc,
         }
 
+    judge_cost_after = _read_lm_cumulative_cost(resolved_judge_llm)
+    judge_cost_usd = round(max(0.0, judge_cost_after - judge_cost_before), 8)
+
     judge_model_name: Optional[str] = None
     if resolved_judge_llm is not None:
         judge_model_name = str(
@@ -460,6 +608,7 @@ def evaluate_extractions(
         "require_cache_disabled": bool(require_cache_disabled),
         "enable_semantic_judge": bool(enable_semantic_judge),
         "judge_model": judge_model_name,
+        "judge_cost_usd": judge_cost_usd,
         "git_commit": _get_git_commit(),
         "git_dirty": _get_git_dirty(),
         "schema_path": str(schema_path),
@@ -487,21 +636,7 @@ def evaluate_extractions(
         "variants": variant_results,
     }
 
-    if output_json is not None:
-        out_json_path = Path(output_json)
-        out_json_path.parent.mkdir(parents=True, exist_ok=True)
-        out_json_path.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-    if output_markdown is not None:
-        out_md_path = Path(output_markdown)
-        out_md_path.parent.mkdir(parents=True, exist_ok=True)
-        out_md_path.write_text(
-            format_dual_report_markdown(report),
-            encoding="utf-8",
-        )
+    _write_report_outputs(report, output_json, output_markdown)
 
     return report
 
@@ -522,7 +657,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
         f"- **Cache Disabled Guard**: `enable_cache={prov.get('enable_cache')}` "
         f"(`require_cache_disabled={prov.get('require_cache_disabled')}`)",
         f"- **Semantic Judge**: `enabled={prov.get('enable_semantic_judge')}`, "
-        f"`model={prov.get('judge_model')}`",
+        f"`model={prov.get('judge_model')}`, "
+        f"`cost_usd=${float(prov.get('judge_cost_usd') or 0.0):.6f}`",
         f"- **Git Commit**: `{prov.get('git_commit')}` (dirty=`{prov.get('git_dirty')}`)",
         f"- **Schema SHA256**: `{sha_info.get('schema')}`",
     ]
@@ -547,6 +683,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
                 f"{ov.get('semantic_macro_f1', 0.0):.4f}",
                 f"{ov.get('strict_micro_f1', 0.0):.4f}",
                 f"{ov.get('strict_macro_f1', 0.0):.4f}",
+                _format_metric(ov.get("audited_micro_f1")),
+                _format_metric(ov.get("audited_macro_f1")),
                 ov.get("judge_parse_failures", 0),
                 ov.get("judge_api_errors", 0),
             ]
@@ -567,6 +705,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
                     "Semantic Macro F1",
                     "Strict Micro F1",
                     "Strict Macro F1",
+                    "Audited Micro F1",
+                    "Audited Macro F1",
                     "Parse Failures",
                     "API Errors",
                 ],
@@ -589,6 +729,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
                     f"{s_data.get('semantic_macro_f1', 0.0):.4f}",
                     f"{s_data.get('strict_micro_f1', 0.0):.4f}",
                     f"{s_data.get('strict_macro_f1', 0.0):.4f}",
+                    _format_metric(s_data.get("audited_micro_f1")),
+                    _format_metric(s_data.get("audited_macro_f1")),
                     s_data.get("judge_parse_failures", 0),
                     s_data.get("judge_api_errors", 0),
                 ]
@@ -611,6 +753,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
                         "Semantic Macro F1",
                         "Strict Micro F1",
                         "Strict Macro F1",
+                        "Audited Micro F1",
+                        "Audited Macro F1",
                         "Parse Failures",
                         "API Errors",
                     ],
@@ -623,6 +767,8 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
         ov = v_data.get("overall") or {}
         per_field = ov.get("per_field_f1") or {}
         strict_per_field = ov.get("strict_per_field_f1") or {}
+        audited_per_field = ov.get("audited_per_field_f1")
+        field_headers = ["Field", "Semantic F1", "Strict F1"]
         field_rows = [
             [
                 f,
@@ -631,20 +777,32 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
             ]
             for f in per_field
         ]
+        if isinstance(audited_per_field, dict):
+            field_headers.append("Audited F1")
+            for row in field_rows:
+                row.append(_format_metric(audited_per_field.get(row[0])))
         if field_rows:
             lines.extend(
                 [
                     "",
                     f"## Per-Field Metrics (`{v_name}`)",
-                    tabulate(
-                        field_rows,
-                        headers=["Field", "Semantic F1", "Strict F1"],
-                        tablefmt="github",
-                    ),
+                    tabulate(field_rows, headers=field_headers, tablefmt="github"),
                 ]
             )
 
         per_doc = v_data.get("per_doc") or {}
+        has_audited_docs = any(
+            isinstance(d_data.get("audited_f1"), (int, float)) for d_data in per_doc.values()
+        )
+        doc_headers = [
+            "Doc ID",
+            "GTs",
+            "Preds",
+            "Semantic F1",
+            "Strict F1",
+            "Parse Failures",
+            "API Errors",
+        ]
         doc_rows = [
             [
                 doc_id,
@@ -657,26 +815,37 @@ def format_dual_report_markdown(report: Dict[str, Any]) -> str:
             ]
             for doc_id, d_data in per_doc.items()
         ]
+        if has_audited_docs:
+            doc_headers.insert(5, "Audited F1")
+            for row, d_data in zip(doc_rows, per_doc.values(), strict=True):
+                row.insert(5, _format_metric(d_data.get("audited_f1")))
         if doc_rows:
             lines.extend(
                 [
                     "",
                     f"## Per-Document Breakdown (`{v_name}`)",
-                    tabulate(
-                        doc_rows,
-                        headers=[
-                            "Doc ID",
-                            "GTs",
-                            "Preds",
-                            "Semantic F1",
-                            "Strict F1",
-                            "Parse Failures",
-                            "API Errors",
-                        ],
-                        tablefmt="github",
-                    ),
+                    tabulate(doc_rows, headers=doc_headers, tablefmt="github"),
                 ]
             )
+
+    audit_summary = report.get("audit_summary")
+    if isinstance(audit_summary, dict) and audit_summary:
+        agreement = audit_summary.get("judge_agreement_rate")
+        lines.extend(
+            [
+                "",
+                "## Selective HITL Audit Summary",
+                f"- **Items reviewed**: `{audit_summary.get('total_reviewed', 0)}`",
+                f"- **Judge=NO reviewed**: `{audit_summary.get('judge_no_reviewed', 0)}` "
+                f"(flipped to YES: `{audit_summary.get('judge_no_flipped_to_yes', 0)}`)",
+                f"- **Judge=YES soft reviewed**: "
+                f"`{audit_summary.get('judge_yes_soft_reviewed', 0)}` "
+                f"(flipped to NO: `{audit_summary.get('judge_yes_soft_flipped_to_no', 0)}`)",
+                f"- **Unmatched rows reviewed**: `{audit_summary.get('unmatched_reviewed', 0)}` "
+                f"(flipped to YES: `{audit_summary.get('unmatched_flipped_to_yes', 0)}`)",
+                f"- **Judge agreement rate**: `{_format_metric(agreement)}`",
+            ]
+        )
 
     return "\n".join(lines) + "\n"
 
@@ -761,7 +930,178 @@ def create_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip POT structural diagnostics",
     )
+    parser.add_argument(
+        "--export-audit-queue",
+        type=Path,
+        default=None,
+        help="Write a blinded Selective HITL audit queue JSON (+ companion .key.json)",
+    )
+    parser.add_argument(
+        "--audit-soft-sample-rate",
+        type=float,
+        default=1.0,
+        help="Fraction of Strict=0/Judge=YES soft matches sampled into the audit queue",
+    )
+    parser.add_argument(
+        "--audit-include-unmatched",
+        action="store_true",
+        help="Include unmatched FP/FN rows in the audit queue",
+    )
+    parser.add_argument(
+        "--apply-audit-verdicts",
+        type=Path,
+        default=None,
+        help=(
+            "Apply human audit verdicts JSON and emit Audited F1 metrics "
+            "(the blinded key map is auto-discovered from the sibling <name>.key.json "
+            "unless --audit-key is specified)"
+        ),
+    )
+    parser.add_argument(
+        "--audit-key",
+        type=Path,
+        default=None,
+        help="Optional explicit path to the companion .key.json file for --apply-audit-verdicts",
+    )
+    parser.add_argument(
+        "--interactive-audit",
+        action="store_true",
+        help="Run an interactive blinded audit over the exported queue, then apply it",
+    )
+    parser.add_argument(
+        "--report-json",
+        type=Path,
+        default=None,
+        help=(
+            "Load an existing frozen evaluation report JSON directly instead of re-running "
+            "evaluation/LLM judge (recommended with --export-audit-queue or --apply-audit-verdicts)"
+        ),
+    )
     return parser
+
+
+def _default_audit_queue_path(
+    output_json: Optional[Path],
+    output_markdown: Optional[Path],
+) -> Path:
+    """Pick a default location for the blinded audit queue artifact."""
+    anchor = output_json or output_markdown
+    if anchor is not None:
+        return Path(anchor).parent / "audit_queue.json"
+    return Path("audit_queue.json")
+
+
+def _run_audit_cascade(report: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
+    """Export / review / apply the Selective HITL audit cascade and return the report."""
+    wants_export = args.export_audit_queue is not None or bool(args.interactive_audit)
+    wants_apply = args.apply_audit_verdicts is not None
+    if not wants_export and not wants_apply:
+        return report
+
+    queue_path: Optional[Path] = None
+    if wants_export:
+        queue_path = (
+            Path(args.export_audit_queue)
+            if args.export_audit_queue is not None
+            else _default_audit_queue_path(args.output_json, args.output_markdown)
+        )
+        queue = build_blind_audit_queue(
+            report,
+            soft_sample_rate=float(args.audit_soft_sample_rate),
+            include_unmatched_rows=bool(args.audit_include_unmatched),
+        )
+        stats = queue.get("stats") or {}
+        if not queue.get("items"):
+            logger.warning(
+                "Audit queue is empty: no judge_no/judge_yes_soft/unmatched candidates found "
+                "(does the report contain pair_results?)"
+            )
+        saved_queue, saved_key = save_blind_audit_queue(queue, queue_path)
+        print(
+            f"Audit queue: {saved_queue} (items={stats.get('total_items', 0)}, "
+            f"key map: {saved_key})"
+        )
+
+        did_apply = False
+        if args.interactive_audit:
+            reviewed_items = run_interactive_blind_audit(queue)
+            answered = [it for it in reviewed_items if it.get("verdict") in ("YES", "NO")]
+            if not answered:
+                logger.warning("No audit answers collected; Audited F1 will not be computed.")
+            else:
+                updated_queue = {
+                    "schema_version": queue.get("schema_version", 1),
+                    "items": reviewed_items,
+                }
+                atomic_write_json(
+                    saved_queue,
+                    updated_queue,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                print(
+                    f"Audit answers written: {saved_queue} "
+                    f"({len(answered)} answered / {len(reviewed_items)} total)"
+                )
+                report = apply_audit_verdicts(
+                    report,
+                    reviewed_items,
+                    key_map=queue.get("key_map"),
+                    queue_stats=queue.get("stats"),
+                )
+                _write_report_outputs(report, args.output_json, args.output_markdown)
+                did_apply = True
+    else:
+        did_apply = False
+
+    if wants_apply and not args.interactive_audit:
+        verdicts_path = Path(args.apply_audit_verdicts)
+        audit_key_path = getattr(args, "audit_key", None)
+        raw_verdicts, key_map = load_audit_verdicts_and_keys(verdicts_path, key_path=audit_key_path)
+        queue_ts = (
+            raw_verdicts.get("report_timestamp_utc") if isinstance(raw_verdicts, dict) else None
+        )
+        queue_stats = (
+            raw_verdicts.get("stats")
+            if isinstance(raw_verdicts, dict) and isinstance(raw_verdicts.get("stats"), dict)
+            else None
+        )
+        key_meta_path = (
+            Path(audit_key_path)
+            if audit_key_path is not None
+            else verdicts_path.with_suffix(".key.json")
+        )
+        if (not queue_ts or queue_stats is None) and key_meta_path.is_file():
+            try:
+                key_meta = json.loads(key_meta_path.read_text(encoding="utf-8"))
+                if isinstance(key_meta, dict):
+                    if not queue_ts:
+                        queue_ts = key_meta.get("report_timestamp_utc")
+                    if queue_stats is None and isinstance(key_meta.get("stats"), dict):
+                        queue_stats = key_meta.get("stats")
+            except Exception as exc:
+                logger.debug("Failed reading audit key metadata from %s: %s", key_meta_path, exc)
+        report_ts = (report.get("provenance") or {}).get("timestamp_utc")
+        if queue_ts and report_ts and str(queue_ts) != str(report_ts):
+            logger.warning(
+                "Applying audit verdicts from report timestamp %s onto report timestamp %s; "
+                "pass --report-json pointing to the frozen report that generated this queue.",
+                queue_ts,
+                report_ts,
+            )
+        report = apply_audit_verdicts(
+            report, raw_verdicts, key_map=key_map, queue_stats=queue_stats
+        )
+        _write_report_outputs(report, args.output_json, args.output_markdown)
+        did_apply = True
+
+    if did_apply:
+        summary = report.get("audit_summary") or {}
+        print(
+            f"Audit applied: reviewed={summary.get('total_reviewed', 0)}, "
+            f"judge_agreement_rate={summary.get('judge_agreement_rate')}"
+        )
+    return report
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -770,6 +1110,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.interactive_audit and args.apply_audit_verdicts is not None:
+            raise ValueError(
+                "--interactive-audit and --apply-audit-verdicts cannot be used together."
+            )
+
+        if args.report_json is not None:
+            report_path = Path(args.report_json)
+            if not report_path.is_file():
+                raise FileNotFoundError(f"Evaluation report JSON not found: {report_path}")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(report, dict) or "variants" not in report:
+                raise ValueError(f"Invalid evaluation report JSON in {report_path}")
+            report = _run_audit_cascade(report=report, args=args)
+            did_audit = (
+                args.export_audit_queue is not None
+                or bool(args.interactive_audit)
+                or args.apply_audit_verdicts is not None
+            )
+            if not did_audit and (args.output_json is not None or args.output_markdown is not None):
+                _write_report_outputs(report, args.output_json, args.output_markdown)
+            print(format_dual_report_markdown(report))
+            return 0
+
+        if args.apply_audit_verdicts is not None and not args.no_semantic_judge:
+            logger.warning(
+                "Applying audit verdicts onto a fresh non-cached LLM judge evaluation run; "
+                "pass --report-json <eval.json> to apply verdicts deterministically onto the frozen"
+                " report."
+            )
+
         settings: Optional[Settings] = None
         if (
             args.config is not None
@@ -819,7 +1189,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             raise ValueError("At least one --gt-variant name=path is required.")
 
-        slices: Dict[str, List[str]] = {}
+        slices: Dict[str, Sequence[str]] = {}
         if args.slices_file is not None:
             raw_slices = json.loads(Path(args.slices_file).read_text(encoding="utf-8"))
             if not isinstance(raw_slices, dict):
@@ -848,6 +1218,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_diagnostics=not args.no_diagnostics,
             settings=settings,
         )
+
+        report = _run_audit_cascade(report=report, args=args)
         print(format_dual_report_markdown(report))
         return 0
     except Exception as exc:

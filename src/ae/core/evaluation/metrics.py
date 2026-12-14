@@ -4,13 +4,17 @@
 import ast
 import json
 import logging
-import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from tabulate import tabulate  # type: ignore[import-untyped]
 
-from ae.core.evaluation.matcher import RecordEntity, RecordMatcher, _extract_first_json
+from ae.core.evaluation.matcher import (
+    RecordEntity,
+    RecordMatcher,
+    _extract_first_json,
+    _normalize_json_literals_outside_quotes,
+)
 
 if TYPE_CHECKING:
     import dspy
@@ -92,23 +96,26 @@ class TaskMetric:
         if extracted_data is None:
             return []
 
-        records = []
+        records: Any = []
         if isinstance(extracted_data, str):
             parsed = None
-            
+
             # 1. Try to parse directly as JSON first
             try:
                 parsed = json.loads(extracted_data)
             except Exception:
                 pass
 
-            # 2. Extract JSON block using _extract_first_json (within extracted_data marker if present)
+            # 2. Extract JSON block using _extract_first_json (within extracted_data marker if
+            # present)
             if parsed is None:
                 try:
                     cleaned_data = extracted_data
                     if "[[ ## extracted_data ## ]]" in extracted_data:
-                        cleaned_data = extracted_data.split("[[ ## extracted_data ## ]]")[-1].split("[[")[0]
-                    
+                        cleaned_data = extracted_data.split("[[ ## extracted_data ## ]]")[-1].split(
+                            "[["
+                        )[0]
+
                     json_str = _extract_first_json(cleaned_data) or cleaned_data
                     parsed = json.loads(json_str)
                 except Exception:
@@ -119,26 +126,31 @@ class TaskMetric:
                 try:
                     cleaned_data = extracted_data
                     if "[[ ## extracted_data ## ]]" in extracted_data:
-                        cleaned_data = extracted_data.split("[[ ## extracted_data ## ]]")[-1].split("[[")[0]
-                    
-                    # Normalize JS/JSON bare keywords to Python equivalents safely
-                    cleaned_data_norm = re.sub(r'\bnull\b', 'None', cleaned_data)
-                    cleaned_data_norm = re.sub(r'\btrue\b', 'True', cleaned_data_norm)
-                    cleaned_data_norm = re.sub(r'\bfalse\b', 'False', cleaned_data_norm)
-                    
+                        cleaned_data = extracted_data.split("[[ ## extracted_data ## ]]")[-1].split(
+                            "[["
+                        )[0]
+
+                    # Normalize JS/JSON bare keywords to Python equivalents safely (outside quotes)
+                    cleaned_data_norm = _normalize_json_literals_outside_quotes(cleaned_data)
+
                     parsed = ast.literal_eval(cleaned_data_norm.strip())
                 except Exception as e:
                     logger.warning(f"Error parsing predicted records JSON/literal: {e}")
                     return []
 
             if isinstance(parsed, dict):
-                records = parsed.get("records", []) or parsed.get("experiments", []) or parsed.get("extracted_data", [])
+                records = (
+                    parsed.get("records")
+                    or parsed.get("experiments")
+                    or parsed.get("extracted_data")
+                    or []
+                )
             elif isinstance(parsed, list):
                 records = parsed
             else:
                 records = []
         elif isinstance(extracted_data, dict):
-            records = extracted_data.get("records") or extracted_data.get("experiments", [])
+            records = extracted_data.get("records") or extracted_data.get("experiments") or []
         elif isinstance(extracted_data, list):
             records = extracted_data
         elif hasattr(extracted_data, "records"):
@@ -149,12 +161,15 @@ class TaskMetric:
             try:
                 if hasattr(extracted_data, "model_dump"):
                     dump = extracted_data.model_dump()
-                    records = dump.get("records") or dump.get("experiments", [])
+                    records = dump.get("records") or dump.get("experiments") or []
                 elif hasattr(extracted_data, "dict"):
                     dump = extracted_data.dict()
-                    records = dump.get("records") or dump.get("experiments", [])
+                    records = dump.get("records") or dump.get("experiments") or []
             except Exception:
                 pass
+
+        if not isinstance(records, (list, tuple)):
+            return []
 
         return [SimpleNamespace(**rec) if isinstance(rec, dict) else rec for rec in records]
 
@@ -182,7 +197,9 @@ class TaskMetric:
         logger.info("\n" + tabulate(summary, headers=["Metric", "Value"], tablefmt="fancy_grid"))
         logger.info("\n" + tabulate(fields, headers=["Field", "Score"], tablefmt="fancy_grid"))
 
-    def __call__(self, example: "dspy.Example", prediction: "dspy.Prediction", trace: Any = None) -> float:
+    def __call__(
+        self, example: "dspy.Example", prediction: "dspy.Prediction", trace: Any = None
+    ) -> float:
         """Calculate the metric score for a prediction.
 
         Args:
@@ -198,7 +215,8 @@ class TaskMetric:
             ground_truth_records = self._extract_records(example)
             predicted_records = self._extract_records(prediction)
 
-            # Calculate detailed metrics using RecordMatcher (skip heavy POT diagnostics since only F1 is returned)
+            # Calculate detailed metrics using RecordMatcher (skip heavy POT diagnostics since only
+            # F1 is returned)
             report = self.matcher.get_detailed_report(
                 predicted_records,
                 ground_truth_records,
