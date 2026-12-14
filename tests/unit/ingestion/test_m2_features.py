@@ -357,3 +357,34 @@ def test_f12_formulas_compatible_hydrates_salts_and_coordination() -> None:
         "C12H11CuN",
         allow_coordination_complexes=True,
     )
+
+
+@pytest.mark.unit
+def test_bug056_parse_visuals_fingerprint_includes_vicor_and_subdir() -> None:
+    cfg_a = IngestionConfig(
+        gemini=GeminiParserConfig(
+            defaults=GeminiDefaultsConfig(model="gemini-3.8-flash"),
+            molecules=MoleculeValidationConfig(
+                visual_roundtrip_mode="unverified_risky",
+                visual_roundtrip_min_chain_carbons=6,
+                visual_roundtrip_min_heavy_atoms=35,
+            ),
+        )
+    )
+    cfg_b = IngestionConfig(
+        gemini=GeminiParserConfig(
+            defaults=GeminiDefaultsConfig(model="gemini-3.8-flash"),
+            molecules=MoleculeValidationConfig(
+                visual_roundtrip_mode="all_unverified",
+                visual_roundtrip_min_chain_carbons=6,
+                visual_roundtrip_min_heavy_atoms=20,
+            ),
+        )
+    )
+    fp_a = build_stage_fingerprint("parse_visuals", cfg_a)
+    fp_b = build_stage_fingerprint("parse_visuals", cfg_b)
+    fp_custom_sub = build_stage_fingerprint("parse_visuals", cfg_a, parse_visuals_subdir="04_alt")
+    assert fp_a != fp_b
+    assert fp_a != fp_custom_sub
+    assert fp_custom_sub["parse_visuals_subdir"] == "04_alt"
+

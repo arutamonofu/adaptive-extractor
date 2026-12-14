@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -39,7 +40,9 @@ class SmilesCorrectionItem(BaseModel):
     )
     prose_conflict_reason: Optional[str] = Field(
         default=None,
-        description="Brief explanation when trust_drawing is true due to conflicting prose context.",
+        description=(
+            "Brief explanation when trust_drawing is true due to conflicting prose context."
+        ),
     )
     attachment_points: Optional[list[AttachmentPoint]] = Field(
         default=None,
@@ -52,6 +55,17 @@ class SmilesCorrectionItem(BaseModel):
 
 class SmilesCorrectionResponse(BaseModel):
     corrections: list[SmilesCorrectionItem] = Field(default_factory=list)
+
+
+class VisualRoundTripItem(BaseModel):
+    label: str
+    matches_drawing: bool = True
+    discrepancy: Optional[str] = None
+    corrected_smiles: Optional[str] = None
+
+
+class VisualRoundTripResponse(BaseModel):
+    items: list[VisualRoundTripItem] = Field(default_factory=list)
 
 
 def _read_rdkit_correction_prompt() -> str:
@@ -79,7 +93,9 @@ def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
         return ""
     parts: list[str] = []
     for name, rad_smi in zip(
-        finding.expected_substructure_names, finding.expected_substructure_smiles
+        finding.expected_substructure_names,
+        finding.expected_substructure_smiles,
+        strict=True,
     ):
         parts.append(f'must contain substructure "{rad_smi}" (prose name: {name})')
     candidate_formulas = _finding_expected_formulas(finding)
@@ -98,7 +114,7 @@ def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
     if member_iupacs and member_smiles:
         examples = [
             f'"{name}" -> {smi}'
-            for name, smi in zip(member_iupacs, member_smiles)
+            for name, smi in zip(member_iupacs, member_smiles, strict=True)
         ][:3]
         if examples:
             parts.append(
@@ -164,6 +180,7 @@ def _candidate_violations(
         ),
         finding,
         attachment_points=attachment_points,
+        allow_coordination_complexes=allow_coordination_complexes,
     )
 
 
@@ -276,12 +293,14 @@ def _call_verify_oracle(
     entities: list[Any],
     *,
     context: str,
+    full_doc_text: str = "",
     enable_chembl: bool,
     chembl_severity_threshold: int,
     chembl_exempt_macrocycles: bool,
     chembl_exempt_carbenes: bool,
     allow_coordination_complexes: bool,
 ) -> list[OracleFinding]:
+    extra: dict[str, Any] = {"full_doc_text": full_doc_text} if full_doc_text else {}
     if (
         enable_chembl
         and chembl_severity_threshold == 5
@@ -289,7 +308,7 @@ def _call_verify_oracle(
         and not chembl_exempt_carbenes
         and not allow_coordination_complexes
     ):
-        return verify_entities_with_oracle(entities, context=context)
+        return verify_entities_with_oracle(entities, context=context, **extra)
     try:
         return verify_entities_with_oracle(
             entities,
@@ -299,9 +318,306 @@ def _call_verify_oracle(
             chembl_exempt_macrocycles=chembl_exempt_macrocycles,
             chembl_exempt_carbenes=chembl_exempt_carbenes,
             allow_coordination_complexes=allow_coordination_complexes,
+            **extra,
         )
     except TypeError:
         return verify_entities_with_oracle(entities, context=context)
+
+
+def _has_long_aliphatic_chain(mol: Any, min_carbons: int = 6) -> bool:
+    """Return True if mol has an acyclic non-aromatic carbon chain of >= min_carbons."""
+    if mol is None or min_carbons < 2:
+        return False
+    adj: dict[int, list[int]] = {}
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() == 6 and not atom.IsInRing() and not atom.GetIsAromatic():
+            idx = atom.GetIdx()
+            neighbors = [
+                nbr.GetIdx()
+                for nbr in atom.GetNeighbors()
+                if nbr.GetAtomicNum() == 6 and not nbr.IsInRing() and not nbr.GetIsAromatic()
+            ]
+            adj[idx] = neighbors
+    if len(adj) < min_carbons:
+        return False
+
+    best = 0
+
+    def _dfs(node: int, visited: set[int], length: int) -> None:
+        nonlocal best
+        if length > best:
+            best = length
+        if best >= min_carbons:
+            return
+        for nxt in adj.get(node, []):
+            if nxt not in visited:
+                visited.add(nxt)
+                _dfs(nxt, visited, length + 1)
+                visited.remove(nxt)
+                if best >= min_carbons:
+                    return
+
+    for start in adj:
+        _dfs(start, {start}, 1)
+        if best >= min_carbons:
+            return True
+    return best >= min_carbons
+
+
+def _is_roundtrip_risky_molecule(
+    smiles: str,
+    *,
+    min_chain_carbons: int = 6,
+    min_heavy_atoms: int = 35,
+    allow_coordination_complexes: bool = False,
+) -> bool:
+    """Return True if SMILES is complex/ambiguous enough to justify visual round-trip check."""
+    if not smiles or _is_markush_smiles(smiles):
+        return False
+    mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
+    if mol is None:
+        return False
+    if mol.GetNumHeavyAtoms() >= min_heavy_atoms:
+        return True
+    if _has_long_aliphatic_chain(mol, min_carbons=min_chain_carbons):
+        return True
+    ring_info = mol.GetRingInfo()
+    atom_rings = ring_info.AtomRings() if ring_info is not None else ()
+    if any(len(r) >= 12 for r in atom_rings):
+        return True
+    if len(atom_rings) >= 3:
+        return True
+    if ring_info is not None:
+        for bond in mol.GetBonds():
+            if ring_info.NumBondRings(bond.GetIdx()) > 1 and len(atom_rings) >= 2:
+                # Bridged/fused bicyclic+ core where >=3 ring atoms overlap can be risky
+                b_rings = [
+                    r
+                    for r in atom_rings
+                    if bond.GetBeginAtomIdx() in r and bond.GetEndAtomIdx() in r
+                ]
+                if len(b_rings) >= 2 and any(
+                    len(set(b_rings[0]) & set(r2)) >= 3 for r2 in b_rings[1:]
+                ):
+                    return True
+    return False
+
+
+def _render_smiles_to_pil(
+    smiles: str,
+    size: tuple[int, int] = (500, 500),
+    *,
+    allow_coordination_complexes: bool = False,
+) -> Optional[Any]:
+    """Render a SMILES string into an in-memory PIL Image for ViCoR comparison."""
+    mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
+    if mol is None:
+        return None
+    try:
+        from rdkit.Chem import Draw
+
+        return Draw.MolToImage(mol, size=size)
+    except Exception as exc:
+        logger.debug(f"Could not render SMILES '{smiles}' to PIL image: {exc}")
+        return None
+
+
+def _run_visual_roundtrip_check(
+    entities: list[ChemicalEntity],
+    crop_paths: list[Any],
+    client: Any,
+    replacements: dict[str, str],
+    *,
+    mode: str,
+    min_chain_carbons: int,
+    min_heavy_atoms: int,
+    resolved_model: Optional[str],
+    resolved_temp: Optional[float],
+    resolved_tokens: Optional[int],
+    resolved_res: Optional[str],
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+    resolved_provider: Optional[str] = None,
+    resolved_tlevel: Optional[str] = None,
+    resolved_tbudget: Optional[int] = None,
+    findings: Optional[list[OracleFinding]] = None,
+) -> None:
+    """Selective ViCoR visual round-trip check for RDKit-valid unverified structures."""
+    if client is None or not crop_paths or mode == "off":
+        return
+
+    candidates: list[tuple[int, ChemicalEntity, Any]] = []
+    for idx, ent in enumerate(entities):
+        if not ent.smiles_valid or _is_markush_smiles(ent.smiles):
+            continue
+        if getattr(ent, "provenance_status", "unverified_valid") != "unverified_valid":
+            continue
+        if mode == "unverified_risky" and not _is_roundtrip_risky_molecule(
+            ent.smiles,
+            min_chain_carbons=min_chain_carbons,
+            min_heavy_atoms=min_heavy_atoms,
+            allow_coordination_complexes=allow_coordination_complexes,
+        ):
+            continue
+        rendered = _render_smiles_to_pil(
+            ent.smiles,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+        if rendered is not None:
+            candidates.append((idx, ent, rendered))
+
+    if not candidates:
+        return
+
+    label_counts = Counter((ent.label or "").strip().lower() for _, ent, _ in candidates)
+    prompt_labels: list[str] = []
+    desc_lines: list[str] = []
+    for i, (_, ent, _) in enumerate(candidates):
+        raw_label = (ent.label or "").strip()
+        norm_label = raw_label.lower()
+        prompt_label = f"{raw_label} [#{i + 1}]" if label_counts[norm_label] > 1 else raw_label
+        prompt_labels.append(prompt_label)
+        desc_lines.append(
+            f"- Label '{prompt_label}': extracted SMILES `{ent.smiles}` "
+            f"(comparison render image #{i + 1} attached after source crop)."
+        )
+    prompt = (
+        "Visual Round-Trip Verification (ViCoR):\n"
+        "Compare the ORIGINAL figure crop(s) against the RDKit-rendered candidate SMILES image(s) "
+        "attached after them.\n"
+        "For each candidate below, verify whether atom connectivity, aliphatic chain lengths, ring "
+        "sizes, "
+        "substituent attachment positions, and heteroatoms match the original drawing.\n"
+        + "\n".join(desc_lines)
+        + (
+            "\nReturn JSON with `items`: for each label set `matches_drawing` (true/false), "
+            "optional brief `discrepancy`, and `corrected_smiles` only if `matches_drawing` is "
+            "false and you can supply the exact corrected SMILES."
+        )
+    )
+    contents = list(crop_paths) + [img for _, _, img in candidates] + [prompt]
+    gen_kwargs: dict[str, Any] = {
+        "response_schema": VisualRoundTripResponse,
+        "stage_name": "visual_roundtrip_check",
+    }
+    if resolved_model is not None:
+        gen_kwargs["model"] = resolved_model
+    if resolved_temp is not None:
+        gen_kwargs["temperature"] = resolved_temp
+    if resolved_tokens is not None:
+        gen_kwargs["max_output_tokens"] = resolved_tokens
+    if resolved_res is not None:
+        gen_kwargs["media_resolution"] = resolved_res
+    if resolved_tlevel is not None:
+        gen_kwargs["thinking_level"] = resolved_tlevel
+    if resolved_tbudget is not None:
+        gen_kwargs["thinking_budget"] = resolved_tbudget
+    if resolved_provider is not None:
+        gen_kwargs["provider"] = resolved_provider
+
+    try:
+        rt_res: VisualRoundTripResponse = client.generate_structured(contents, **gen_kwargs)
+    except Exception as exc:
+        logger.warning(f"Visual round-trip check failed: {exc}")
+        return
+
+    items_by_label: dict[str, deque[VisualRoundTripItem]] = {}
+    for it in getattr(rt_res, "items", []) or []:
+        lbl = (getattr(it, "label", None) or "").strip().lower()
+        if lbl:
+            items_by_label.setdefault(lbl, deque()).append(it)
+
+    for cand_pos, (idx, ent, _) in enumerate(candidates):
+        exact_key = prompt_labels[cand_pos].strip().lower()
+        fallback_key = (ent.label or "").strip().lower()
+        item: Optional[VisualRoundTripItem] = None
+        if exact_key in items_by_label and items_by_label[exact_key]:
+            item = items_by_label[exact_key].popleft()
+        elif fallback_key in items_by_label and items_by_label[fallback_key]:
+            item = items_by_label[fallback_key].popleft()
+        if item is None or item.matches_drawing:
+            continue
+        disc = (item.discrepancy or "drawing discrepancy").strip()
+        cand_smi = (item.corrected_smiles or "").strip()
+        if not cand_smi:
+            note = f"visual_roundtrip_mismatch: {disc}"
+            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+            ent.provenance_status = "mismatch_flagged"
+            continue
+
+        valid, new_can, _ = validate_and_canonicalize(
+            cand_smi, allow_coordination_complexes=allow_coordination_complexes
+        )
+        if not valid or _is_markush_smiles(new_can):
+            note = f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc})"
+            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+            ent.provenance_status = "mismatch_flagged"
+            continue
+
+        if enable_chembl:
+            old_mol = _parse_oracle_mol(
+                ent.smiles, allow_coordination_complexes=allow_coordination_complexes
+            )
+            new_mol = _parse_oracle_mol(
+                new_can, allow_coordination_complexes=allow_coordination_complexes
+            )
+            if old_mol is not None and new_mol is not None:
+                old_issues = _call_chembl_detailed(
+                    old_mol,
+                    severity_threshold=chembl_severity_threshold,
+                    exempt_macrocycles=chembl_exempt_macrocycles,
+                    exempt_carbenes=chembl_exempt_carbenes,
+                )
+                new_issues = _call_chembl_detailed(
+                    new_mol,
+                    severity_threshold=chembl_severity_threshold,
+                    exempt_macrocycles=chembl_exempt_macrocycles,
+                    exempt_carbenes=chembl_exempt_carbenes,
+                )
+                old_max = max((sev for sev, _ in old_issues), default=0)
+                new_max = max((sev for sev, _ in new_issues), default=0)
+                if len(new_issues) > len(old_issues) or new_max > old_max:
+                    note = f"visual_roundtrip_rejected_chembl: {new_can}"
+                    ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+                    ent.provenance_status = "mismatch_flagged"
+                    continue
+
+        finding = findings[idx] if findings is not None and idx < len(findings) else None
+        if finding is not None:
+            violations = _candidate_violations(
+                new_can,
+                finding,
+                attachment_points=list(getattr(ent, "attachment_points", None) or []),
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            if violations:
+                note = f"visual_roundtrip_rejected_prose: {new_can} ({'; '.join(violations)})"
+                ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+                ent.provenance_status = "mismatch_flagged"
+                continue
+
+        if new_can != ent.smiles:
+            replacements[ent.smiles] = new_can
+            ent.smiles = new_can
+            note = f"visual_roundtrip_corrected ({disc})"
+            if findings is not None and finding is not None:
+                findings[idx] = _call_reverify_oracle(
+                    ent,
+                    finding,
+                    enable_chembl=enable_chembl,
+                    chembl_severity_threshold=chembl_severity_threshold,
+                    chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                    chembl_exempt_carbenes=chembl_exempt_carbenes,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
+            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+        else:
+            note = f"visual_roundtrip_mismatch: {disc}"
+            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+            ent.provenance_status = "mismatch_flagged"
 
 
 def _call_reverify_oracle(
@@ -346,6 +662,7 @@ def validate_and_correct_entities(
     stage_name: str = "rdkit_correction",
     context: str = "",
     visual_domain_profile: Any = None,
+    full_doc_text: str = "",
 ) -> tuple[list[ChemicalEntity], dict[str, str]]:
     """Validate entities via RDKit with iterative self-correction retries.
 
@@ -389,8 +706,16 @@ def validate_and_correct_entities(
         max_retries = 2
 
     stage_cfg = _resolve_molecule_stage_cfg(config)
+    cfg_provider = getattr(stage_cfg, "provider", None) if stage_cfg is not None else None
+    resolved_provider = (
+        cfg_provider.strip()
+        if isinstance(cfg_provider, str) and cfg_provider.strip().lower() not in ("", "gemini")
+        else None
+    )
     cfg_model = getattr(stage_cfg, "model", None) if stage_cfg is not None else None
-    resolved_model = stage_model or (cfg_model if isinstance(cfg_model, str) and cfg_model else None)
+    resolved_model = stage_model or (
+        cfg_model if isinstance(cfg_model, str) and cfg_model else None
+    )
     cfg_temp = getattr(stage_cfg, "temperature", None) if stage_cfg is not None else None
     resolved_temp = (
         float(cfg_temp)
@@ -448,6 +773,7 @@ def validate_and_correct_entities(
         findings = _call_verify_oracle(
             entities,
             context=context,
+            full_doc_text=full_doc_text,
             enable_chembl=enable_chembl,
             chembl_severity_threshold=chembl_severity_threshold,
             chembl_exempt_macrocycles=chembl_exempt_macrocycles,
@@ -468,7 +794,10 @@ def validate_and_correct_entities(
                     continue
                 if not e.smiles_valid:
                     invalid.append((idx, e, e.rdkit_error or "Invalid SMILES"))
-                elif enable_oracle and getattr(e, "provenance_status", "unverified_valid") == "mismatch_flagged":
+                elif (
+                    enable_oracle
+                    and getattr(e, "provenance_status", "unverified_valid") == "mismatch_flagged"
+                ):
                     invalid.append(
                         (idx, e, getattr(e, "oracle_notes", None) or "Semantic oracle mismatch")
                     )
@@ -480,11 +809,19 @@ def validate_and_correct_entities(
                 f"Attempting Gemini self-correction ({attempt}/{max_retries})…",
             )
 
+            invalid_counts = Counter((e.label or "").strip().lower() for _, e, _ in invalid)
+            invalid_prompt_labels: dict[int, str] = {}
             items_lines = []
-            for idx, ent, error_note in invalid:
+            for pos, (idx, ent, error_note) in enumerate(invalid):
                 finding = findings[idx] if findings else None
+                raw_label = (ent.label or "").strip()
+                norm_label = raw_label.lower()
+                prompt_label = (
+                    f"{raw_label} [#{pos + 1}]" if invalid_counts[norm_label] > 1 else raw_label
+                )
+                invalid_prompt_labels[idx] = prompt_label
                 items_lines.append(
-                    f"- Label '{ent.label}': SMILES '{ent.smiles}' "
+                    f"- Label '{prompt_label}': SMILES '{ent.smiles}' "
                     f"(Validation Error: {error_note}){_format_prose_hints(finding)}"
                 )
             template = _read_rdkit_correction_prompt()
@@ -528,32 +865,39 @@ def validate_and_correct_entities(
                     gen_kwargs["thinking_budget"] = resolved_tbudget
                 if static_sys_prompt:
                     gen_kwargs["system_instruction"] = static_sys_prompt
+                if resolved_provider is not None:
+                    gen_kwargs["provider"] = resolved_provider
 
                 corr_res: SmilesCorrectionResponse = client.generate_structured(
                     contents,
                     **gen_kwargs,
                 )
 
-                corr_map = {
-                    c.label.strip().lower(): c
-                    for c in corr_res.corrections
-                    if c.label
-                }
+                corr_queues: dict[str, deque[SmilesCorrectionItem]] = {}
+                for c in corr_res.corrections:
+                    if c.label:
+                        corr_queues.setdefault(c.label.strip().lower(), deque()).append(c)
                 rejection_notes: dict[int, list[str]] = {}
                 changed_indices: set[int] = set()
                 flagged_improvements: set[int] = set()
                 markush_to_concrete_indices: set[int] = set()
 
                 for idx, ent, _ in invalid:
+                    exact_label = invalid_prompt_labels.get(idx, ent.label).strip().lower()
                     norm_label = ent.label.strip().lower()
-                    if norm_label not in corr_map:
+                    if exact_label in corr_queues and corr_queues[exact_label]:
+                        corr_item = corr_queues[exact_label].popleft()
+                    elif norm_label in corr_queues and corr_queues[norm_label]:
+                        corr_item = corr_queues[norm_label].popleft()
+                    else:
                         continue
-                    corr_item = corr_map[norm_label]
                     old_smiles = ent.smiles
                     corrected_smiles = corr_item.corrected_smiles
                     if corr_item.trust_drawing:
                         reason = (corr_item.prose_conflict_reason or "").strip() or None
                         trust_drawing_reasons[idx] = reason
+                    else:
+                        trust_drawing_reasons.pop(idx, None)
 
                     valid, can, err = validate_and_canonicalize(
                         corrected_smiles,
@@ -562,10 +906,12 @@ def validate_and_correct_entities(
                     if not valid:
                         if ent.smiles_valid:
                             rejection_notes.setdefault(idx, []).append(
-                                f"invalid candidate '{corrected_smiles}' rejected ({err}); kept previous valid SMILES"
+                                f"invalid candidate '{corrected_smiles}' rejected ({err}); kept "
+                                "previous valid SMILES"
                             )
                             logger.info(
-                                f"Invalid correction for '{ent.label}' rejected to preserve valid SMILES: {err}"
+                                f"Invalid correction for '{ent.label}' rejected to preserve valid "
+                                f"SMILES: {err}"
                             )
                             continue
                         ent.smiles = corrected_smiles
@@ -598,7 +944,7 @@ def validate_and_correct_entities(
                                 if reason
                                 else "VLM trusted drawing over prose"
                             )
-                        if ap_changed:
+                        if ap_changed and corr_item.attachment_points is not None:
                             ent.attachment_points = list(corr_item.attachment_points)
                             changed_indices.add(idx)
                         else:
@@ -609,7 +955,9 @@ def validate_and_correct_entities(
                     if ent.smiles_valid and finding is not None:
                         is_chembl_only = bool(
                             finding.reasons
-                            and all(r.startswith("ChEMBL structure issue:") for r in finding.reasons)
+                            and all(
+                                r.startswith("ChEMBL structure issue:") for r in finding.reasons
+                            )
                         )
                         if is_chembl_only and enable_chembl:
                             old_mol = _parse_oracle_mol(
@@ -638,11 +986,14 @@ def validate_and_correct_entities(
                                 if len(new_issues) > len(old_issues) or new_max > old_max:
                                     rejection_notes.setdefault(idx, []).append(
                                         f"candidate '{can}' rejected: ChEMBL issues worsened "
-                                        f"(count {len(old_issues)}->{len(new_issues)}, max severity {old_max}->{new_max})"
+                                        f"(count {len(old_issues)}->{len(new_issues)}, max "
+                                        f"severity {old_max}->{new_max})"
                                     )
                                     logger.info(
-                                        f"Correction for '{ent.label}' rejected by ChEMBL regression gate: "
-                                        f"count {len(old_issues)}->{len(new_issues)}, max_sev {old_max}->{new_max}"
+                                        f"Correction for '{ent.label}' rejected by ChEMBL "
+                                        "regression gate: "
+                                        f"count {len(old_issues)}->{len(new_issues)}, max_sev "
+                                        f"{old_max}->{new_max}"
                                     )
                                     continue
 
@@ -658,9 +1009,10 @@ def validate_and_correct_entities(
                         allow_coordination_complexes=allow_coordination_complexes,
                     )
                     if violations:
-                        if not ent.smiles_valid:
-                            # Accept RDKit-valid candidate as an improvement over unparseable SMILES,
-                            # while keeping mismatch_flagged + diagnostic notes.
+                        if corr_item.trust_drawing or not ent.smiles_valid:
+                            # Accept RDKit-valid candidate when VLM trusts drawing over prose
+                            # or as an improvement over unparseable SMILES, keeping
+                            # mismatch_flagged.
                             ent.smiles = can
                             ent.smiles_valid = True
                             ent.rdkit_error = None
@@ -672,12 +1024,28 @@ def validate_and_correct_entities(
                             replacements[old_smiles] = can
                             changed_indices.add(idx)
                             flagged_improvements.add(idx)
-                            rejection_notes.setdefault(idx, []).append(
-                                f"accepted RDKit-valid candidate '{can}' over invalid SMILES despite prose violations: {'; '.join(violations)}"
-                            )
-                            logger.info(
-                                f"Accepted RDKit-valid improvement for '{ent.label}' despite prose violations: {violations}"
-                            )
+                            if corr_item.trust_drawing:
+                                noop_indices.add(idx)
+                                reason = trust_drawing_reasons.get(idx)
+                                note = (
+                                    f"accepted drawing correction '{can}' over prose ({reason})"
+                                    if reason
+                                    else f"accepted drawing correction '{can}' over prose"
+                                )
+                                rejection_notes.setdefault(idx, []).append(note)
+                                logger.info(
+                                    f"Accepted drawing correction for '{ent.label}' with trust_"
+                                    f"drawing=True despite prose violations: {violations}"
+                                )
+                            else:
+                                rejection_notes.setdefault(idx, []).append(
+                                    f"accepted RDKit-valid candidate '{can}' over invalid SMILES "
+                                    f"despite prose violations: {'; '.join(violations)}"
+                                )
+                                logger.info(
+                                    f"Accepted RDKit-valid improvement for '{ent.label}' despite "
+                                    f"prose violations: {violations}"
+                                )
                             continue
                         rejection_notes.setdefault(idx, []).append(
                             f"candidate '{can}' rejected: {'; '.join(violations)}"
@@ -714,6 +1082,7 @@ def validate_and_correct_entities(
                             fresh_findings = _call_verify_oracle(
                                 probe_entities,
                                 context=context,
+                                full_doc_text=full_doc_text,
                                 enable_chembl=enable_chembl,
                                 chembl_severity_threshold=chembl_severity_threshold,
                                 chembl_exempt_macrocycles=chembl_exempt_macrocycles,
@@ -737,6 +1106,7 @@ def validate_and_correct_entities(
                         findings = _call_verify_oracle(
                             entities,
                             context=context,
+                            full_doc_text=full_doc_text,
                             enable_chembl=enable_chembl,
                             chembl_severity_threshold=chembl_severity_threshold,
                             chembl_exempt_macrocycles=chembl_exempt_macrocycles,
@@ -760,7 +1130,7 @@ def validate_and_correct_entities(
     if enable_oracle and findings and len(findings) == len(entities):
         override_notes: dict[int, list[str]] = {}
         skipped_override_notes: dict[int, list[str]] = {}
-        for idx, (ent, f) in enumerate(zip(entities, findings)):
+        for idx, (ent, f) in enumerate(zip(entities, findings, strict=True)):
             is_rdkit_invalid = not ent.smiles_valid
             if (
                 f.provenance_status != "mismatch_flagged"
@@ -832,5 +1202,32 @@ def validate_and_correct_entities(
             _reappend_notes(entities, override_notes)
         if skipped_override_notes:
             _reappend_notes(entities, skipped_override_notes)
+
+    if enable_oracle:
+        rt_mode = str(getattr(mol_cfg, "visual_roundtrip_mode", "unverified_risky") or "off")
+        rt_min_chain = int(getattr(mol_cfg, "visual_roundtrip_min_chain_carbons", 6) or 6)
+        rt_min_heavy = int(getattr(mol_cfg, "visual_roundtrip_min_heavy_atoms", 35) or 35)
+        _run_visual_roundtrip_check(
+            entities,
+            crop_paths,
+            client,
+            replacements,
+            mode=rt_mode,
+            min_chain_carbons=rt_min_chain,
+            min_heavy_atoms=rt_min_heavy,
+            resolved_model=resolved_model,
+            resolved_temp=resolved_temp,
+            resolved_tokens=resolved_tokens,
+            resolved_res=resolved_res,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+            resolved_provider=resolved_provider,
+            resolved_tlevel=resolved_tlevel,
+            resolved_tbudget=resolved_tbudget,
+            findings=findings,
+        )
 
     return entities, replacements

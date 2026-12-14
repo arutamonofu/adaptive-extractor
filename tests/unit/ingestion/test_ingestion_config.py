@@ -6,11 +6,8 @@ import pytest
 from pydantic import ValidationError
 
 from ae.core.config.optimization_settings import (
-    ApiClientConfig,
     CropConfig,
     ExecutionConfig,
-    GeminiDefaultsConfig,
-    GeminiParserConfig,
     IngestionConfig,
     MoleculeValidationConfig,
     StageModelConfig,
@@ -288,5 +285,7 @@ class TestIngestionConfigV2:
 
     def test_classify_render_page_max_size_preserved(self):
         """ClassifyStageConfig must preserve render_page_max_size from config."""
-        cfg = IngestionConfig.model_validate({"stages": {"classify": {"render_page_max_size": 1024}}})
+        cfg = IngestionConfig.model_validate(
+            {"stages": {"classify": {"render_page_max_size": 1024}}}
+        )
         assert cfg.stages.classify.render_page_max_size == 1024

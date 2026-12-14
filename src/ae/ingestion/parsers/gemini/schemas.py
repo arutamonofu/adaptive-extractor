@@ -93,11 +93,17 @@ class ElementManifestItem(BaseModel):
     description: str = Field(description="Guidance for what to tightly include in element bbox")
     box_2d: Optional[list[int]] = Field(
         default=None,
-        description="Bounding box [ymin, xmin, ymax, xmax] on the visual crop in normalized 0..1000 coordinates",
+        description=(
+            "Bounding box [ymin, xmin, ymax, xmax] on the visual crop in normalized 0..1000 "
+            "coordinates"
+        ),
     )
     extra_boxes_2d: list[list[int]] = Field(
         default_factory=list,
-        description="Additional disjoint [ymin, xmin, ymax, xmax] boxes on the visual crop (e.g. separated R-group legend)",
+        description=(
+            "Additional disjoint [ymin, xmin, ymax, xmax] boxes on the visual crop (e.g. separated "
+            "R-group legend)"
+        ),
     )
 
     @property
@@ -125,7 +131,8 @@ class VisualDecomposition(BaseModel):
         description=(
             "Complete narrative/relational skeleton (reaction arrows, conditions, yields, "
             "bioactivity callouts, Markdown pipe table for flat grids, or HTML <table> with "
-            "colspan/rowspan for multi-level headers/merged cells) with <element id='...' /> placeholders"
+            "colspan/rowspan for multi-level headers/merged cells) with <element id='...' /> "
+            "placeholders"
         ),
     )
     elements: list[ElementManifestItem] = Field(
@@ -148,7 +155,10 @@ class VisualBox(BaseModel):
     )
     extra_boxes_2d: list[list[int]] = Field(
         default_factory=list,
-        description="Additional disjoint [ymin, xmin, ymax, xmax] boxes if the visual has a spatially separated R-group legend or panel",
+        description=(
+            "Additional disjoint [ymin, xmin, ymax, xmax] boxes if the visual has a spatially "
+            "separated R-group legend or panel"
+        ),
     )
     found: bool = Field(default=True, description="Whether the visual was successfully localized")
 
@@ -197,6 +207,7 @@ class VisualParseRecord(BaseModel):
     summary: str = ""
     error_message: Optional[str] = None
     invalid_smiles: list[dict[str, Any]] = Field(default_factory=list)
+    mismatch_flagged_count: Optional[int] = None
 
     @property
     def parsed_atom_ids(self) -> list[str]:
@@ -357,7 +368,10 @@ class TableParseResult(BaseModel):
     status: SkipJsonSchema[Literal["success", "no_extractable_table", "failed"]] = "success"
     table_format: Literal["markdown", "html"] = Field(
         default="markdown",
-        description="'markdown' for regular pipe tables, 'html' when multi-level headers/rowspan/colspan are needed",
+        description=(
+            "'markdown' for regular pipe tables, 'html' when multi-level headers/rowspan/colspan "
+            "are needed"
+        ),
     )
     headers: list[str] = Field(
         default_factory=list,
@@ -365,11 +379,15 @@ class TableParseResult(BaseModel):
     )
     table_body: str = Field(
         default="",
-        description="Complete table in Markdown pipe or HTML <table>...</table> format (without footnotes)",
+        description=(
+            "Complete table in Markdown pipe or HTML <table>...</table> format (without footnotes)"
+        ),
     )
     footnotes: list[str] = Field(
         default_factory=list,
-        description="All table footnotes, experimental conditions, and abbreviations below the table",
+        description=(
+            "All table footnotes, experimental conditions, and abbreviations below the table"
+        ),
     )
     content: SkipJsonSchema[str] = Field(
         default="",
@@ -406,6 +424,7 @@ class StageUsage(BaseModel):
     candidates_tokens: int = 0
     reasoning_tokens: int = 0
     total_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 class PipelineSummary(BaseModel):
@@ -423,6 +442,7 @@ class PipelineSummary(BaseModel):
     t4_skipped_calls: int = 0
     t4_fallback_calls: int = 0
     silent_error_retries: int = 0
+    cost_usd_total: float = 0.0
     stages_usage: dict[str, StageUsage] = Field(default_factory=dict)
 
 

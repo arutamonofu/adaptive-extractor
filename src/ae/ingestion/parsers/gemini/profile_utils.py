@@ -127,6 +127,7 @@ def build_stage_fingerprint(
     config: Any = None,
     *,
     visual_domain_profile: Any = None,
+    parse_visuals_subdir: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a deterministic, stage-scoped configuration fingerprint for .stage_meta.json."""
     profile = resolve_ingestion_profile(config, visual_domain_profile)
@@ -237,13 +238,25 @@ def build_stage_fingerprint(
             "chembl_severity_threshold": getattr(mol_cfg, "chembl_severity_threshold", 5),
             "chembl_exempt_macrocycles": getattr(mol_cfg, "chembl_exempt_macrocycles", False),
             "chembl_exempt_carbenes": getattr(mol_cfg, "chembl_exempt_carbenes", False),
+            "visual_roundtrip_mode": getattr(mol_cfg, "visual_roundtrip_mode", "unverified_risky"),
+            "visual_roundtrip_min_chain_carbons": getattr(
+                mol_cfg, "visual_roundtrip_min_chain_carbons", 6
+            ),
+            "visual_roundtrip_min_heavy_atoms": getattr(
+                mol_cfg, "visual_roundtrip_min_heavy_atoms", 35
+            ),
         }
         if mol_cfg is not None
         else None
     )
+    resolved_subdir = (
+        str(parse_visuals_subdir).strip()
+        if parse_visuals_subdir
+        else getattr(exec_cfg, "parse_visuals_subdir", "04_parse_visuals")
+    )
     return {
         "stage": "parse_visuals",
-        "parse_visuals_subdir": getattr(exec_cfg, "parse_visuals_subdir", "04_parse_visuals"),
+        "parse_visuals_subdir": resolved_subdir,
         "table": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "table")),
         "chart": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "chart")),
         "molecule": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "molecule")),

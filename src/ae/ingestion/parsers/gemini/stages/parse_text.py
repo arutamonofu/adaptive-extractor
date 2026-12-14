@@ -5,16 +5,15 @@ from __future__ import annotations
 import concurrent.futures
 import contextvars
 import logging
-import os
 import re
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Any, Final, Optional
 
 import pymupdf as fitz
 
 from ae.core.exceptions import GeminiEmptyResponseError, GeminiMaxTokensError
+from ae.core.utils import atomic_write_text
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import (
     INLINE_PDF_MAX_BYTES,
@@ -83,12 +82,14 @@ def format_parse_text_page_context(
 
     if end_page is None or end_page == start_page:
         page_info = (
-            f"Document Page Context: You are transcribing physical page {start_page} of the PDF document."
+            f"Document Page Context: You are transcribing physical page {start_page} of the PDF "
+            "document."
         )
         example_id = f"Unlabeled_p{start_page}_1"
     else:
         page_info = (
-            f"Document Page Context: You are transcribing physical pages {start_page} to {end_page} "
+            f"Document Page Context: You are transcribing physical pages {start_page} to {end_page}"
+            " "
             "of the PDF document."
         )
         example_id = f"Unlabeled_p{start_page}_1"
@@ -269,26 +270,6 @@ def strip_outer_code_fences(text: str) -> str:
     return "\n".join(inner_lines).strip()
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to disk via temp file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _strip_chunk_edge_page_breaks(text: str) -> str:
     """Strip accidental leading and trailing page break tags from a chunk response."""
     text = text.strip()
@@ -356,7 +337,8 @@ def repair_simple_visual_tags(text: str) -> str:
         repaired,
     )
 
-    # 3. Normalize <visual ...> tags that carry extra attributes, casing, or parentheses around a valid id
+    # 3. Normalize <visual ...> tags that carry extra attributes, casing, or parentheses around a
+    # valid id
     def _normalize_open_tag(match: re.Match) -> str:
         full = match.group(0)
         attrs = match.group(1)
@@ -412,7 +394,7 @@ def assemble_parse_text_chunks(
     clean_chunk_texts: list[str] = []
     all_placeholders: list[PlaceholderItem] = []
 
-    for (start_page, end_page, _), raw_chunk_md in zip(chunks, chunk_results):
+    for (start_page, end_page, _), raw_chunk_md in zip(chunks, chunk_results, strict=True):
         if not raw_chunk_md or not raw_chunk_md.strip():
             raise GeminiEmptyResponseError(
                 stage="parse_text",
@@ -433,7 +415,7 @@ def assemble_parse_text_chunks(
 
     clean_md_parts: list[str] = []
     has_nonempty_content = False
-    for (start_page, end_page, _), chunk_text in zip(chunks, clean_chunk_texts):
+    for (start_page, end_page, _), chunk_text in zip(chunks, clean_chunk_texts, strict=True):
         cleaned = _strip_chunk_edge_page_breaks(chunk_text)
         if end_page == start_page:
             cleaned = _PAGE_BREAK_RE.sub("", cleaned).strip()
@@ -481,9 +463,19 @@ def _generate_chunk_markdown(
     """Invoke Gemini for a single PDF chunk using inline Part.from_bytes (or Files API fallback)."""
     page_ctx = format_parse_text_page_context(start_page, end_page)
     temp = stage_cfg.temperature if temperature_override is None else temperature_override
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
 
-    if _should_use_inline_pdf(config, chunk_pdf_path):
-        pdf_part = client.make_pdf_part(chunk_pdf_path)
+    if prov_kw or _should_use_inline_pdf(config, chunk_pdf_path):
+        pdf_part = (
+            client.make_pdf_part(chunk_pdf_path)
+            if hasattr(client, "make_pdf_part")
+            else chunk_pdf_path
+        )
         contents = [pdf_part, page_ctx] if page_ctx else [pdf_part]
         return client.generate_text(
             contents,
@@ -495,6 +487,7 @@ def _generate_chunk_markdown(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
         )
 
     chunk_file_handle = None
@@ -511,6 +504,7 @@ def _generate_chunk_markdown(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
         )
     finally:
         if chunk_file_handle is not None:
@@ -532,7 +526,10 @@ def validate_and_retry_chunk_markdown(
     initial_max_tokens_exc: Optional[GeminiMaxTokensError] = None,
     has_visual_content: bool = False,
 ) -> str:
-    """Validate a Stage 1 chunk output and retry once at temperature >= 0.5 on silent/truncation errors."""
+    (
+        "Validate a Stage 1 chunk output and retry once at temperature >= 0.5 on silent/truncation "
+        "errors."
+    )
     if chunk_md is not None:
         chunk_md = repair_simple_visual_tags(strip_outer_code_fences(chunk_md))
 
@@ -573,13 +570,13 @@ def validate_and_retry_chunk_markdown(
         )
     except GeminiMaxTokensError as exc:
         if initial_max_tokens_exc is not None:
-            raise initial_max_tokens_exc
+            raise initial_max_tokens_exc from exc
         if initial_was_empty:
-            raise exc
+            raise
         return chunk_md or ""
-    except GeminiEmptyResponseError:
+    except GeminiEmptyResponseError as exc:
         if initial_max_tokens_exc is not None:
-            raise initial_max_tokens_exc
+            raise initial_max_tokens_exc from exc
         return chunk_md or ""
 
     if not retry_md or not retry_md.strip():
@@ -623,7 +620,8 @@ def validate_and_retry_chunk_markdown(
             is None
         ):
             logger.info(
-                f"Silent-Error Guard deterministically repaired visual tag(s) in original output for "
+                "Silent-Error Guard deterministically repaired visual tag(s) in original output "
+                "for "
                 f"'{doc_name}' pages {start_page}-{end_page}."
             )
             return repaired_orig
@@ -643,6 +641,8 @@ def run_chunked_parse_text(
     artifacts: ArtifactManager,
     config: Any,
     chunk_pages: int = CHUNK_PAGES,
+    *,
+    raise_on_unresolved_visual_errors: bool = False,
 ) -> tuple[str, list[PlaceholderItem]]:
     """Execute Stage 1 by processing document in 1-page chunks in parallel."""
     stage_cfg = config.gemini.get_stage_config("parse_text")
@@ -758,7 +758,8 @@ def run_chunked_parse_text(
             if is_visual_tag_silent_error(final_err):
                 logger.error(
                     f"Stage 1 [parse_text]: Unresolved visual tag error on '{artifacts.doc_name}' "
-                    f"pages {start_page}-{end_page} ({final_err}); skipping chunk and stage artifact cache."
+                    f"pages {start_page}-{end_page} ({final_err}); skipping chunk and stage "
+                    "artifact cache."
                 )
                 unresolved_visual_errors.append((start_page, end_page, str(final_err)))
                 return chunk_md
@@ -790,6 +791,16 @@ def run_chunked_parse_text(
         save_artifacts=not unresolved_visual_errors,
         config=config,
     )
+    if raise_on_unresolved_visual_errors and unresolved_visual_errors:
+        details = "; ".join(
+            f"pages {s}-{e}: {err}" for s, e, err in unresolved_visual_errors
+        )
+        raise GeminiEmptyResponseError(
+            stage="parse_text",
+            details=(
+                f"Unresolved visual tag error(s) in '{artifacts.doc_name}': {details}"
+            ),
+        )
     logger.info(
         f"Stage 1 [parse_text]: Finished chunked text parsing. "
         f"Found {len(all_placeholders)} visual placeholders across {len(chunks)} chunk(s).",
@@ -838,6 +849,7 @@ def build_parse_text_batch_specs(
                     contents=contents,
                     stage_name="parse_text",
                     model=stage_cfg.model,
+                    provider=getattr(stage_cfg, "provider", None),
                     system_instruction=static_system_prompt,
                     max_output_tokens=stage_cfg.max_output_tokens,
                     temperature=stage_cfg.temperature,
@@ -862,11 +874,15 @@ def build_parse_text_batch_specs(
 def run_parse_text(
     client: GeminiClient,
     file_handle: Any = None,
-    artifacts: ArtifactManager = None,
+    artifacts: Optional[ArtifactManager] = None,
     config: Any = None,
     pdf_path: Optional[Path] = None,
+    *,
+    raise_on_unresolved_visual_errors: bool = False,
 ) -> tuple[str, list[PlaceholderItem]]:
     """Execute Stage 1: parse full text to Markdown and extract placeholders."""
+    if artifacts is None:
+        raise ValueError("artifacts must not be None")
     stage_fp = build_stage_fingerprint("parse_text", config)
     if not artifacts.has_valid_stage_meta("parse_text", stage_fp):
         artifacts.invalidate_from_stage("parse_text")
@@ -885,10 +901,17 @@ def run_parse_text(
             artifacts=artifacts,
             config=config,
             chunk_pages=CHUNK_PAGES,
+            raise_on_unresolved_visual_errors=raise_on_unresolved_visual_errors,
         )
 
     # Fallback for mock/handle-only invocations (e.g., tests without PDF files)
     stage_cfg = config.gemini.get_stage_config("parse_text")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     logger.info(f"Stage 1 [parse_text]: Parsing document '{artifacts.doc_name}' text via Gemini…")
     prompt = _read_prompt_template()
 
@@ -910,6 +933,7 @@ def run_parse_text(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
         )
     finally:
         if handle_created and local_handle is not None:

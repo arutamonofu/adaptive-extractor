@@ -1,4 +1,7 @@
-"""Regression tests for Contour 2 (EXP-01B) OCSR oracle, RDKit validation, and parse_visuals fixes."""
+(
+    "Regression tests for Contour 2 (EXP-01B) OCSR oracle, RDKit validation, and parse_visuals "
+    "fixes."
+)
 
 from __future__ import annotations
 
@@ -338,15 +341,22 @@ def test_parse_single_visual_uses_rdkit_correction_stage_name(tmp_path: Path):
     mock_client = MagicMock()
     mock_client.generate_structured.side_effect = [
         MolecularParseResult(entities=[ChemicalEntity(label="1", smiles="INVALID_@@@")]),
-        SmilesCorrectionResponse(corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")]),
+        SmilesCorrectionResponse(
+            corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")]
+        ),
     ]
 
     res = parse_single_visual(mock_client, vis, [crop], "Scheme 1", cfg)
     assert isinstance(res, MolecularParseResult)
     assert res.entities[0].smiles == "CCO"
     assert mock_client.generate_structured.call_count == 2
-    assert mock_client.generate_structured.call_args_list[0].kwargs["stage_name"] == "parse_molecular_structure"
-    assert mock_client.generate_structured.call_args_list[1].kwargs["stage_name"] == "rdkit_correction"
+    assert (
+        mock_client.generate_structured.call_args_list[0].kwargs["stage_name"]
+        == "parse_molecular_structure"
+    )
+    assert (
+        mock_client.generate_structured.call_args_list[1].kwargs["stage_name"] == "rdkit_correction"
+    )
 
 
 def test_opsin_unavailable_logs_single_warning_and_uses_semaphore(monkeypatch, caplog):

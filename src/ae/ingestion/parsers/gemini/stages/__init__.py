@@ -76,6 +76,7 @@ __all__ = [
     "run_render_pages",
     # Canonical Stage 03
     "run_localize_visuals",
+    "run_segment_and_crop",
     "run_crop_visuals",
     "decompose_visual",
     "segment_visual",

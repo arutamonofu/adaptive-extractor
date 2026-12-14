@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import inspect
 import logging
 import time
 from pathlib import Path
@@ -56,7 +57,11 @@ def _prepare_parse_prompt_components(
 ) -> tuple[str, str, str, str, str, type[VisualParseResult]]:
     """Load template and dynamic metadata/suffixes for a visual parse request."""
     desc = visual.description
-    panel = f"Panel {getattr(visual, 'panel_label', '')}" if getattr(visual, "panel_label", None) else ""
+    panel = (
+        f"Panel {getattr(visual, 'panel_label', '')}"
+        if getattr(visual, "panel_label", None)
+        else ""
+    )
     full_desc = f"{panel}: {desc}".strip(": ")
     ctx_text = context.strip() if context and context.strip() else "(none)"
 
@@ -216,9 +221,15 @@ def split_parse_prompt(
             task_line = task_line.replace(" or expanded Markush series", "")
             rules_block = _strip_markush_guidelines(rules_block)
         static_sys_prompt = f"{task_line}\n\n{rules_block}".strip()
-        dynamic_user_prompt = _substitute_parse_template(dyn_tpl, cap, full_desc, ctx_text) + suffix_notes
+        dynamic_user_prompt = (
+            _substitute_parse_template(dyn_tpl, cap, full_desc, ctx_text) + suffix_notes
+        )
         return static_sys_prompt, dynamic_user_prompt, schema_class
-    return "", _substitute_parse_template(template, cap, full_desc, ctx_text) + suffix_notes, schema_class
+    return (
+        "",
+        _substitute_parse_template(template, cap, full_desc, ctx_text) + suffix_notes,
+        schema_class,
+    )
 
 
 def parse_single_visual(
@@ -231,6 +242,7 @@ def parse_single_visual(
     doc_id: Optional[str] = None,
     *,
     visual_domain_profile: Any = None,
+    full_doc_text: str = "",
 ) -> VisualParseResult:
     """Execute Gemini parsing for a single visual."""
     profile = resolve_ingestion_profile(config, visual_domain_profile)
@@ -245,7 +257,13 @@ def parse_single_visual(
     stage_sub = (
         visual.type
         if visual.type in ("table", "chart", "molecule", "molecular_structure")
-        else "chart"
+        else (
+            "table"
+            if visual.type == "mixed"
+            and profile is not None
+            and str(profile.default_visual_type).lower() == "table"
+            else "chart"
+        )
     )
     stage_cfg = config.gemini.get_stage_config("parse_visuals", sub_stage=stage_sub)
 
@@ -269,6 +287,12 @@ def parse_single_visual(
 
     contents = list(crop_paths) + [dynamic_user_prompt]
     sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     try:
         res = client.generate_structured(
             contents,
@@ -280,16 +304,16 @@ def parse_single_visual(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
             **sys_kw,
         )
     except Exception as exc:
         logger.error(f"Parsing failed for visual '{visual.id}': {exc}")
-        if visual.type == "table":
+        if schema_class is TableParseResult:
             return TableParseResult(status="failed", content="")
-        elif visual.type == "chart":
+        if schema_class is ChartParseResult:
             return ChartParseResult(status="failed")
-        else:
-            return MolecularParseResult(status="failed")
+        return MolecularParseResult(status="failed")
 
     if silent_guard:
         err_reason = detect_visual_parse_silent_error(res, visual.type)
@@ -316,6 +340,7 @@ def parse_single_visual(
                     media_resolution=stage_cfg.media_resolution,
                     thinking_level=thinking_level,
                     thinking_budget=stage_cfg.thinking_budget,
+                    **prov_kw,
                     **sys_kw,
                 )
                 if detect_visual_parse_silent_error(retry_res, visual.type) is None:
@@ -327,30 +352,45 @@ def parse_single_visual(
     mol_cfg = getattr(config.gemini, "molecules", None) if hasattr(config, "gemini") else None
     cfg_validate_rdkit = getattr(mol_cfg, "validate_rdkit", True) if mol_cfg is not None else True
     should_run_rdkit = (
-        bool(profile.enable_rdkit) if profile is not None else bool(cfg_validate_rdkit)
+        bool(profile.enable_rdkit) and bool(cfg_validate_rdkit)
+        if profile is not None
+        else bool(cfg_validate_rdkit)
     )
     if isinstance(res, MolecularParseResult) and res.entities and should_run_rdkit:
         from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
             validate_and_correct_entities,
         )
 
-        logger.info(f"Validating {len(res.entities)} chemical entities via RDKit for '{visual.id}'…")
+        logger.info(
+            f"Validating {len(res.entities)} chemical entities via RDKit for '{visual.id}'…"
+        )
         max_attempts = getattr(mol_cfg, "max_retries", 1) if mol_cfg is not None else 1
         val_kwargs: dict[str, Any] = {}
         if profile is not None:
             val_kwargs["visual_domain_profile"] = profile
-        corrected_entities, _ = validate_and_correct_entities(
-            entities=res.entities,
-            crop_paths=crop_paths,
-            client=client,
-            config=config,
-            stage_model=stage_cfg.model,
-            max_attempts=max_attempts,
-            stage_name="rdkit_correction",
-            context=context,
-            **val_kwargs,
-        )
-        res.entities = corrected_entities
+        if full_doc_text:
+            val_kwargs["full_doc_text"] = full_doc_text
+        try:
+            corrected_entities, _ = validate_and_correct_entities(
+                entities=res.entities,
+                crop_paths=crop_paths,
+                client=client,
+                config=config,
+                stage_model=stage_cfg.model,
+                max_attempts=max_attempts,
+                stage_name="rdkit_correction",
+                context=context,
+                **val_kwargs,
+            )
+            res.entities = corrected_entities
+        except Exception as val_exc:
+            logger.warning(
+                f"RDKit/oracle validation failed unexpectedly for '{visual.id}': {val_exc}; "
+                "preserving raw extracted entities."
+            )
+            for ent in res.entities:
+                if getattr(ent, "smiles", None) and getattr(ent, "rdkit_error", None) is None:
+                    ent.rdkit_error = f"Validation error: {val_exc}"
 
     return res
 
@@ -370,6 +410,7 @@ def run_parse_visuals(
         "parse_visuals",
         config,
         visual_domain_profile=profile,
+        parse_visuals_subdir=getattr(artifacts, "_parse_visuals_subdir", None),
     )
     if not artifacts.has_valid_stage_meta("parse_visuals", stage_fp):
         artifacts.invalidate_from_stage("parse_visuals")
@@ -390,8 +431,10 @@ def run_parse_visuals(
                     visual_domain_profile=profile,
                     config=config,
                 )
-                results[vis.id] = schema_cls.model_validate(raw_data)
-                continue
+                cached_obj = schema_cls.model_validate(raw_data)
+                if getattr(cached_obj, "status", "success") != "failed":
+                    results[vis.id] = cached_obj
+                    continue
             except Exception as e:
                 logger.warning(f"Could not load cached parsed result for '{vis.id}': {e}")
         pending_visuals.append(vis)
@@ -410,9 +453,20 @@ def run_parse_visuals(
     if artifacts.text_md_path.exists():
         source_md = artifacts.load_text(artifacts.text_md_path)
 
+    def _supports_full_doc_text(fn: Any) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return "full_doc_text" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    can_pass_full_doc = bool(source_md) and _supports_full_doc_text(parse_single_visual)
     max_workers = getattr(config.gemini, "max_concurrent_requests", 4)
     logger.info(
-        f"Stage 04 [parse_visuals]: Parsing {len(pending_visuals)} visual(s) in parallel (workers={max_workers})…",
+        f"Stage 04 [parse_visuals]: Parsing {len(pending_visuals)} visual(s) in parallel (workers="
+        f"{max_workers})…",
     )
 
     def _fail_stub(v: ManifestVisual) -> VisualParseResult:
@@ -449,25 +503,32 @@ def run_parse_visuals(
             pv_kwargs: dict[str, Any] = {}
             if profile is not None:
                 pv_kwargs["visual_domain_profile"] = profile
-            future = executor.submit(
-                ctx.run,
-                parse_single_visual,
-                client,
-                vis,
-                crop_list,
-                cap,
-                config,
-                vis_ctx,
-                **pv_kwargs,
-            )
+            if can_pass_full_doc:
+                pv_kwargs["full_doc_text"] = source_md
+            def _run_parse(
+                v: ManifestVisual = vis,
+                cl: list[Path] = crop_list,
+                c: str = cap,
+                vc: str = vis_ctx,
+                kw: dict[str, Any] = pv_kwargs,
+            ) -> VisualParseResult:
+                return parse_single_visual(client, v, cl, c, config, vc, **kw)
+
+            future = executor.submit(ctx.run, _run_parse)
             future_to_id[future] = vis.id
 
         for future in concurrent.futures.as_completed(future_to_id):
             v_id = future_to_id[future]
             try:
                 res = future.result()
-                results[v_id] = res
-                artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", res)
+                if getattr(res, "status", "success") == "failed":
+                    logger.warning(
+                        f"Parsing returned status='failed' for visual '{v_id}'; queueing retry."
+                    )
+                    failed_visuals[v_id] = RuntimeError(f"Visual '{v_id}' returned status='failed'")
+                else:
+                    results[v_id] = res
+                    artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", res)
             except Exception as exc:
                 logger.error(f"Parsing failed for visual '{v_id}': {exc}")
                 failed_visuals[v_id] = exc
@@ -477,35 +538,57 @@ def run_parse_visuals(
         logger.warning(f"Retrying parsing on {len(failed_visuals)} failed visual(s) sequentially…")
         vis_map = {v.id: v for v in pending_visuals}
         for v_id in list(failed_visuals.keys()):
-            vis = vis_map.get(v_id)
-            if not vis:
+            retry_vis = vis_map.get(v_id)
+            if not retry_vis:
                 continue
             crop_list = crops.get(v_id, [])
             if not crop_list:
                 continue
             cap = caption_map.get(v_id, "")
-            vis_ctx = _ctx_for(vis)
+            vis_ctx = _ctx_for(retry_vis)
             time.sleep(2.0)
             try:
                 pv_kwargs = {"visual_domain_profile": profile} if profile is not None else {}
+                if can_pass_full_doc:
+                    pv_kwargs["full_doc_text"] = source_md
                 res = parse_single_visual(
                     client,
-                    vis,
+                    retry_vis,
                     crop_list,
                     cap,
                     config,
                     context=vis_ctx,
                     **pv_kwargs,
                 )
+                if getattr(res, "status", "success") == "failed":
+                    raise RuntimeError(f"Retry returned status='failed' for visual '{v_id}'")
                 results[v_id] = res
                 artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", res)
                 del failed_visuals[v_id]
             except Exception as retry_exc:
                 logger.error(f"Retry failed for visual '{v_id}': {retry_exc}")
-                results[v_id] = _fail_stub(vis)
-                artifacts.save_json(artifacts.parsed_visuals_dir / f"{v_id}.json", results[v_id])
+                fail_stub = _fail_stub(retry_vis)
+                results[v_id] = fail_stub
+                cached_path = artifacts.parsed_visuals_dir / f"{v_id}.json"
+                preserve_existing = False
+                if cached_path.exists():
+                    try:
+                        prev_raw = artifacts.load_json(cached_path)
+                        if isinstance(prev_raw, dict) and prev_raw.get("status") not in (
+                            None,
+                            "failed",
+                        ):
+                            preserve_existing = True
+                    except Exception:
+                        pass
+                if not preserve_existing:
+                    artifacts.save_json(cached_path, fail_stub)
 
-    artifacts.write_stage_meta("parse_visuals", stage_fp)
+    if not failed_visuals and all(
+        getattr(r, "status", "success") != "failed" for r in results.values()
+    ):
+        artifacts.write_stage_meta("parse_visuals", stage_fp)
+    max_workers = getattr(config.gemini, "max_concurrent_requests", 4)
     logger.info(f"Stage 04 [parse_visuals]: Completed parsing for {len(results)} visual(s).")
     return results
 

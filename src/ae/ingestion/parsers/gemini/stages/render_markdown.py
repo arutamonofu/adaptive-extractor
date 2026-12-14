@@ -39,6 +39,18 @@ _PIPE_SEP_LINE_RE = re.compile(
     r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$",
     re.MULTILINE,
 )
+_ORACLE_NOTES_COMMENT_RE = re.compile(r"<!--\s*oracle_notes:\s*(.*?)\s*-->", re.DOTALL)
+_MISMATCH_ENTRY_RE = re.compile(r"(?:^|;\s*)[^;]*?:\s*mismatch_flagged\b")
+
+
+def count_mismatch_flagged_from_markdown(rendered_markdown: str) -> int:
+    """Count mismatch_flagged entries inside <!-- oracle_notes: ... --> comments."""
+    if not rendered_markdown:
+        return 0
+    total = 0
+    for match in _ORACLE_NOTES_COMMENT_RE.finditer(rendered_markdown):
+        total += len(_MISMATCH_ENTRY_RE.findall(match.group(1)))
+    return total
 
 
 def extract_unparsed_visual_ids(doc_text: str) -> list[str]:
@@ -89,7 +101,7 @@ def replace_manifest_with_enrichment(
     """Replace manifest stub or existing visual block for visual_id."""
     esc_id = re.escape(visual_id)
     vis_pat = re.compile(
-        rf"<visual\s+id=[\"']{esc_id}[\"'][^>]*>.*?</visual>",
+        rf"<visual\s+id=[\"']{esc_id}[\"'](?:\s+[^>]*)?(?<!/)>.*?</visual>|<visual\s+id=[\"']{esc_id}[\"'](?:\s+[^>]*)?/>",
         re.DOTALL,
     )
     if vis_pat.search(doc_text):
@@ -139,8 +151,10 @@ def _render_entities_table(entities: list[Any]) -> list[str]:
     for ent in entities:
         status = getattr(ent, "provenance_status", None)
         oracle_notes = (getattr(ent, "oracle_notes", None) or "").strip()
-        is_override = "overrid" in oracle_notes.lower()
-        if status == "mismatch_flagged" or is_override:
+        notes_lower = oracle_notes.lower()
+        is_override = "overrid" in notes_lower
+        has_vicor_note = "visual_roundtrip_" in notes_lower
+        if status == "mismatch_flagged" or is_override or has_vicor_note:
             tag = status or "oracle_note"
             detail = oracle_notes.replace("--", "-")
             entry = f"{ent.label}: {tag}" + (f" ({detail})" if detail else "")
@@ -211,7 +225,10 @@ def render_composite_block(
     visual_id: str = "",
     **kwargs: Any,
 ) -> str:
-    """Assemble composite visual enrichment using composition_template and unified entity registry."""
+    (
+        "Assemble composite visual enrichment using composition_template and unified entity "
+        "registry."
+    )
     if element_results is None:
         element_results = kwargs.get("atom_results", {})
     template = decomp.composition_template or ""
@@ -238,7 +255,10 @@ def render_composite_block(
             desc = elem_meta.description if elem_meta and elem_meta.description else ""
             e_type = elem_meta.type if elem_meta and elem_meta.type else "molecular_structure"
             desc_part = f": {desc}" if desc else ""
-            return f'<element id="{qualified_id}" label="{label}" type="{e_type}">[Unparsed{desc_part}]</element>'
+            return (
+                f"<element id=\"{qualified_id}\" label=\"{label}\" type=\"{e_type}\">[Unparsed"
+                f"{desc_part}]</element>"
+            )
 
         if isinstance(res, MolecularParseResult):
             if res.entities:
@@ -256,7 +276,7 @@ def render_composite_block(
     ).strip()
 
     # Collect any entities from element_results not in template
-    for e_id, res in element_results.items():
+    for _e_id, res in element_results.items():
         if isinstance(res, MolecularParseResult) and res.entities:
             _add_entities(res.entities)
 
@@ -347,6 +367,7 @@ def assemble_manifest_markdown(
     manifest: Manifest,
     caption_map: dict[str, str],
     artifacts: ArtifactManager,
+    include_cached_parses: bool = False,
 ) -> str:
     """Build markdown with document_id header and visual manifest stubs."""
     doc_id = artifacts.doc_name
@@ -368,25 +389,28 @@ def assemble_manifest_markdown(
             raw_c = match.group("caption")
             caption = raw_c.strip() if raw_c else ""
 
-        # Check if already parsed
-        parsed_file = artifacts.parsed_visuals_dir / f"{ph_id}.json"
-        if parsed_file.exists():
-            try:
-                raw_data = artifacts.load_json(parsed_file)
-                rendered = raw_data.get("rendered_markdown", "")
-                if rendered:
-                    v_type = visuals_by_id[ph_id].type if ph_id in visuals_by_id else "table"
-                    inner = f"{caption.strip()}\n\n{rendered}" if caption.strip() else rendered
-                    return (
-                        f'<visual id="{ph_id}" type="{v_type}">\n'
-                        f"{inner}\n"
-                        f"</visual>"
-                    )
-            except Exception:
-                pass
-
         if ph_id in discarded:
             return caption.strip()
+
+        if include_cached_parses and ph_id in visuals_by_id:
+            parsed_file = artifacts.parsed_visuals_dir / f"{ph_id}.json"
+            if parsed_file.exists():
+                try:
+                    raw_data = artifacts.load_json(parsed_file)
+                    status = raw_data.get("status")
+                    rendered = raw_data.get("rendered_markdown", "")
+                    if status in ("success", "partial") and rendered:
+                        v_type = visuals_by_id[ph_id].type
+                        inner = (
+                            f"{caption.strip()}\n\n{rendered}" if caption.strip() else rendered
+                        )
+                        return (
+                            f'<visual id="{ph_id}" type="{v_type}">\n'
+                            f"{inner}\n"
+                            f"</visual>"
+                        )
+                except Exception:
+                    pass
 
         if ph_id in visuals_by_id:
             return render_manifest_stub(visuals_by_id[ph_id], caption)
@@ -415,7 +439,9 @@ def run_render_manifest(
         raw_ph = artifacts.load_json(artifacts.placeholders_json_path)
         caption_map = {item["id"]: item.get("caption", "") for item in raw_ph}
 
-    manifest_md = assemble_manifest_markdown(raw_md, manifest, caption_map, artifacts)
+    manifest_md = assemble_manifest_markdown(
+        raw_md, manifest, caption_map, artifacts, include_cached_parses=False
+    )
 
     # Save snapshot to manifest stage and write to document_md_path
     artifacts.save_text(artifacts.manifest_enriched_text_path, manifest_md)
@@ -434,6 +460,10 @@ def run_render_manifest(
         usage_map = client.get_all_stage_usage()
         if isinstance(usage_map, dict):
             summary.stages_usage = usage_map
+            summary.cost_usd_total = round(
+                sum(float(getattr(u, "cost_usd", 0.0) or 0.0) for u in usage_map.values()),
+                8,
+            )
     if client is not None and hasattr(client, "get_scope_counters"):
         counters = client.get_scope_counters()
         if isinstance(counters, dict):
@@ -499,10 +529,30 @@ def run_render(
     summary = PipelineSummary()
     summary.total_placeholders = len(caption_map)
     summary.total_manifest_visuals = len(manifest.visuals)
+    total_mismatch_flagged = 0
+    for parsed_res in parsed_visuals.values():
+        if hasattr(parsed_res, "entities") and parsed_res.entities:
+            total_mismatch_flagged += sum(
+                1
+                for ent in parsed_res.entities
+                if getattr(ent, "provenance_status", None) == "mismatch_flagged"
+            )
+        elif isinstance(parsed_res, VisualParseRecord):
+            if parsed_res.mismatch_flagged_count is not None:
+                total_mismatch_flagged += parsed_res.mismatch_flagged_count
+            else:
+                total_mismatch_flagged += count_mismatch_flagged_from_markdown(
+                    parsed_res.rendered_markdown
+                )
+    summary.mismatch_flagged_smiles = total_mismatch_flagged
     if client is not None and hasattr(client, "get_all_stage_usage"):
         usage_map = client.get_all_stage_usage()
         if isinstance(usage_map, dict):
             summary.stages_usage = usage_map
+            summary.cost_usd_total = round(
+                sum(float(getattr(u, "cost_usd", 0.0) or 0.0) for u in usage_map.values()),
+                8,
+            )
     if client is not None and hasattr(client, "get_scope_counters"):
         counters = client.get_scope_counters()
         if isinstance(counters, dict):

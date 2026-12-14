@@ -129,7 +129,10 @@ def validate_box(box: VisualBox) -> VisualBox:
 
 
 def _split_prompt_at_heading(template: str, marker: str = "\n### ") -> tuple[str, str]:
-    """Split a prompt template into static system_instruction (from marker) and dynamic user header."""
+    (
+        "Split a prompt template into static system_instruction (from marker) and dynamic user "
+        "header."
+    )
     if marker in template:
         idx = template.index(marker)
         return template[idx:].strip(), template[:idx].strip()
@@ -160,10 +163,17 @@ def localize_page(
     )
 
     stage_cfg = config.gemini.get_stage_config("localize")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     contents = [page_img_path, prompt]
 
     logger.info(
-        f"Localizing {len(visuals_for_page)} visuals on page {page_num} using Gemini ({stage_cfg.model})..."
+        f"Localizing {len(visuals_for_page)} visuals on page {page_num} using {stage_cfg.provider} "
+        f"({stage_cfg.model})..."
     )
     sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     result: PageLocalization = client.generate_structured(
@@ -176,6 +186,7 @@ def localize_page(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **prov_kw,
         **sys_kw,
     )
 
@@ -207,10 +218,16 @@ def _resolve_localize_page_image(
 ) -> Path:
     """Resolve the 150-DPI localization page image, rendering on demand if pdf_path is given,
     with fallback to the Stage 2 preview image in pages_dir."""
-    loc_cfg = config.gemini.get_stage_config("localize") if config and hasattr(config, "gemini") else None
+    loc_cfg = (
+        config.gemini.get_stage_config("localize") if config and hasattr(config, "gemini") else None
+    )
     page_dpi = int(getattr(loc_cfg, "page_dpi", 150) or 150)
     loc_page_img = artifacts.visuals_geom_dir / "pages" / f"p{page_num}_dpi{page_dpi}.png"
-    if (not loc_page_img.exists() or loc_page_img.stat().st_size == 0) and pdf_path and pdf_path.exists():
+    if (
+        (not loc_page_img.exists() or loc_page_img.stat().st_size == 0)
+        and pdf_path
+        and pdf_path.exists()
+    ):
         doc = fitz.open(str(pdf_path))
         try:
             if 1 <= page_num <= len(doc):
@@ -304,6 +321,9 @@ def _compute_target_dpi(
     """
     base_dpi = getattr(crop_cfg, "base_dpi", default_base_dpi) if crop_cfg else default_base_dpi
     upscale_cfg = getattr(crop_cfg, "upscale", None) if crop_cfg else None
+    if upscale_cfg is not None and not getattr(upscale_cfg, "enabled", True):
+        return int(base_dpi)
+
     min_long_side = 2000
     max_dpi = default_max_dpi
     if upscale_cfg:
@@ -319,6 +339,20 @@ def _compute_target_dpi(
     return int(max(default_min_dpi, min(computed, max_dpi)))
 
 
+def _normalize_box_2d(box_2d: list[Any] | tuple[Any, ...]) -> tuple[float, float, float, float]:
+    """Clamp normalized 0..1000 box coordinates and ensure ymin <= ymax, xmin <= xmax."""
+    ymin, xmin, ymax, xmax = (float(v) for v in box_2d)
+    ymin = max(0.0, min(1000.0, ymin))
+    xmin = max(0.0, min(1000.0, xmin))
+    ymax = max(0.0, min(1000.0, ymax))
+    xmax = max(0.0, min(1000.0, xmax))
+    if ymin > ymax:
+        ymin, ymax = ymax, ymin
+    if xmin > xmax:
+        xmin, xmax = xmax, xmin
+    return ymin, xmin, ymax, xmax
+
+
 def compute_crop_rect_and_dpi(
     arg1: Any,
     arg2: Any,
@@ -326,10 +360,17 @@ def compute_crop_rect_and_dpi(
     *args: Any,
 ) -> tuple[fitz.Rect, int]:
     """Calculate the vector PDF clip rectangle with padding and dynamic DPI."""
-    if isinstance(arg1, fitz.Page) or (isinstance(arg1, fitz.Rect) and not isinstance(arg2, fitz.Rect)):
+    if isinstance(arg1, fitz.Page) or (
+        isinstance(arg1, fitz.Rect) and not isinstance(arg2, fitz.Rect)
+    ):
         page_or_rect = arg1
         box = arg2
-        if args and crop_cfg is not None and not hasattr(crop_cfg, "base_dpi") and not hasattr(crop_cfg, "padding_ratio"):
+        if (
+            args
+            and crop_cfg is not None
+            and not hasattr(crop_cfg, "base_dpi")
+            and not hasattr(crop_cfg, "padding_ratio")
+        ):
             crop_cfg = args[0]
     else:
         box = arg1
@@ -341,14 +382,14 @@ def compute_crop_rect_and_dpi(
         if hasattr(page_or_rect, "rect") and not isinstance(page_or_rect, fitz.Rect)
         else page_or_rect
     )
-    ymin, xmin, ymax, xmax = box_2d
+    ymin, xmin, ymax, xmax = _normalize_box_2d(box_2d)
     w = page_rect.width
     h = page_rect.height
 
-    x0 = (xmin / 1000.0) * w
-    y0 = (ymin / 1000.0) * h
-    x1 = (xmax / 1000.0) * w
-    y1 = (ymax / 1000.0) * h
+    x0 = page_rect.x0 + (xmin / 1000.0) * w
+    y0 = page_rect.y0 + (ymin / 1000.0) * h
+    x1 = page_rect.x0 + (xmax / 1000.0) * w
+    y1 = page_rect.y0 + (ymax / 1000.0) * h
 
     padding_ratio = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
     pad_x = padding_ratio * w
@@ -360,6 +401,14 @@ def compute_crop_rect_and_dpi(
         min(page_rect.x1, x1 + pad_x),
         min(page_rect.y1, y1 + pad_y),
     )
+    if (clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0) and (
+        not page_rect.is_empty and page_rect.width >= 1.0 and page_rect.height >= 1.0
+    ):
+        logger.warning(
+            f"Degenerate crop rect {clip_rect} from box_2d={box_2d}; falling back to full page_"
+            "rect."
+        )
+        clip_rect = fitz.Rect(page_rect)
 
     base_dpi = getattr(crop_cfg, "base_dpi", 300) if crop_cfg else 300
     upscale_cfg = getattr(crop_cfg, "upscale", None) if crop_cfg else None
@@ -433,6 +482,7 @@ def run_crop_visuals(
     localizations: dict[int, PageLocalization],
     artifacts: ArtifactManager,
     config: Any,
+    visual_domain_profile: Any = None,
 ) -> dict[str, list[Path]]:
     """Stage 03: Crop all localized visuals directly from vector PDF pages."""
     crops_by_visual: dict[str, list[Path]] = {v.id: [] for v in manifest.visuals}
@@ -455,12 +505,18 @@ def run_crop_visuals(
                 v = visual_map[box.id]
                 debug_boxes.append((box.id, box.box_2d, v.type))
 
-                part_suffix = f"_p{page_num}" if len(v.pages) > 1 else ""
-                crop_filename = f"{box.id}{part_suffix}.png"
+                crop_filename = f"{box.id}__p{page_num}.png"
                 crop_path = artifacts.crops_dir / crop_filename
 
                 if not crop_path.exists():
                     clip_rect, dpi = compute_crop_rect_and_dpi(page, box, v.type, crop_cfg)
+                    if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
+                        logger.warning(
+                            f"Skipping degenerate visual crop for '{box.id}' on p{page_num}: "
+                            f"{clip_rect}"
+                        )
+                        continue
+                    crop_path.parent.mkdir(parents=True, exist_ok=True)
                     pix = page.get_pixmap(dpi=dpi, clip=clip_rect)
                     pix.save(str(crop_path))
                     logger.debug(
@@ -478,7 +534,12 @@ def run_crop_visuals(
     finally:
         doc.close()
 
-    stage_fp = build_stage_fingerprint("segment_and_crop_visuals_elements", config)
+    resolved_profile = resolve_ingestion_profile(config, visual_domain_profile)
+    stage_fp = build_stage_fingerprint(
+        "segment_and_crop_visuals_elements",
+        config,
+        visual_domain_profile=resolved_profile,
+    )
     artifacts.write_stage_meta("segment_and_crop_visuals_elements", stage_fp)
 
     logger.info(
@@ -497,9 +558,17 @@ def run_segment_and_crop(
     localizations: dict[int, PageLocalization],
     artifacts: ArtifactManager,
     config: Any,
+    visual_domain_profile: Any = None,
 ) -> dict[str, list[Path]]:
     """Stage 03 orchestration helper: crops visuals from PDF."""
-    return run_crop_visuals(pdf_path, manifest, localizations, artifacts, config)
+    return run_crop_visuals(
+        pdf_path,
+        manifest,
+        localizations,
+        artifacts,
+        config,
+        visual_domain_profile=visual_domain_profile,
+    )
 
 
 # ==============================================================================
@@ -582,9 +651,18 @@ def decompose_visual(
     )
 
     stage_cfg = config.gemini.get_stage_config("decompose")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     contents = list(crop_paths) + [prompt]
 
-    logger.info(f"Segmenting visual '{visual_id}' using Gemini ({stage_cfg.model})...")
+    logger.info(
+        f"Segmenting visual '{visual_id}' using {getattr(stage_cfg, 'provider', 'gemini')} ("
+        f"{stage_cfg.model})..."
+    )
     sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
     decomposition: VisualDecomposition = client.generate_structured(
         contents,
@@ -596,6 +674,7 @@ def decompose_visual(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **prov_kw,
         **sys_kw,
     )
 
@@ -642,7 +721,8 @@ def select_elements_by_hint(
     ]
     if explicit_matches:
         logger.info(
-            f"Heuristic matched {len(explicit_matches)} element(s) for hint '{target_hint}': {explicit_matches}"
+            f"Heuristic matched {len(explicit_matches)} element(s) for hint '{target_hint}': "
+            f"{explicit_matches}"
         )
         return explicit_matches
 
@@ -650,8 +730,10 @@ def select_elements_by_hint(
         f"- ID: '{e.element_id}', Type: '{e.type}', Label: '{e.label}': {e.description}"
         for e in elements
     )
+    # LLM prompt text, not a SQL query
     prompt = (
-        f"You are selecting relevant visual sub-elements of a figure/scheme for extraction.\n\n"
+        "You are selecting relevant visual sub-elements of a "  # noqa: S608
+        "figure/scheme for extraction.\n\n"
         f"Figure ID: {visual_id}\n\n"
         f"Available elements in this figure:\n"
         f"{elements_list_text}\n\n"
@@ -659,8 +741,9 @@ def select_elements_by_hint(
         f"\"{target_hint}\"\n\n"
         f"Task:\n"
         f"Identify which element IDs are relevant to the extraction target hint.\n"
-        f"- If the target asks for specific compounds, products, reactants, or chart panels, select ONLY the matching elements.\n"
-        f"- If unsure or if the hint is broad/ambiguous, select all potentially relevant elements.\n"
+        "- If the target asks for specific compounds, products, reactants, or chart panels, select "
+        "ONLY the matching elements.\n"
+        "- If unsure or if the hint is broad/ambiguous, select all potentially relevant elements.\n"
         f"- Do NOT invent IDs; choose strictly from the IDs listed above."
     )
 
@@ -670,6 +753,12 @@ def select_elements_by_hint(
         else None
     )
     model = getattr(stage_cfg, "model", None) or "gemini-2.5-flash"
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     temperature = 0.0
 
     try:
@@ -680,16 +769,19 @@ def select_elements_by_hint(
             model=model,
             temperature=temperature,
             max_output_tokens=500,
+            **prov_kw,
         )
         valid_selected = [eid for eid in res.selected_element_ids if eid in elem_id_set]
         if valid_selected:
             logger.info(
-                f"Selected {len(valid_selected)}/{len(elements)} element(s) for '{visual_id}' based on hint '{target_hint}': {valid_selected}"
+                f"Selected {len(valid_selected)}/{len(elements)} element(s) for '{visual_id}' "
+                f"based on hint '{target_hint}': {valid_selected}"
             )
             return valid_selected
     except Exception as exc:
         logger.warning(
-            f"Failed to filter elements by hint '{target_hint}' for '{visual_id}': {exc}. Falling back to all elements."
+            f"Failed to filter elements by hint '{target_hint}' for '{visual_id}': {exc}. Falling "
+            "back to all elements."
         )
 
     return [e.element_id for e in elements]
@@ -730,18 +822,18 @@ def extract_element_localization_from_decomposition(
 
     for elem in decomp.elements or []:
         raw_box = getattr(elem, "box_2d", None)
-        is_valid = False
+        valid_raw_box: Optional[list[int]] = None
         if isinstance(raw_box, list) and len(raw_box) == 4:
             ymin, xmin, ymax, xmax = raw_box
             if 0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000:
-                is_valid = True
+                valid_raw_box = list(raw_box)
 
-        if is_valid:
+        if valid_raw_box is not None:
             valid_extras = _validate_extra_boxes(getattr(elem, "extra_boxes_2d", []))
             valid_boxes.append(
                 VisualBox(
                     id=elem.element_id,
-                    box_2d=list(raw_box),
+                    box_2d=valid_raw_box,
                     extra_boxes_2d=valid_extras,
                     found=True,
                 )
@@ -762,7 +854,9 @@ def extract_element_localization_from_decomposition(
                     debug_boxes.append((f"{box.id}[+{idx}]", extra, e_type))
             if debug_boxes:
                 debug_img_path = artifacts.debug_dir / f"{visual_id}_elements_bboxes.png"
-                generate_debug_overlay(crop_paths[0], debug_boxes, debug_img_path, padding_ratio=0.05)
+                generate_debug_overlay(
+                    crop_paths[0], debug_boxes, debug_img_path, padding_ratio=0.05
+                )
 
     return loc_result, missing_elements
 
@@ -787,9 +881,17 @@ def localize_elements(
         for e in elements
     )
     static_sys_prompt, user_tpl = _split_prompt_at_heading(_read_elements_bboxes_prompt())
-    prompt = user_tpl.replace("{visual_id}", visual_id).replace("{elements_list}", elements_list_text)
+    prompt = user_tpl.replace("{visual_id}", visual_id).replace(
+        "{elements_list}", elements_list_text
+    )
 
     stage_cfg = config.gemini.get_stage_config("localize")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw: dict[str, Any] = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     contents = list(crop_paths) + [prompt]
 
     logger.info(f"Localizing {len(elements)} elements for visual '{visual_id}'...")
@@ -804,6 +906,7 @@ def localize_elements(
         media_resolution=stage_cfg.media_resolution,
         thinking_level=stage_cfg.thinking_level,
         thinking_budget=stage_cfg.thinking_budget,
+        **prov_kw,
         **sys_kw,
     )
 
@@ -871,9 +974,22 @@ def crop_elements(
 
     doc = fitz.open(str(pdf_path))
     try:
+        if page_num < 1 or page_num > len(doc):
+            logger.warning(
+                f"Skipping element crops for '{visual_id}': out-of-range page_num={page_num} (len="
+                f"{len(doc)})."
+            )
+            return element_crops
+
         page = doc[page_num - 1]
         width_pt = visual_clip_rect.width
         height_pt = visual_clip_rect.height
+        if width_pt <= 0 or height_pt <= 0:
+            logger.warning(
+                f"Skipping element crops for '{visual_id}': empty visual_clip_rect="
+                f"{visual_clip_rect}."
+            )
+            return element_crops
 
         crop_cfg = config.gemini.crop if config and hasattr(config, "gemini") else None
 
@@ -887,7 +1003,7 @@ def crop_elements(
 
             crops_for_elem: list[Path] = []
             for part_idx, coords in enumerate(all_box_coords):
-                ymin, xmin, ymax, xmax = coords
+                ymin, xmin, ymax, xmax = _normalize_box_2d(coords)
                 part_x0 = visual_clip_rect.x0 + (xmin / 1000.0) * width_pt
                 part_y0 = visual_clip_rect.y0 + (ymin / 1000.0) * height_pt
                 part_x1 = visual_clip_rect.x0 + (xmax / 1000.0) * width_pt
@@ -902,6 +1018,12 @@ def crop_elements(
                     min(page.rect.x1, part_x1 + pad_x),
                     min(page.rect.y1, part_y1 + pad_y),
                 )
+                if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
+                    logger.warning(
+                        f"Skipping degenerate element crop '{visual_id}__{box.id}' "
+                        f"coords={coords} -> clip_rect={clip_rect}"
+                    )
+                    continue
 
                 part_suffix = f"_part{part_idx}" if len(all_box_coords) > 1 else ""
                 crop_file = element_crops_dir / f"{visual_id}__{box.id}{part_suffix}.png"

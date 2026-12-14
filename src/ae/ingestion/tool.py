@@ -96,24 +96,32 @@ def make_visual_parsing_tool(
     svc = service
 
     if mode == "semantic_optimization":
-        @tool
-        def parse_visuals(
+        @tool("parse_visuals")
+        def _parse_visuals_semantic_opt(
             visual_ids: list[str],
         ) -> str:
-            """Parse unextracted visual manifest blocks (tables, charts, molecular schemes) in full for contrastive Semantic Prompt Optimization.
-
-            Args:
-                visual_ids: List of visual manifest IDs to unpack completely (e.g. ['Table_1', 'Scheme_2']).
-                            Pass all Ground Truth-bearing visuals and any competing/ambiguous candidate visuals together.
-                            Every requested visual is unpacked in full (all rows, columns, and sub-elements) so both
-                            target entities and adjacent distractors/precursors are visible.
-            """
+            (
+                "Parse unextracted visual manifest blocks (tables, charts, molecular schemes) in "
+                "full for contrastive Semantic Prompt Optimization.\n"
+                "\n"
+                "            Args:\n"
+                "                visual_ids: List of visual manifest IDs to unpack completely (e.g."
+                " ['Table_1', 'Scheme_2']).\n"
+                "                            Pass all Ground Truth-bearing visuals and any "
+                "competing/ambiguous candidate visuals together.\n"
+                "                            Every requested visual is unpacked in full (all rows, "
+                "columns, and sub-elements) so both\n"
+                "                            target entities and adjacent distractors/precursors "
+                "are visible.\n"
+                "            "
+            )
             root_ids = _normalize_to_root_visual_ids(visual_ids)
             if not root_ids:
                 return "No visual_ids provided."
 
             logger.info(
-                f"Tool parse_visuals (mode='semantic_optimization') invoked for doc '{doc_id}' with visuals: {root_ids}"
+                f"Tool parse_visuals (mode='semantic_optimization') invoked for doc '{doc_id}' "
+                f"with visuals: {root_ids}"
             )
             try:
                 results = svc.parse_visuals(doc_id, root_ids)
@@ -123,25 +131,34 @@ def make_visual_parsing_tool(
 
             return _format_visual_results(results)
 
-        return parse_visuals
+        return _parse_visuals_semantic_opt
 
     @tool
     def parse_visuals(
         visual_ids: list[str],
         target_hint: Optional[str] = None,
     ) -> str:
-        """Parse unextracted visuals from manifest stubs (tables, charts, diagrams/schemes) or specific sub-elements.
-
-        Args:
-            visual_ids: List of manifest IDs (e.g. ['Table_1', 'Figure_2']) or specific element IDs
-                        (e.g. ['Figure_2/panel_a']). Batch multiple IDs in one call when complementary
-                        or when operating under a tight tool-iteration budget.
-            target_hint: Optional guidance on which specific items, panels, or metrics are needed
-                         (e.g. 'section A items', 'panel c metrics', 'summary rows').
-                         When provided, composite figures will selectively parse only matching sub-elements,
-                         leaving other elements as requestable stubs. Omit target_hint on a subsequent call
-                         to re-parse the full visual if needed.
-        """
+        (
+            "Parse unextracted visuals from manifest stubs (tables, charts, diagrams/schemes) or "
+            "specific sub-elements.\n"
+            "\n"
+            "        Args:\n"
+            "            visual_ids: List of manifest IDs (e.g. ['Table_1', 'Figure_2']) or "
+            "specific element IDs\n"
+            "                        (e.g. ['Figure_2/panel_a']). Batch multiple IDs in one call "
+            "when complementary\n"
+            "                        or when operating under a tight tool-iteration budget.\n"
+            "            target_hint: Optional guidance on which specific items, panels,"
+            " or metrics are needed\n"
+            "                         (e.g. 'section A items', 'panel c metrics', 'summary "
+            "rows').\n"
+            "                         When provided, composite figures will selectively parse only "
+            "matching sub-elements,\n"
+            "                         leaving other elements as requestable stubs. Omit target_"
+            "hint on a subsequent call\n"
+            "                         to re-parse the full visual if needed.\n"
+            "        "
+        )
         if not visual_ids:
             return "No visual_ids provided."
 

@@ -39,6 +39,12 @@ from ae.ingestion.parsers.gemini.stages.manifest_visuals import (
     run_classify,
     run_render_pages,
 )
+from ae.ingestion.parsers.gemini.stages.parse_text import (
+    compose_parse_text_prompt,
+    parse_placeholders_from_markdown,
+    run_parse_text,
+    split_pdf_into_chunks,
+)
 from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     compose_parse_prompt,
     parse_single_visual,
@@ -59,12 +65,6 @@ from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import
     run_crop,
     run_localize_visuals,
     validate_box,
-)
-from ae.ingestion.parsers.gemini.stages.parse_text import (
-    compose_parse_text_prompt,
-    parse_placeholders_from_markdown,
-    run_parse_text,
-    split_pdf_into_chunks,
 )
 
 
@@ -354,7 +354,11 @@ def test_run_parse_visuals_preserves_context_on_retry(tmp_path: Path, mock_confi
     artifacts = ArtifactManager(tmp_path, "doc_retry_ctx")
     artifacts.save_text(
         artifacts.text_md_path,
-        "Intro paragraph mentioning Table 11 results.\n\n[[VISUAL_PLACEHOLDER: Table_11]]\n\nFollowing discussion.",
+        "Intro paragraph mentioning Table 11 results.\n"
+        "\n"
+        "[[VISUAL_PLACEHOLDER: Table_11]]\n"
+        "\n"
+        "Following discussion.",
     )
     artifacts.save_json(
         artifacts.placeholders_json_path,
@@ -379,8 +383,12 @@ def test_run_parse_visuals_preserves_context_on_retry(tmp_path: Path, mock_confi
             raise RuntimeError("transient error")
         return TableParseResult(status="success", content="<table><tr><td>ok</td></tr></table>")
 
-    monkeypatch.setattr("ae.ingestion.parsers.gemini.stages.parse_visuals.parse_single_visual", _mock_parse_single)
-    monkeypatch.setattr("ae.ingestion.parsers.gemini.stages.parse_visuals.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.parse_single_visual", _mock_parse_single
+    )
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.time.sleep", lambda _: None
+    )
 
     results = run_parse_visuals(MagicMock(), manifest, {"Table_11": [crop]}, artifacts, mock_config)
 
@@ -956,7 +964,10 @@ def test_run_chunked_parse_text_reuses_cached_chunks(tmp_path: Path):
 
 
 def test_run_chunked_parse_text_preserves_page_breaks_between_chunks(tmp_path: Path):
-    """Test that page boundaries between 1-page chunks receive <!-- page_break --> without duplication."""
+    (
+        "Test that page boundaries between 1-page chunks receive <!-- page_break --> without "
+        "duplication."
+    )
     pdf_path = tmp_path / "test_4p_breaks.pdf"
     doc = fitz.open()
     for i in range(4):
@@ -1002,7 +1013,10 @@ def test_run_chunked_parse_text_preserves_page_breaks_between_chunks(tmp_path: P
 
 
 def test_strip_chunk_edge_page_breaks():
-    """Verify that _strip_chunk_edge_page_breaks removes leading/trailing breaks but keeps internal ones."""
+    (
+        "Verify that _strip_chunk_edge_page_breaks removes leading/trailing breaks but keeps "
+        "internal ones."
+    )
     from ae.ingestion.parsers.gemini.stages.parse_text import _strip_chunk_edge_page_breaks
 
     # 1. Clean chunk with internal break
@@ -1019,15 +1033,23 @@ def test_strip_chunk_edge_page_breaks():
 
     # 4. Trailing inline break stripped (as seen in Line 54)
     text_inline_trailing = "Page 1 text\n\n<!-- page_break -->\n\nPage 2 text.<!-- page_break -->"
-    assert _strip_chunk_edge_page_breaks(text_inline_trailing) == "Page 1 text\n\n<!-- page_break -->\n\nPage 2 text."
+    assert (
+        _strip_chunk_edge_page_breaks(text_inline_trailing)
+        == "Page 1 text\n\n<!-- page_break -->\n\nPage 2 text."
+    )
 
     # 5. Multiple leading/trailing breaks stripped
-    text_multi = "<!-- page_break -->\n<!-- page_break -->\nPage 1\n<!-- page_break -->\n<!-- page_break -->"
+    text_multi = (
+        "<!-- page_break -->\n<!-- page_break -->\nPage 1\n<!-- page_break -->\n<!-- page_break -->"
+    )
     assert _strip_chunk_edge_page_breaks(text_multi) == "Page 1"
 
 
 def test_run_chunked_parse_text_strips_edge_page_breaks(tmp_path: Path):
-    """Test that chunks with accidental edge page breaks are cleanly sanitized without duplicates."""
+    (
+        "Test that chunks with accidental edge page breaks are cleanly sanitized without "
+        "duplicates."
+    )
     pdf_path = tmp_path / "test_2p_edge_breaks.pdf"
     doc = fitz.open()
     for i in range(2):
@@ -1171,7 +1193,10 @@ def test_render_pages_dynamic_scale(tmp_path: Path):
 
 
 def test_classify_targeted_page_preview(tmp_path: Path):
-    """Verify run_classify passes preview images for placeholder + adjacent context pages (1..4) and skips unrelated pages (5)."""
+    (
+        "Verify run_classify passes preview images for placeholder + adjacent context pages (1..4) "
+        "and skips unrelated pages (5)."
+    )
     artifacts = ArtifactManager("test_classify_preview", base_dir=tmp_path)
     # Pre-render dummy page images 1..5
     for p in (1, 2, 3, 4, 5):
@@ -1267,7 +1292,10 @@ def test_reconcile_manifest_preserves_page_invariants():
 
 
 def test_reconcile_manifest_multipage_figure_continuation():
-    """Verify reconcile_manifest handles multi-page figure/scheme continuations with uncaptioned previous page."""
+    (
+        "Verify reconcile_manifest handles multi-page figure/scheme continuations with uncaptioned "
+        "previous page."
+    )
     placeholders = [
         PlaceholderItem(id="Unlabeled_p6_1", caption="", page=6),
         PlaceholderItem(
@@ -1300,7 +1328,10 @@ def test_reconcile_manifest_multipage_figure_continuation():
 
 
 def test_manifest_prompt_contains_multipage_figure_instructions():
-    """Verify manifest prompt template instructs the model on multi-page chemical schemes and figures."""
+    (
+        "Verify manifest prompt template instructs the model on multi-page chemical schemes and "
+        "figures."
+    )
     from ae.ingestion.parsers.gemini.stages.manifest_visuals import _read_prompt_template
 
     prompt = _read_prompt_template()
@@ -1311,7 +1342,10 @@ def test_manifest_prompt_contains_multipage_figure_instructions():
 
 
 def test_rdkit_correction_passes_thinking_level():
-    """Verify validate_and_correct_entities forwards configured thinking_level to generate_structured."""
+    (
+        "Verify validate_and_correct_entities forwards configured thinking_level to "
+        "generate_structured."
+    )
     mock_client = MagicMock()
     mock_client.generate_structured.return_value = SmilesCorrectionResponse(
         corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CC")],
@@ -1355,8 +1389,12 @@ def test_artifacts_manager_per_page_bboxes(tmp_path: Path):
     assert artifacts.has_localize_artifact() is False
 
     # Save page 1 and page 2
-    loc1 = PageLocalization(page=1, boxes=[VisualBox(id="V1", box_2d=[10, 10, 100, 100], found=True)])
-    loc2 = PageLocalization(page=2, boxes=[VisualBox(id="V2", box_2d=[20, 20, 200, 200], found=True)])
+    loc1 = PageLocalization(
+        page=1, boxes=[VisualBox(id="V1", box_2d=[10, 10, 100, 100], found=True)]
+    )
+    loc2 = PageLocalization(
+        page=2, boxes=[VisualBox(id="V2", box_2d=[20, 20, 200, 200], found=True)]
+    )
 
     artifacts.save_page_bboxes(1, loc1)
     assert artifacts.has_localize_artifact() is True
@@ -1447,7 +1485,10 @@ def test_compose_parse_text_prompt_injects_page_context():
 
 
 def test_parse_placeholders_normalizes_unlabeled_ids_by_page():
-    """Verify parse_placeholders_from_markdown normalizes Unlabeled_* placeholders to Unlabeled_p{page}_{k}."""
+    (
+        "Verify parse_placeholders_from_markdown normalizes Unlabeled_* placeholders to "
+        "Unlabeled_p{page}_{k}."
+    )
     raw_md_p4 = (
         "Some text on page 4.\n\n"
         '<visual id="Unlabeled_p1_1" />\n\n'

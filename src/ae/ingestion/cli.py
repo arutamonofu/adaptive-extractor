@@ -60,7 +60,10 @@ def create_argument_parser() -> argparse.ArgumentParser:
         "--split",
         type=str,
         default=None,
-        help="Ingest only PDFs matching specified split name in splits file (e.g., 'test', 'train', 'val')",
+        help=(
+            "Ingest only PDFs matching specified split name in splits file (e.g., 'test', 'train', "
+            "'val')"
+        ),
     )
 
     parser.add_argument(
@@ -189,7 +192,9 @@ def ingest_command(argv: Optional[list] = None) -> int:
         if getattr(args, "document_ids", None):
             from ae.core.utils import normalize_document_key
 
-            explicit_ids = {normalize_document_key(i.strip()) for i in args.document_ids.split(",") if i.strip()}
+            explicit_ids = {
+                normalize_document_key(i.strip()) for i in args.document_ids.split(",") if i.strip()
+            }
             pdf_files = [
                 p for p in pdf_files
                 if normalize_document_key(p.stem) in explicit_ids or p.stem in explicit_ids
@@ -240,6 +245,7 @@ def ingest_command(argv: Optional[list] = None) -> int:
             parser_config=parser_config,
             concurrency=getattr(settings.ingestion, "concurrency", 4),
             from_stage=getattr(args, "from_stage", None),
+            cancel_event=cancel_event,
         )
 
     def execute_use_case(request: IngestDocumentsRequest) -> IngestDocumentsResponse:

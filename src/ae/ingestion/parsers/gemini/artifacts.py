@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Optional
 
+from ae.core.utils import atomic_write_json, atomic_write_text
 from ae.ingestion.parsers.gemini.schemas import PageLocalization
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,11 @@ class ArtifactManager:
                     except Exception as e:
                         logger.warning(f"Could not load page bboxes from {p}: {e}")
 
-        if not results and self.bboxes_json_path.exists() and self.bboxes_json_path.stat().st_size > 0:
+        if (
+            not results
+            and self.bboxes_json_path.exists()
+            and self.bboxes_json_path.stat().st_size > 0
+        ):
             try:
                 raw = self.load_json(self.bboxes_json_path)
                 if isinstance(raw, dict) and "pages" in raw:
@@ -224,7 +229,9 @@ class ArtifactManager:
                             loc = PageLocalization.model_validate(v)
                             results[int(k)] = loc
             except Exception as e:
-                logger.warning(f"Could not load legacy bboxes.json from {self.bboxes_json_path}: {e}")
+                logger.warning(
+                    f"Could not load legacy bboxes.json from {self.bboxes_json_path}: {e}"
+                )
 
         return results
 
@@ -539,12 +546,9 @@ class ArtifactManager:
         return obj
 
     def save_json(self, path: Path, data: Any) -> None:
-        """Write JSON data to path (supporting Pydantic models and dicts)."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """Atomically write JSON data to path (supporting Pydantic models and dicts)."""
         payload = self._to_jsonable(data)
-        json_text = json.dumps(payload, indent=2, ensure_ascii=False)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json_text)
+        atomic_write_json(path, payload, indent=2, ensure_ascii=False)
 
     def load_json(self, path: Path) -> Any:
         """Load JSON data from path."""
@@ -552,10 +556,8 @@ class ArtifactManager:
             return json.load(f)
 
     def save_text(self, path: Path, text: str) -> None:
-        """Write text to path."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        """Atomically write text to path."""
+        atomic_write_text(path, text)
 
     def load_text(self, path: Path) -> str:
         """Read text from path."""

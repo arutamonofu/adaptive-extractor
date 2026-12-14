@@ -57,7 +57,9 @@ def test_merged_t3_t4_skips_localize_elements_when_boxes_valid(tmp_path: Path, m
     )
     artifacts.save_page_bboxes(
         1,
-        PageLocalization(page=1, boxes=[VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 500, 500])]),
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 500, 500])]
+        ),
     )
     crop = artifacts.crops_dir / "Scheme_1__p1.png"
     crop.write_bytes(b"fake_png")
@@ -110,10 +112,18 @@ def test_merged_t3_t4_falls_back_when_box_missing():
         composition_template='<element id="m1" /> + <element id="m2" />',
         elements=[
             ElementManifestItem(
-                element_id="m1", type="molecular_structure", label="1", description="ok", box_2d=[10, 10, 200, 200]
+                element_id="m1",
+                type="molecular_structure",
+                label="1",
+                description="ok",
+                box_2d=[10, 10, 200, 200],
             ),
             ElementManifestItem(
-                element_id="m2", type="molecular_structure", label="2", description="missing", box_2d=None
+                element_id="m2",
+                type="molecular_structure",
+                label="2",
+                description="missing",
+                box_2d=None,
             ),
         ],
     )
@@ -146,9 +156,15 @@ def test_parse_text_silent_error_guard_retries_at_temp_05(tmp_path: Path):
     pdf_path = tmp_path / "silent.pdf"
     doc = fitz.open()
     p = doc.new_page(width=400, height=600)
-    p.insert_text(fitz.Point(50, 50), "Experimental section: Compound 15 showed potent antibacterial")
-    p.insert_text(fitz.Point(50, 80), "activity against S. aureus with MIC = 3.125 ug/mL and contained")
-    p.insert_text(fitz.Point(50, 110), "a 2-chloro-6-fluorophenyl ring at C2 of the benzimidazole scaffold.")
+    p.insert_text(
+        fitz.Point(50, 50), "Experimental section: Compound 15 showed potent antibacterial"
+    )
+    p.insert_text(
+        fitz.Point(50, 80), "activity against S. aureus with MIC = 3.125 ug/mL and contained"
+    )
+    p.insert_text(
+        fitz.Point(50, 110), "a 2-chloro-6-fluorophenyl ring at C2 of the benzimidazole scaffold."
+    )
     doc.save(str(pdf_path))
     doc.close()
 
@@ -217,9 +233,14 @@ def test_context_n_plus_minus_1_and_in_text_callouts():
     pages = [
         "### 1. Intro\nBackground info.",
         "### 2. Chemistry\nDiscussion of derivatives 37–39.",
-        '<visual id="Scheme_1" type="molecular_structure">\nScheme 1. Synthesis of 37–39.\n</visual>',
+        "<visual id=\"Scheme_1\" type=\"molecular_structure\">\n"
+        "Scheme 1. Synthesis of 37–39.\n"
+        "</visual>",
         "### 3. Biology\nMIC assays.",
-        "### 4. Experimental\n\n#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n"
+        "### 4. Experimental\n"
+        "\n"
+        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-"
+        "yl)(pyridin-4-yl)methanone (37)\n"
         "White powder, yield 76%. ESI-MS: 458.50 (C29H19FN4O, [M+H]+).",
     ]
     doc_md = "\n\n<!-- page_break -->\n\n".join(pages)
@@ -240,9 +261,18 @@ def test_stages_usage_scoped_and_merged_without_overwrite(tmp_path: Path, monkey
     client = GeminiClient(cfg.gemini, api_key="dummy")
 
     with client.doc_scope("doc_a"):
-        client.record_usage("parse_text", prompt_tokens=100, cached_tokens=40, candidates_tokens=20, reasoning_tokens=5, total_tokens=125)
+        client.record_usage(
+            "parse_text",
+            prompt_tokens=100,
+            cached_tokens=40,
+            candidates_tokens=20,
+            reasoning_tokens=5,
+            total_tokens=125,
+        )
     with client.doc_scope("doc_b"):
-        client.record_usage("parse_text", prompt_tokens=999, candidates_tokens=99, total_tokens=1098)
+        client.record_usage(
+            "parse_text", prompt_tokens=999, candidates_tokens=99, total_tokens=1098
+        )
 
     assert client.get_all_stage_usage("doc_a")["parse_text"].prompt_tokens == 100
     assert client.get_all_stage_usage("doc_a")["parse_text"].cached_tokens == 40
@@ -257,12 +287,23 @@ def test_stages_usage_scoped_and_merged_without_overwrite(tmp_path: Path, monkey
     initial_summary = PipelineSummary(
         total_placeholders=1,
         total_manifest_visuals=1,
-        stages_usage={"parse_text": StageUsage(calls=1, prompt_tokens=100, cached_tokens=40, candidates_tokens=20, reasoning_tokens=5, total_tokens=125)},
+        stages_usage={
+            "parse_text": StageUsage(
+                calls=1,
+                prompt_tokens=100,
+                cached_tokens=40,
+                candidates_tokens=20,
+                reasoning_tokens=5,
+                total_tokens=125,
+            )
+        },
     )
     artifacts.save_json(artifacts.summary_json_path, initial_summary)
     artifacts.save_page_bboxes(
         1,
-        PageLocalization(page=1, boxes=[VisualBox(id="Table_1", found=True, box_2d=[0, 0, 500, 500])]),
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Table_1", found=True, box_2d=[0, 0, 500, 500])]
+        ),
     )
     (artifacts.crops_dir / "Table_1__p1.png").write_bytes(b"png")
 
@@ -375,7 +416,9 @@ def test_parse_batch_gemini_batch_api(tmp_path: Path, monkeypatch):
                 out[s.key] = BatchItemResult(
                     key=s.key,
                     parsed=Manifest(
-                        visuals=[ManifestVisual(id="Table_1", type="table", pages=[1], description="MIC")]
+                        visuals=[
+                            ManifestVisual(id="Table_1", type="table", pages=[1], description="MIC")
+                        ]
                     ),
                 )
         return out
@@ -435,13 +478,16 @@ def test_ocsr_oracle_catches_rjc15_and_37_and_markush(monkeypatch):
     findings_15_ok = verify_entities_with_oracle([good_15], context=rjc_ctx)
     assert findings_15_ok[0].passed is True
 
-    # 2. Catch j.ejmech.2019.03.026 compound 37 (pyridin-3-yl vs pyridin-4-yl) via py2opsin InChIKey + Formula
+    # 2. Catch j.ejmech.2019.03.026 compound 37 (pyridin-3-yl vs pyridin-4-yl) via py2opsin InChIKey
+    # + Formula
     bad_37 = ChemicalEntity(
         label="37",
         smiles="O=C(c1cccnc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(F)cc2)nc2ccccc21",
     )
     ctx_37 = (
-        "### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n\n"
+        "### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-"
+        "yl)(pyridin-4-yl)methanone (37)\n"
+        "\n"
         "White powder, yield 76%. ESI-MS: 460.50 (C28H18FN5O, [M+H]+)."
     )
     mock_client = MagicMock()

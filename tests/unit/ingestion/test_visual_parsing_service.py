@@ -1,10 +1,16 @@
 """Unit tests for VisualParsingService and visual parsing tool."""
 
-from unittest.mock import MagicMock
 from pathlib import Path
+from unittest.mock import MagicMock
+
 import pytest
 
-from ae.core.config.optimization_settings import IngestionConfig, GeminiParserConfig, GeminiDefaultsConfig
+from ae.core.config.optimization_settings import (
+    GeminiDefaultsConfig,
+    GeminiParserConfig,
+    IngestionConfig,
+)
+from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
     ChemicalEntity,
@@ -18,7 +24,6 @@ from ae.ingestion.parsers.gemini.schemas import (
     VisualDecomposition,
     VisualParseRecord,
 )
-from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.stages.parse_visuals import compose_parse_prompt
 from ae.ingestion.parsers.gemini.stages.render_markdown import render_composite_block
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import _compute_target_dpi
@@ -119,11 +124,22 @@ def test_service_cached_parse(tmp_path, mock_ingestion_config):
 def test_render_composite_block_molecular_assembly():
     decomp = VisualDecomposition(
         mode="composite",
-        composition_template="<element id=\"mol_1\" /> + <element id=\"mol_2\" /> -> <element id=\"mol_3\" />",
+        composition_template=(
+            "<element id=\"mol_1\" /> + <element id=\"mol_2\" /> -> <element id=\"mol_3\" />"
+        ),
         elements=[
-            ElementManifestItem(element_id="mol_1", type="molecular_structure", label="1", description="Reactant 1"),
-            ElementManifestItem(element_id="mol_2", type="molecular_structure", label="2", description="Reactant 2"),
-            ElementManifestItem(element_id="mol_3", type="molecular_structure", label="3a-3b", description="Products"),
+            ElementManifestItem(
+                element_id="mol_1", type="molecular_structure", label="1", description="Reactant 1"
+            ),
+            ElementManifestItem(
+                element_id="mol_2", type="molecular_structure", label="2", description="Reactant 2"
+            ),
+            ElementManifestItem(
+                element_id="mol_3",
+                type="molecular_structure",
+                label="3a-3b",
+                description="Products",
+            ),
         ],
     )
 
@@ -174,10 +190,22 @@ def test_compose_parse_prompt_includes_panel_label_focus():
 def test_render_composite_block_mixed_chart_and_molecules():
     decomp = VisualDecomposition(
         mode="composite",
-        composition_template="Panel A:\n<element id=\"chart_a\" />\n\nPanel B: Lead <element id=\"mol_b\" />",
+        composition_template=(
+            "Panel A:\n"
+            "<element id=\"chart_a\" />\n"
+            "\n"
+            "Panel B: Lead <element id=\"mol_b\" />"
+        ),
         elements=[
-            ElementManifestItem(element_id="chart_a", type="chart", label="(a)", description="Dose-response plot"),
-            ElementManifestItem(element_id="mol_b", type="molecular_structure", label="6a", description="Structure of 6a"),
+            ElementManifestItem(
+                element_id="chart_a", type="chart", label="(a)", description="Dose-response plot"
+            ),
+            ElementManifestItem(
+                element_id="mol_b",
+                type="molecular_structure",
+                label="6a",
+                description="Structure of 6a",
+            ),
         ],
     )
     element_results = {
@@ -247,7 +275,8 @@ def test_compute_target_dpi_adaptive_upscale(mock_ingestion_config):
     import pymupdf as fitz
 
     crop_cfg = mock_ingestion_config.gemini.crop
-    # Small 100x60 pt atom rect -> long side = 100 pt -> (2000 * 72) / 100 = 1440 -> clamped to max_dpi=1200
+    # Small 100x60 pt atom rect -> long side = 100 pt -> (2000 * 72) / 100 = 1440 -> clamped to
+    # max_dpi=1200
     small_rect = fitz.Rect(0, 0, 100, 60)
     dpi = _compute_target_dpi(small_rect, crop_cfg, default_base_dpi=400)
     assert dpi == 1200
@@ -307,7 +336,9 @@ def test_molecular_parse_result_invalid_smiles_property():
     res = MolecularParseResult(
         entities=[
             ChemicalEntity(label="1", smiles="c1ccccc1", smiles_valid=True),
-            ChemicalEntity(label="2", smiles="INVALID@@", smiles_valid=False, rdkit_error="Parse error"),
+            ChemicalEntity(
+                label="2", smiles="INVALID@@", smiles_valid=False, rdkit_error="Parse error"
+            ),
         ]
     )
     assert hasattr(res, "invalid_smiles")
@@ -321,7 +352,9 @@ def test_render_composite_block_clean_registry_table():
         mode="composite",
         composition_template="Scheme: <element id='m1' />",
         elements=[
-            ElementManifestItem(element_id="m1", type="molecular_structure", label="1a-1b", description="Compounds"),
+            ElementManifestItem(
+                element_id="m1", type="molecular_structure", label="1a-1b", description="Compounds"
+            ),
         ],
     )
     element_results = {
@@ -383,7 +416,14 @@ def test_tool_invocation_with_target_hint():
             visual_id="Scheme_2",
             status="partial",
             mode="composite",
-            rendered_markdown="**4** + **5a-5f** --> **6a-6f**\n\n**Chemical Entities Registry:**\n| Label | SMILES |\n| :--- | :--- |\n| **6a** | `c1ccccc1` |",
+            rendered_markdown=(
+                "**4** + **5a-5f** --> **6a-6f**\n"
+                "\n"
+                "**Chemical Entities Registry:**\n"
+                "| Label | SMILES |\n"
+                "| :--- | :--- |\n"
+                "| **6a** | `c1ccccc1` |"
+            ),
             parsed_element_ids=["mol_6a_6f"],
             unparsed_element_ids=["mol_4", "mol_5a_5f"],
         )
@@ -402,11 +442,19 @@ def test_tool_invocation_with_target_hint():
 def test_render_composite_block_with_unparsed_elements():
     decomp = VisualDecomposition(
         mode="composite",
-        composition_template="<element id=\"mol_1\" /> + <element id=\"mol_2\" /> --> <element id=\"mol_3\" />",
+        composition_template=(
+            "<element id=\"mol_1\" /> + <element id=\"mol_2\" /> --> <element id=\"mol_3\" />"
+        ),
         elements=[
-            ElementManifestItem(element_id="mol_1", type="molecular_structure", label="1", description="Reactant 1"),
-            ElementManifestItem(element_id="mol_2", type="molecular_structure", label="2", description="Reactant 2"),
-            ElementManifestItem(element_id="mol_3", type="molecular_structure", label="3", description="Product 3"),
+            ElementManifestItem(
+                element_id="mol_1", type="molecular_structure", label="1", description="Reactant 1"
+            ),
+            ElementManifestItem(
+                element_id="mol_2", type="molecular_structure", label="2", description="Reactant 2"
+            ),
+            ElementManifestItem(
+                element_id="mol_3", type="molecular_structure", label="3", description="Product 3"
+            ),
         ],
     )
     # Only mol_3 is parsed
@@ -417,8 +465,16 @@ def test_render_composite_block_with_unparsed_elements():
     }
 
     rendered = render_composite_block(decomp, element_results, visual_id="Scheme_9")
-    assert '<element id="Scheme_9/mol_1" label="1" type="molecular_structure">[Unparsed: Reactant 1]</element>' in rendered
-    assert '<element id="Scheme_9/mol_2" label="2" type="molecular_structure">[Unparsed: Reactant 2]</element>' in rendered
+    assert (
+        "<element id=\"Scheme_9/mol_1\" label=\"1\" type=\"molecular_structure\">[Unparsed: "
+        "Reactant 1]</element>"
+        in rendered
+    )
+    assert (
+        "<element id=\"Scheme_9/mol_2\" label=\"2\" type=\"molecular_structure\">[Unparsed: "
+        "Reactant 2]</element>"
+        in rendered
+    )
     assert "**3**" in rendered
     assert "| **3** | `CCC` |" in rendered
 
@@ -432,7 +488,9 @@ def test_unparsed_elements_detection_with_partial_visual():
     doc_partial = (
         "# Results\n\n"
         '<visual id="Scheme_1" type="molecular_structure">\n'
-        '<element id="Scheme_1/mol_1" label="1" type="molecular_structure">[Unparsed: Reactant 1]</element> --> **2**\n\n'
+        "<element id=\"Scheme_1/mol_1\" label=\"1\" type=\"molecular_structure\">[Unparsed: "
+        "Reactant 1]</element> --> **2**\n"
+        "\n"
         "**Chemical Entities Registry:**\n"
         "| Label | SMILES |\n"
         "| :--- | :--- |\n"
@@ -447,7 +505,8 @@ def test_unparsed_elements_detection_with_partial_visual():
     # Also verify backward compatibility with legacy <atom ...> tags
     doc_legacy = (
         '<visual id="Scheme_2" type="molecular_structure">\n'
-        '<atom id="Scheme_2/mol_4" label="4" type="molecular_structure">[Unparsed: Reactant 4]</atom>\n'
+        "<atom id=\"Scheme_2/mol_4\" label=\"4\" type=\"molecular_structure\">[Unparsed: Reactant "
+        "4]</atom>\n"
         '</visual>'
     )
     assert has_unparsed_visuals(doc_legacy) is True
@@ -455,13 +514,29 @@ def test_unparsed_elements_detection_with_partial_visual():
 
 
 def test_select_elements_by_hint_heuristic_and_llm():
-    from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import select_elements_by_hint
-    from ae.ingestion.parsers.gemini.schemas import ElementSelectionResult
+    from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
+        select_elements_by_hint,
+    )
 
     elements = [
-        ElementManifestItem(element_id="mol_4", type="molecular_structure", label="4", description="Reactant 4 alkyne"),
-        ElementManifestItem(element_id="mol_5a_5f", type="molecular_structure", label="5a-5f", description="Azide intermediate 5a-5f"),
-        ElementManifestItem(element_id="mol_6a_6f", type="molecular_structure", label="6a-6f", description="Hybrid products 6a-6f"),
+        ElementManifestItem(
+            element_id="mol_4",
+            type="molecular_structure",
+            label="4",
+            description="Reactant 4 alkyne",
+        ),
+        ElementManifestItem(
+            element_id="mol_5a_5f",
+            type="molecular_structure",
+            label="5a-5f",
+            description="Azide intermediate 5a-5f",
+        ),
+        ElementManifestItem(
+            element_id="mol_6a_6f",
+            type="molecular_structure",
+            label="6a-6f",
+            description="Hybrid products 6a-6f",
+        ),
     ]
 
     # Test 1: Heuristic match on label "6a"
@@ -477,7 +552,9 @@ def test_select_elements_by_hint_heuristic_and_llm():
     mock_client.generate_structured.return_value = ElementSelectionResult(
         selected_element_ids=["mol_6a_6f"]
     )
-    res3 = select_elements_by_hint(mock_client, "Scheme_2", elements, "antibacterial conjugates with MIC", None)
+    res3 = select_elements_by_hint(
+        mock_client, "Scheme_2", elements, "antibacterial conjugates with MIC", None
+    )
     assert res3 == ["mol_6a_6f"]
     mock_client.generate_structured.assert_called_once()
 
@@ -549,7 +626,9 @@ def test_tool_formatting_includes_partial_notice_and_empty_handling():
     assert "[Partial parse for Fig_2: unparsed elements remain: panel_b." in partial_out
 
 
-def test_service_single_visual_failure_preserves_stub_and_marks_failed(tmp_path, mock_ingestion_config, monkeypatch):
+def test_service_single_visual_failure_preserves_stub_and_marks_failed(
+    tmp_path, mock_ingestion_config, monkeypatch
+):
     doc_id = "doc_fail_single"
     artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
     doc_md = artifacts.document_md_path
@@ -566,7 +645,12 @@ def test_service_single_visual_failure_preserves_stub_and_marks_failed(tmp_path,
     # Pre-seed localization & crop so no PDF/Gemini calls are needed
     from ae.ingestion.parsers.gemini.schemas import PageLocalization, VisualBox
 
-    artifacts.save_page_bboxes(1, PageLocalization(page=1, boxes=[VisualBox(id="Table_1", found=True, box_2d=[0, 0, 500, 500])]))
+    artifacts.save_page_bboxes(
+        1,
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Table_1", found=True, box_2d=[0, 0, 500, 500])]
+        ),
+    )
     crop_path = artifacts.crops_dir / "Table_1__p1.png"
     crop_path.parent.mkdir(parents=True, exist_ok=True)
     crop_path.write_bytes(b"fake_png")
@@ -603,7 +687,9 @@ def test_service_single_visual_failure_preserves_stub_and_marks_failed(tmp_path,
     assert doc_md.read_text(encoding="utf-8") == original_md
 
 
-def test_service_composite_failed_element_remains_unparsed(tmp_path, mock_ingestion_config, monkeypatch):
+def test_service_composite_failed_element_remains_unparsed(
+    tmp_path, mock_ingestion_config, monkeypatch
+):
     doc_id = "doc_fail_elem"
     artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
     doc_md = artifacts.document_md_path
@@ -616,7 +702,12 @@ def test_service_composite_failed_element_remains_unparsed(tmp_path, mock_ingest
 
     from ae.ingestion.parsers.gemini.schemas import PageLocalization
 
-    artifacts.save_page_bboxes(1, PageLocalization(page=1, boxes=[VisualBox(id="Fig_1", found=True, box_2d=[0, 0, 500, 500])]))
+    artifacts.save_page_bboxes(
+        1,
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Fig_1", found=True, box_2d=[0, 0, 500, 500])]
+        ),
+    )
     crop_path = artifacts.crops_dir / "Fig_1__p1.png"
     crop_path.parent.mkdir(parents=True, exist_ok=True)
     crop_path.write_bytes(b"fake_png")
@@ -627,8 +718,12 @@ def test_service_composite_failed_element_remains_unparsed(tmp_path, mock_ingest
             mode="composite",
             composition_template='<element id="panel_a" />\n<element id="panel_b" />',
             elements=[
-                ElementManifestItem(element_id="panel_a", type="chart", label="A", description="Panel A"),
-                ElementManifestItem(element_id="panel_b", type="chart", label="B", description="Panel B"),
+                ElementManifestItem(
+                    element_id="panel_a", type="chart", label="A", description="Panel A"
+                ),
+                ElementManifestItem(
+                    element_id="panel_b", type="chart", label="B", description="Panel B"
+                ),
             ],
         ),
     )
@@ -668,7 +763,9 @@ def test_service_composite_failed_element_remains_unparsed(tmp_path, mock_ingest
     assert '<element id="Fig_1/panel_b"' in rec.rendered_markdown
 
 
-def test_service_populates_mismatch_flagged_smiles_in_summary(tmp_path, mock_ingestion_config, monkeypatch):
+def test_service_populates_mismatch_flagged_smiles_in_summary(
+    tmp_path, mock_ingestion_config, monkeypatch
+):
     from ae.ingestion.parsers.gemini.schemas import PageLocalization, PipelineSummary
 
     doc_id = "doc_mismatch_summary"
@@ -677,11 +774,20 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(tmp_path, mock_ing
     doc_md.parent.mkdir(parents=True, exist_ok=True)
     doc_md.write_text(
         "<!-- document_id: doc_mismatch_summary -->\n\n"
-        '<visual id="Scheme_1" type="molecular_structure">\nScheme 1\n> Single scheme\n</visual>\n\n'
-        '<visual id="Scheme_2" type="molecular_structure">\nScheme 2\n> Composite scheme\n</visual>',
+        "<visual id=\"Scheme_1\" type=\"molecular_structure\">\n"
+        "Scheme 1\n"
+        "> Single scheme\n"
+        "</visual>\n"
+        "\n"
+        "<visual id=\"Scheme_2\" type=\"molecular_structure\">\n"
+        "Scheme 2\n"
+        "> Composite scheme\n"
+        "</visual>",
         encoding="utf-8",
     )
-    artifacts.save_json(artifacts.summary_json_path, PipelineSummary(total_placeholders=2, total_manifest_visuals=2))
+    artifacts.save_json(
+        artifacts.summary_json_path, PipelineSummary(total_placeholders=2, total_manifest_visuals=2)
+    )
 
     artifacts.save_page_bboxes(
         1,
@@ -707,7 +813,9 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(tmp_path, mock_ing
             mode="composite",
             composition_template='<element id="mol_a" />',
             elements=[
-                ElementManifestItem(element_id="mol_a", type="molecular_structure", label="2", description="Comp 2"),
+                ElementManifestItem(
+                    element_id="mol_a", type="molecular_structure", label="2", description="Comp 2"
+                ),
             ],
         ),
     )
@@ -721,13 +829,23 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(tmp_path, mock_ing
         if mv.id == "Scheme_1":
             return MolecularParseResult(
                 entities=[
-                    ChemicalEntity(label="1a", smiles="CCO", provenance_status="mismatch_flagged", oracle_notes="Formula mismatch"),
+                    ChemicalEntity(
+                        label="1a",
+                        smiles="CCO",
+                        provenance_status="mismatch_flagged",
+                        oracle_notes="Formula mismatch",
+                    ),
                     ChemicalEntity(label="1b", smiles="CCC", provenance_status="verified_exact"),
                 ]
             )
         return MolecularParseResult(
             entities=[
-                ChemicalEntity(label="2", smiles="CCN", provenance_status="mismatch_flagged", oracle_notes="IUPAC mismatch"),
+                ChemicalEntity(
+                    label="2",
+                    smiles="CCN",
+                    provenance_status="mismatch_flagged",
+                    oracle_notes="IUPAC mismatch",
+                ),
             ]
         )
 
@@ -799,7 +917,11 @@ def test_check_cross_visual_label_consistency_unit():
 def test_service_cross_visual_consistency_updates_caches_markdown_and_summary(
     tmp_path, mock_ingestion_config, monkeypatch
 ):
-    from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, PageLocalization, PipelineSummary
+    from ae.ingestion.parsers.gemini.schemas import (
+        AttachmentPoint,
+        PageLocalization,
+        PipelineSummary,
+    )
 
     doc_id = "doc_cross_visual"
     artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
@@ -807,7 +929,11 @@ def test_service_cross_visual_consistency_updates_caches_markdown_and_summary(
     doc_md.parent.mkdir(parents=True, exist_ok=True)
     doc_md.write_text(
         "<!-- document_id: doc_cross_visual -->\n\n"
-        '<visual id="Scheme_1" type="molecular_structure">\nScheme 1\n> Core scaffold\n</visual>\n\n'
+        "<visual id=\"Scheme_1\" type=\"molecular_structure\">\n"
+        "Scheme 1\n"
+        "> Core scaffold\n"
+        "</visual>\n"
+        "\n"
         '<visual id="Table_1" type="table">\nTable 1\n> Substituent table\n</visual>',
         encoding="utf-8",
     )
@@ -929,7 +1055,9 @@ def test_service_enriches_element_context_with_element_callouts(
     doc_md.parent.mkdir(parents=True, exist_ok=True)
     # Put 13-17 early to fill Scheme_1's general callout budget, and 37 far later
     filler_exp = "\n\n".join(
-        f"#### 4.5.{i}. 2-(4-chlorophenyl)-1H-benzo[d]imidazole ({i})\n\nWhite solid, yield 70%. HRMS calcd for C13H9ClN2."
+        f"#### 4.5.{i}. 2-(4-chlorophenyl)-1H-benzo[d]imidazole ({i})\n"
+        "\n"
+        "White solid, yield 70%. HRMS calcd for C13H9ClN2."
         for i in range(13, 25)
     )
     doc_md.write_text(
@@ -942,13 +1070,17 @@ def test_service_enriches_element_context_with_element_callouts(
         "### 2. Biology\n\nAssays.\n\n"
         "<!-- page_break -->\n\n"
         f"{filler_exp}\n\n"
-        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n\n"
+        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-"
+        "yl)(pyridin-4-yl)methanone (37)\n"
+        "\n"
         "White powder, yield 76%. ESI-MS: 460.50 (C28H18FN5O, [M+H]+).",
         encoding="utf-8",
     )
     artifacts.save_page_bboxes(
         1,
-        PageLocalization(page=1, boxes=[VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 500, 500])]),
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Scheme_1", found=True, box_2d=[0, 0, 500, 500])]
+        ),
     )
     artifacts.crops_dir.mkdir(parents=True, exist_ok=True)
     (artifacts.crops_dir / "Scheme_1__p1.png").write_bytes(b"fake_png")
@@ -1029,6 +1161,120 @@ def test_cross_visual_consistency_normalizes_spaced_hyphens():
     assert flagged == {"Scheme_1", "Table_1"}
     assert e_scheme.provenance_status == "mismatch_flagged"
     assert e_table.provenance_status == "mismatch_flagged"
+
+
+def test_bug063_mismatch_reload_handles_parens_colons_and_composite_element_order(
+    tmp_path: Path, mock_ingestion_config, monkeypatch
+):
+    (
+        "Cached reload counts mismatch_flagged for (R)-1a / 2a (trans) / 3a:b and aggregates "
+        "composite elements deterministically."
+    )
+    from ae.ingestion.parsers.gemini.schemas import PageLocalization, PipelineSummary
+
+    doc_id = "doc_mm_reload"
+    artifacts = ArtifactManager(doc_id, base_dir=mock_ingestion_config.ingestion_dir)
+    artifacts.document_md_path.parent.mkdir(parents=True, exist_ok=True)
+    artifacts.document_md_path.write_text(
+        "<!-- document_id: doc_mm_reload -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\nS1\n</visual>\n\n'
+        '<visual id="Scheme_2" type="molecular_structure">\nS2\n</visual>\n\n'
+        '<visual id="Scheme_3" type="molecular_structure">\nS3\n</visual>',
+        encoding="utf-8",
+    )
+    artifacts.save_json(
+        artifacts.summary_json_path,
+        PipelineSummary(total_placeholders=3, total_manifest_visuals=3),
+    )
+
+    # Pre-seed Scheme_1 (cached single visual with parens/colons in labels inside oracle_notes, no
+    # mismatch_flagged_count field)
+    artifacts.parsed_visuals_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.parsed_visuals_dir / "Scheme_1.json",
+        {
+            "visual_id": "Scheme_1",
+            "status": "success",
+            "mode": "single",
+            "rendered_markdown": (
+                "| Label | SMILES |\n| :--- | :--- |\n| **(R)-1a** | `CCO` |\n"
+                "<!-- oracle_notes: (R)-1a: mismatch_flagged (Formula mismatch); "
+                "2a (trans): mismatch_flagged (IUPAC mismatch); "
+                "3a:b: mismatch_flagged (Conflict) -->"
+            ),
+        },
+    )
+
+    # Pre-seed Scheme_2 (cached composite with two element files sharing (label, smiles), one
+    # verified and one mismatch_flagged)
+    artifacts.save_json(
+        artifacts.parsed_visuals_dir / "Scheme_2.json",
+        VisualParseRecord(
+            visual_id="Scheme_2",
+            status="success",
+            mode="composite",
+            parsed_element_ids=["a_first", "b_second"],
+            rendered_markdown="| **4a** | `CCC` |",
+        ),
+    )
+    artifacts.parsed_elements_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.parsed_elements_dir / "Scheme_2__a_first.json",
+        MolecularParseResult(
+            entities=[ChemicalEntity(label="4a", smiles="CCC", provenance_status="verified_exact")]
+        ),
+    )
+    artifacts.save_json(
+        artifacts.parsed_elements_dir / "Scheme_2__b_second.json",
+        MolecularParseResult(
+            entities=[
+                ChemicalEntity(label="4a", smiles="CCC", provenance_status="mismatch_flagged")
+            ]
+        ),
+    )
+
+    # Parse Scheme_3 fresh (with 0 mismatches) to trigger summary recalculation across all 3
+    # cached/new visuals
+    artifacts.save_page_bboxes(
+        1,
+        PageLocalization(
+            page=1, boxes=[VisualBox(id="Scheme_3", found=True, box_2d=[0, 0, 500, 500])]
+        ),
+    )
+    artifacts.crops_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts.crops_dir / "Scheme_3__p1.png").write_bytes(b"png")
+    artifacts.decompositions_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.save_json(
+        artifacts.decompositions_dir / "Scheme_3.json",
+        VisualDecomposition(mode="single", single_type="molecular_structure"),
+    )
+    monkeypatch.setattr(
+        "ae.ingestion.service.parse_single_visual",
+        lambda *_a, **_kw: MolecularParseResult(
+            entities=[ChemicalEntity(label="5a", smiles="CCN", provenance_status="verified_exact")]
+        ),
+    )
+    (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4")
+    import pymupdf as fitz
+
+    mock_page = MagicMock()
+    mock_page.rect = fitz.Rect(0, 0, 600, 800)
+    mock_doc = MagicMock()
+    mock_doc.__getitem__.return_value = mock_page
+    monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *_a, **_kw: mock_doc)
+
+    svc = VisualParsingService(
+        config=mock_ingestion_config,
+        pdf_dir=tmp_path,
+        ingestion_dir=mock_ingestion_config.ingestion_dir,
+    )
+    svc._client = MagicMock()
+    svc.parse_visuals(doc_id, ["Scheme_3"])
+
+    loaded = PipelineSummary.model_validate(artifacts.load_json(artifacts.summary_json_path))
+    # 3 from Scheme_1 + 1 from Scheme_2 (any mismatch across a_first/b_second) + 0 from Scheme_3 = 4
+    assert loaded.mismatch_flagged_smiles == 4
+
 
 
 

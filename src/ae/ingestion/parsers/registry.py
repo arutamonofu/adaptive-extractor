@@ -40,6 +40,8 @@ PARSER_REGISTRY = ParserRegistry()
 
 # Register parsers
 PARSER_REGISTRY.register("gemini", GeminiParser, IngestionConfig)
+PARSER_REGISTRY.register("api", GeminiParser, IngestionConfig)
+PARSER_REGISTRY.register("openrouter", GeminiParser, IngestionConfig)
 
 
 def get_parser(parser_name: str, config: Any = None) -> BaseParser:

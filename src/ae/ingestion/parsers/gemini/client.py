@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import contextvars
 import inspect
+import io
 import json
 import logging
+import math
+import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional, TypeVar, Union
+from typing import Any, Callable, Iterator, Optional, TypeVar, Union
 
+import httpx
 from PIL import Image as PILImage
 from pydantic import BaseModel
 
@@ -23,6 +29,7 @@ from ae.core.exceptions import (
     GeminiRecitationError,
     GeminiSafetyError,
 )
+from ae.core.llm.pricing import compute_usage_cost
 from ae.ingestion.parsers.gemini.schemas import StageUsage
 
 logger = logging.getLogger(__name__)
@@ -45,6 +52,7 @@ class BatchRequestSpec:
     contents: list[Any]
     stage_name: str
     model: Optional[str] = None
+    provider: Optional[str] = None
     system_instruction: Optional[str] = None
     max_output_tokens: Optional[int] = None
     temperature: Optional[float] = None
@@ -77,17 +85,26 @@ _MEDIA_RESOLUTION_MAP = {
 class GeminiClient:
     """Wrapper around google-genai SDK with retry logic, rate limiting, and token tracking."""
 
-    def __init__(self, config: Any, api_key: str) -> None:
+    def __init__(
+        self,
+        config: Any,
+        api_key: Optional[str] = None,
+        *,
+        api_key_resolver: Optional[Callable[[], str]] = None,
+    ) -> None:
         """Initialize client.
 
         Args:
             config: GeminiParserConfig or compatible configuration.
-            api_key: Gemini API key string.
+            api_key: Gemini API key string (optional when using non-Gemini stage providers).
+            api_key_resolver: Optional lazy resolver called only when Gemini SDK is needed.
         """
         from google import genai
 
         self._config = config
         self._genai = genai
+        self._api_key = api_key
+        self._api_key_resolver = api_key_resolver
         max_retries = getattr(config, "max_retries", 5)
         self._max_retries: int = max_retries if isinstance(max_retries, int) else 5
         retry_delay = getattr(config, "retry_delay", 2.0)
@@ -97,28 +114,9 @@ class GeminiClient:
         timeout = getattr(config, "timeout", 300)
         self._timeout: int = timeout if isinstance(timeout, int) else 300
 
-        client_kwargs: dict[str, Any] = {"api_key": api_key}
-        if self._timeout > 0:
-            try:
-                sig = inspect.signature(genai.Client)
-                accepts_http_options = "http_options" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-                if accepts_http_options:
-                    timeout_ms = int(self._timeout * 1000)
-                    http_options_cls = getattr(getattr(genai, "types", None), "HttpOptions", None)
-                    if http_options_cls is not None:
-                        client_kwargs["http_options"] = http_options_cls(timeout=timeout_ms)
-                    else:
-                        client_kwargs["http_options"] = {"timeout": timeout_ms}
-            except (TypeError, ValueError):
-                pass
-
-        try:
-            self._client = genai.Client(**client_kwargs)
-        except TypeError:
-            client_kwargs.pop("http_options", None)
-            self._client = genai.Client(**client_kwargs)
+        self._sdk_client: Optional[Any] = (
+            self._build_sdk_client(api_key) if api_key else None
+        )
 
         max_concurrent = getattr(config, "max_concurrent_requests", 4)
         if not isinstance(max_concurrent, int):
@@ -138,6 +136,67 @@ class GeminiClient:
         self._usage_lock = threading.Lock()
         self._stage_usage_by_scope: dict[str, dict[str, StageUsage]] = {}
         self._counters_by_scope: dict[str, dict[str, int]] = {}
+
+    def _build_sdk_client(self, api_key: str) -> Any:
+        """Construct the underlying google.genai.Client with configured timeout."""
+        genai = self._genai
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if self._timeout > 0:
+            try:
+                sig = inspect.signature(genai.Client)
+                accepts_http_options = "http_options" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if accepts_http_options:
+                    timeout_ms = int(self._timeout * 1000)
+                    http_options_cls = getattr(getattr(genai, "types", None), "HttpOptions", None)
+                    if http_options_cls is not None:
+                        client_kwargs["http_options"] = http_options_cls(timeout=timeout_ms)
+                    else:
+                        client_kwargs["http_options"] = {"timeout": timeout_ms}
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            return genai.Client(**client_kwargs)
+        except TypeError:
+            client_kwargs.pop("http_options", None)
+            return genai.Client(**client_kwargs)
+
+    @staticmethod
+    def _resolve_default_gemini_api_key() -> str:
+        """Resolve GEMINI_API_KEY from environment or Settings when Gemini SDK is needed."""
+        key = os.environ.get("GEMINI_API_KEY")
+        if key:
+            return key
+        try:
+            from ae.core.config.settings import Settings
+
+            settings = Settings.load(load_env_file=True)
+            if settings.gemini_api_key:
+                return settings.gemini_api_key.get_secret_value()
+        except Exception:
+            pass
+        raise EnvironmentError(
+            "GEMINI_API_KEY not found. Set environment variable or configure in .env",
+        )
+
+    @property
+    def _client(self) -> Any:
+        """Lazily initialize google.genai.Client only when a Gemini provider call runs."""
+        if self._sdk_client is None:
+            resolved_key = self._api_key
+            if not resolved_key and self._api_key_resolver is not None:
+                resolved_key = self._api_key_resolver()
+            if not resolved_key:
+                resolved_key = self._resolve_default_gemini_api_key()
+            self._api_key = resolved_key
+            self._sdk_client = self._build_sdk_client(resolved_key)
+        return self._sdk_client
+
+    @_client.setter
+    def _client(self, value: Any) -> None:
+        self._sdk_client = value
 
     @property
     def _stage_usage(self) -> dict[str, StageUsage]:
@@ -189,7 +248,24 @@ class GeminiClient:
         cached_tokens: int = 0,
         reasoning_tokens: int = 0,
         doc_id: Optional[str] = None,
+        model: Optional[str] = None,
+        cost_usd: Optional[float] = None,
+        reasoning_included_in_output: bool = False,
+        cost_multiplier: float = 1.0,
     ) -> None:
+        resolved_cost = cost_usd
+        if resolved_cost is None and model:
+            resolved_cost = compute_usage_cost(
+                model,
+                {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": candidates_tokens,
+                    "cached_tokens": cached_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                    "total_tokens": total_tokens,
+                },
+                reasoning_included_in_output=reasoning_included_in_output,
+            )
         scope = doc_id or _CURRENT_DOC_SCOPE.get()
         with self._usage_lock:
             scope_map = self._stage_usage_by_scope.setdefault(scope, {})
@@ -202,6 +278,9 @@ class GeminiClient:
             usage.candidates_tokens += candidates_tokens
             usage.reasoning_tokens += reasoning_tokens
             usage.total_tokens += total_tokens
+            if resolved_cost is not None:
+                scaled_cost = float(resolved_cost) * float(cost_multiplier)
+                usage.cost_usd = round(float(usage.cost_usd) + scaled_cost, 8)
 
     def get_all_stage_usage(self, doc_id: Optional[str] = None) -> dict[str, StageUsage]:
         scope = doc_id or _CURRENT_DOC_SCOPE.get()
@@ -244,10 +323,10 @@ class GeminiClient:
 
     @staticmethod
     def _normalize_contents(contents: list[Any]) -> list[Any]:
-        """Convert Path items to in-memory PIL Images and close file handles."""
+        """Convert image Path items to in-memory PIL Images and close file handles."""
         normalized = []
         for item in contents:
-            if isinstance(item, Path):
+            if isinstance(item, Path) and item.suffix.lower() != ".pdf":
                 with PILImage.open(item) as img:
                     img.load()
                     copied = img.copy()
@@ -308,7 +387,13 @@ class GeminiClient:
             if lvl == "none":
                 kwargs["thinking_config"] = self._genai.types.ThinkingConfig(thinking_budget=0)
             else:
-                kwargs["thinking_config"] = self._genai.types.ThinkingConfig(thinking_level=lvl)
+                try:
+                    resolved_lvl: Any = self._genai.types.ThinkingLevel(lvl)
+                except (AttributeError, ValueError, TypeError):
+                    resolved_lvl = lvl
+                kwargs["thinking_config"] = self._genai.types.ThinkingConfig(
+                    thinking_level=resolved_lvl
+                )
 
         if response_schema is not None:
             kwargs["response_mime_type"] = "application/json"
@@ -393,12 +478,377 @@ class GeminiClient:
                 ),
             )
 
+    @staticmethod
+    def _normalize_provider(provider: Optional[str]) -> str:
+        raw = str(provider or "gemini").strip().lower()
+        if raw in ("api", "openrouter", "openai"):
+            return "openrouter"
+        return "gemini"
+
+    @staticmethod
+    def _extract_first_json(text: str, *, expect_object: bool = False) -> Optional[str]:
+        """Extract first valid JSON object or array from model text (handles fences & prose)."""
+        if not text:
+            return None
+        stripped = text.strip()
+        fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", stripped, re.DOTALL | re.IGNORECASE)
+        candidates = [fence.group(1).strip(), stripped] if fence else [stripped]
+        decoder = json.JSONDecoder()
+
+        for cand in candidates:
+            fallback_array: Optional[str] = None
+            idx = 0
+            n = len(cand)
+            while idx < n:
+                ch = cand[idx]
+                if ch == "{" or (ch == "[" and not expect_object):
+                    try:
+                        val, end_idx = decoder.raw_decode(cand, idx)
+                        snippet = cand[idx:end_idx]
+                        if isinstance(val, dict):
+                            return snippet
+                        if isinstance(val, list):
+                            if any(isinstance(el, dict) for el in val):
+                                return snippet
+                            if fallback_array is None:
+                                fallback_array = snippet
+                    except json.JSONDecodeError:
+                        pass
+                idx += 1
+            if fallback_array is not None:
+                return fallback_array
+        return None
+
+    @staticmethod
+    def _build_openrouter_messages(
+        norm_contents: list[Any],
+        *,
+        system_instruction: Optional[str] = None,
+        media_resolution: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+        if system_instruction and system_instruction.strip():
+            messages.append({"role": "system", "content": system_instruction})
+
+        img_detail: Optional[str] = None
+        if isinstance(media_resolution, str):
+            mr = media_resolution.strip().lower()
+            if mr in ("low", "high"):
+                img_detail = mr
+            elif mr == "medium":
+                img_detail = "auto"
+
+        user_parts: list[dict[str, Any]] = []
+        for item in norm_contents:
+            if isinstance(item, str):
+                user_parts.append({"type": "text", "text": item})
+            elif isinstance(item, PILImage.Image):
+                buf = io.BytesIO()
+                img_to_save = item.convert("RGB") if item.mode not in ("RGB", "RGBA", "L") else item
+                img_to_save.save(buf, format="PNG")
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                img_url: dict[str, Any] = {"url": f"data:image/png;base64,{b64}"}
+                if img_detail:
+                    img_url["detail"] = img_detail
+                user_parts.append({"type": "image_url", "image_url": img_url})
+            elif isinstance(item, Path) and item.suffix.lower() == ".pdf":
+                b64 = base64.b64encode(item.read_bytes()).decode("ascii")
+                user_parts.append(
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": item.name or "document.pdf",
+                            "file_data": f"data:application/pdf;base64,{b64}",
+                        },
+                    }
+                )
+            elif getattr(getattr(item, "inline_data", None), "data", None) is not None:
+                inline = item.inline_data
+                mime_type = str(getattr(inline, "mime_type", "") or "").strip().lower()
+                raw_data = inline.data
+                if not isinstance(raw_data, (bytes, bytearray)):
+                    raise ValueError(
+                        "Unsupported inline Part payload type for OpenRouter routing: "
+                        f"{type(raw_data).__name__}"
+                    )
+                b64 = base64.b64encode(bytes(raw_data)).decode("ascii")
+                if mime_type.startswith("image/"):
+                    img_url = {"url": f"data:{mime_type};base64,{b64}"}
+                    if img_detail:
+                        img_url["detail"] = img_detail
+                    user_parts.append({"type": "image_url", "image_url": img_url})
+                elif mime_type == "application/pdf":
+                    user_parts.append(
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "document.pdf",
+                                "file_data": f"data:application/pdf;base64,{b64}",
+                            },
+                        }
+                    )
+                else:
+                    raise ValueError(
+                        f"Unsupported inline Part mime_type '{mime_type}' for OpenRouter stage "
+                        "routing."
+                    )
+            elif getattr(item, "uri", None) is not None and getattr(item, "name", None) is not None:
+                raise ValueError(
+                    "OpenRouter stage routing requires inline PDF bytes rather than Gemini Files "
+                    "API handles."
+                )
+            else:
+                raise ValueError(
+                    "Unsupported content type for OpenRouter multimodal stage routing: "
+                    f"{type(item).__name__}"
+                )
+        messages.append({"role": "user", "content": user_parts})
+        return messages
+
+    def _resolve_openrouter_credentials(self, model_name: str) -> tuple[str, str]:
+        """Resolve API key and base URL for OpenRouter/OpenAI-compatible stage routing."""
+        from ae.core.config.llm_settings import resolve_env_api_key
+
+        base_url = (
+            getattr(self._config, "openrouter_base_url", None)
+            or os.getenv("OPENROUTER_BASE_URL")
+            or "https://openrouter.ai/api/v1"
+        ).rstrip("/")
+
+        api_key = getattr(self._config, "openrouter_api_key", None) or resolve_env_api_key(
+            "api", model=model_name, base_url=base_url
+        )
+        if not api_key:
+            try:
+                from ae.core.config.settings import Settings
+
+                settings = Settings.load(load_env_file=True)
+                base_url = (
+                    getattr(self._config, "openrouter_base_url", None)
+                    or os.getenv("OPENROUTER_BASE_URL")
+                    or base_url
+                ).rstrip("/")
+                or_key = (
+                    settings.openrouter_api_key.get_secret_value()
+                    if settings.openrouter_api_key
+                    else None
+                )
+                gem_key = (
+                    settings.gemini_api_key.get_secret_value()
+                    if settings.gemini_api_key
+                    else None
+                )
+                api_key = resolve_env_api_key(
+                    "api",
+                    model=model_name,
+                    base_url=base_url,
+                    fallback_openrouter_key=or_key,
+                    fallback_gemini_key=gem_key,
+                )
+                if not api_key and "api.openai.com" in base_url.lower() and settings.openai_api_key:
+                    api_key = settings.openai_api_key.get_secret_value()
+                if (
+                    not api_key
+                    and "api.anthropic.com" in base_url.lower()
+                    and settings.anthropic_api_key
+                ):
+                    api_key = settings.anthropic_api_key.get_secret_value()
+            except Exception:
+                pass
+
+        if not api_key:
+            raise ValueError(
+                "OPENROUTER_API_KEY or OPENAI_API_KEY is required when stage provider is "
+                "'api'/'openrouter'."
+            )
+        return api_key, base_url
+
+    def _call_openrouter_chat(
+        self,
+        *,
+        model_name: str,
+        norm_contents: list[Any],
+        stage_name: str,
+        system_instruction: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        media_resolution: Optional[str] = None,
+        thinking_level: Optional[str] = None,
+        thinking_budget: Optional[int] = None,
+        response_schema: Optional[type[BaseModel]] = None,
+    ) -> str:
+        api_key, base_url = self._resolve_openrouter_credentials(model_name)
+        url = f"{base_url}/chat/completions"
+
+        messages = self._build_openrouter_messages(
+            norm_contents,
+            system_instruction=system_instruction,
+            media_resolution=media_resolution,
+        )
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature if temperature is not None else self._default_temperature,
+            "max_tokens": max_output_tokens or self._default_max_output_tokens,
+        }
+        if thinking_budget is not None:
+            payload["reasoning"] = (
+                {"enabled": False}
+                if thinking_budget == 0
+                else {"max_tokens": thinking_budget}
+            )
+        elif thinking_level is not None:
+            lvl = str(thinking_level).strip().lower()
+            if lvl == "none":
+                payload["reasoning"] = {"enabled": False}
+            elif lvl in ("minimal", "low", "medium", "high"):
+                payload["reasoning"] = {"effort": lvl}
+
+        if response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": response_schema.__name__,
+                    "schema": response_schema.model_json_schema(),
+                },
+            }
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        last_exc: Optional[Exception] = None
+        response_json: Optional[dict[str, Any]] = None
+        total_attempts = max(1, self._max_retries)
+        for attempt in range(1, total_attempts + 1):
+            try:
+                with self._semaphore:
+                    resp = httpx.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=float(self._timeout),
+                    )
+                    if resp.status_code == 400 and (
+                        ("response_format" in payload and response_schema is not None)
+                        or "reasoning" in payload
+                    ):
+                        # Fallback cleanly if an OpenRouter upstream rejects strict json_schema or
+                        # reasoning
+                        payload_no_fmt = dict(payload)
+                        payload_no_fmt.pop("response_format", None)
+                        payload_no_fmt.pop("reasoning", None)
+                        resp = httpx.post(
+                            url,
+                            json=payload_no_fmt,
+                            headers=headers,
+                            timeout=float(self._timeout),
+                        )
+                if resp.status_code in (408, 429, 500, 502, 503, 504):
+                    raise httpx.HTTPStatusError(
+                        f"OpenRouter HTTP {resp.status_code}: {resp.text[:300]}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                if 400 <= resp.status_code < 500:
+                    resp.raise_for_status()
+                resp.raise_for_status()
+                response_json = resp.json()
+                break
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else None
+                if (
+                    status_code is not None
+                    and 400 <= status_code < 500
+                    and status_code not in (408, 429)
+                ):
+                    raise
+                last_exc = exc
+                logger.warning(
+                    f"OpenRouter ingestion call failed (attempt {attempt}/{total_attempts}): {exc}"
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    f"OpenRouter ingestion call failed (attempt {attempt}/{total_attempts}): {exc}"
+                )
+            if attempt < total_attempts:
+                base_delay = self._retry_delay * (2 ** (attempt - 1))
+                jitter = random.uniform(0.5, 2.0)
+                delay = min(60.0, base_delay + jitter)
+                time.sleep(delay)
+
+        if response_json is None:
+            raise RuntimeError(
+                f"OpenRouter ingestion call failed after {total_attempts} attempts: {last_exc}"
+            ) from last_exc
+
+        usage = response_json.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        comp_details = usage.get("completion_tokens_details") or {}
+        cached_tokens = int(prompt_details.get("cached_tokens") or 0)
+        reasoning_tokens = int(comp_details.get("reasoning_tokens") or 0)
+        raw_cost = usage.get("cost")
+        provider_cost = (
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float))
+            and not isinstance(raw_cost, bool)
+            and math.isfinite(float(raw_cost))
+            and float(raw_cost) >= 0
+            else None
+        )
+        self.record_usage(
+            stage_name,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+            model=model_name,
+            cost_usd=provider_cost,
+            reasoning_included_in_output=True,
+        )
+
+        choices = response_json.get("choices") or []
+        if not choices:
+            raise GeminiEmptyResponseError(
+                stage=stage_name,
+                details=f"OpenRouter returned empty choices in stage '{stage_name}'.",
+            )
+        choice0 = choices[0]
+        finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+        if finish_reason == "length":
+            raise GeminiMaxTokensError(
+                stage=stage_name,
+                details=(
+                    "OpenRouter generation truncated due to finish_reason='length' in stage '"
+                    f"{stage_name}'."
+                ),
+            )
+        if finish_reason in ("content_filter", "safety"):
+            raise GeminiSafetyError(
+                stage=stage_name,
+                finish_reason=finish_reason,
+            )
+
+        msg = choice0.get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text") or "") for part in content if isinstance(part, dict)
+            )
+        return str(content or "")
+
     def generate_text(
         self,
         contents: list[Any],
         *,
         stage_name: str = "text",
         model: Optional[str] = None,
+        provider: Optional[str] = None,
         system_instruction: Optional[str] = None,
         max_output_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
@@ -410,6 +860,24 @@ class GeminiClient:
         """Generate plain-text response with retry logic and rate limiting."""
         model_name = model or self._default_model
         norm_contents = self._normalize_contents(contents)
+        if self._normalize_provider(provider) == "openrouter":
+            text = self._call_openrouter_chat(
+                model_name=model_name,
+                norm_contents=norm_contents,
+                stage_name=stage_name,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                media_resolution=media_resolution,
+                thinking_level=thinking_level,
+                thinking_budget=thinking_budget,
+            )
+            if not allow_empty and not text.strip():
+                raise GeminiEmptyResponseError(
+                    stage=stage_name,
+                    details=f"OpenRouter returned empty text in stage '{stage_name}'.",
+                )
+            return text
         config = self._build_config(
             system_instruction=system_instruction,
             temperature=temperature,
@@ -419,10 +887,9 @@ class GeminiClient:
             thinking_budget=thinking_budget,
         )
 
-        with self._semaphore:
-            response = self._call_with_retry(model_name, norm_contents, config)
+        response = self._call_with_retry(model_name, norm_contents, config)
 
-        self._record_response_usage(stage_name, response)
+        self._record_response_usage(stage_name, response, model=model_name)
         self._validate_response(response, stage_name=stage_name, allow_empty=allow_empty)
 
         text = response.text
@@ -440,6 +907,7 @@ class GeminiClient:
         *,
         stage_name: str = "structured",
         model: Optional[str] = None,
+        provider: Optional[str] = None,
         system_instruction: Optional[str] = None,
         max_output_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
@@ -450,6 +918,29 @@ class GeminiClient:
         """Generate structured Pydantic response with retry logic."""
         model_name = model or self._default_model
         norm_contents = self._normalize_contents(contents)
+        if self._normalize_provider(provider) == "openrouter":
+            raw_text = self._call_openrouter_chat(
+                model_name=model_name,
+                norm_contents=norm_contents,
+                stage_name=stage_name,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                media_resolution=media_resolution,
+                thinking_level=thinking_level,
+                thinking_budget=thinking_budget,
+                response_schema=response_schema,
+            )
+            if not raw_text.strip():
+                raise GeminiEmptyResponseError(
+                    stage=stage_name,
+                    details=(
+                        f"OpenRouter returned empty text for schema {response_schema.__name__} "
+                        f"in stage '{stage_name}'."
+                    ),
+                )
+            json_text = self._extract_first_json(raw_text, expect_object=True) or raw_text
+            return response_schema.model_validate_json(json_text)
         config = self._build_config(
             system_instruction=system_instruction,
             temperature=temperature,
@@ -460,10 +951,9 @@ class GeminiClient:
             response_schema=response_schema,
         )
 
-        with self._semaphore:
-            response = self._call_with_retry(model_name, norm_contents, config)
+        response = self._call_with_retry(model_name, norm_contents, config)
 
-        self._record_response_usage(stage_name, response)
+        self._record_response_usage(stage_name, response, model=model_name)
         self._validate_response(response, stage_name=stage_name)
 
         parsed = getattr(response, "parsed", None)
@@ -487,20 +977,23 @@ class GeminiClient:
     # ------------------------------------------------------------------
 
     def _call_with_retry(self, model: str, contents: list, config: Any) -> Any:
+        sdk_client = self._client
         last_exc: Exception | None = None
-        for attempt in range(1, self._max_retries + 1):
+        total_attempts = max(1, self._max_retries)
+        for attempt in range(1, total_attempts + 1):
             try:
-                return self._client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=config,
-                )
+                with self._semaphore:
+                    return sdk_client.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=config,
+                    )
             except Exception as exc:
                 last_exc = exc
                 logger.warning(
-                    f"Gemini API call failed (attempt {attempt}/{self._max_retries}): {exc}",
+                    f"Gemini API call failed (attempt {attempt}/{total_attempts}): {exc}",
                 )
-                if attempt < self._max_retries:
+                if attempt < total_attempts:
                     base_delay = self._retry_delay * (2 ** (attempt - 1))
                     jitter = random.uniform(0.5, 2.0)
                     delay = min(60.0, base_delay + jitter)
@@ -513,13 +1006,20 @@ class GeminiClient:
                     time.sleep(delay)
 
         raise RuntimeError(
-            f"Gemini API call failed after {self._max_retries} attempts: {last_exc}",
+            f"Gemini API call failed after {total_attempts} attempts: {last_exc}",
         ) from last_exc
 
     def _record_response_usage(
-        self, stage: str, response: Any, *, doc_id: Optional[str] = None
+        self,
+        stage: str,
+        response: Any,
+        *,
+        doc_id: Optional[str] = None,
+        model: Optional[str] = None,
+        cost_multiplier: float = 1.0,
     ) -> None:
         usage = getattr(response, "usage_metadata", None)
+        eff_model = model or self._default_model
         if usage is not None:
             prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
             cached_tokens = getattr(usage, "cached_content_token_count", 0) or 0
@@ -536,9 +1036,20 @@ class GeminiClient:
                 cached_tokens=cached_tokens,
                 reasoning_tokens=reasoning_tokens,
                 doc_id=doc_id,
+                model=eff_model,
+                reasoning_included_in_output=False,
+                cost_multiplier=cost_multiplier,
             )
         else:
-            self.record_usage(stage, 0, 0, 0, doc_id=doc_id)
+            self.record_usage(
+                stage,
+                0,
+                0,
+                0,
+                doc_id=doc_id,
+                model=eff_model,
+                cost_multiplier=cost_multiplier,
+            )
 
     # ------------------------------------------------------------------
     # Gemini Batch API support
@@ -565,41 +1076,106 @@ class GeminiClient:
     ) -> dict[str, BatchItemResult]:
         """Execute heterogeneous requests via Gemini Batch API (50% discount tier).
 
-        Automatically chunks requests so each inline Batch API submission stays below
-        ``INLINE_BATCH_MAX_BYTES``. Falls back per-item error reporting if any item fails.
+        Routes non-Gemini specs (e.g. OpenRouter ``provider="api"``) to sync execution,
+        groups Gemini specs by ``model``, and chunks each model group below
+        ``INLINE_BATCH_MAX_BYTES``.
         """
         results: dict[str, BatchItemResult] = {}
         if not specs:
             return results
 
+        openrouter_specs: list[BatchRequestSpec] = []
+        gemini_specs: list[BatchRequestSpec] = []
+        for spec in specs:
+            if self._normalize_provider(getattr(spec, "provider", None)) == "openrouter":
+                openrouter_specs.append(spec)
+            else:
+                gemini_specs.append(spec)
+
+        for spec in openrouter_specs:
+            scope_cm = (
+                self.doc_scope(spec.doc_scope)
+                if spec.doc_scope
+                else contextlib.nullcontext()
+            )
+            with scope_cm:
+                try:
+                    if spec.response_schema is not None:
+                        parsed = self.generate_structured(
+                            spec.contents,
+                            spec.response_schema,
+                            stage_name=spec.stage_name,
+                            model=spec.model,
+                            provider=spec.provider,
+                            system_instruction=spec.system_instruction,
+                            max_output_tokens=spec.max_output_tokens,
+                            temperature=spec.temperature,
+                            media_resolution=spec.media_resolution,
+                            thinking_level=spec.thinking_level,
+                            thinking_budget=spec.thinking_budget,
+                        )
+                        results[spec.key] = BatchItemResult(
+                            key=spec.key,
+                            text=parsed.model_dump_json(),
+                            parsed=parsed,
+                        )
+                    else:
+                        text = self.generate_text(
+                            spec.contents,
+                            stage_name=spec.stage_name,
+                            model=spec.model,
+                            provider=spec.provider,
+                            system_instruction=spec.system_instruction,
+                            max_output_tokens=spec.max_output_tokens,
+                            temperature=spec.temperature,
+                            media_resolution=spec.media_resolution,
+                            thinking_level=spec.thinking_level,
+                            thinking_budget=spec.thinking_budget,
+                        )
+                        results[spec.key] = BatchItemResult(key=spec.key, text=text)
+                except Exception as exc:
+                    results[spec.key] = BatchItemResult(
+                        key=spec.key,
+                        error=str(exc),
+                        error_type=type(exc).__name__,
+                    )
+
+        if not gemini_specs:
+            return results
+
         types = self._genai.types
 
-        # Partition specs into payload-bounded inline chunks
-        chunks: list[list[BatchRequestSpec]] = []
-        current_chunk: list[BatchRequestSpec] = []
-        current_bytes = 0
+        # Group specs by model, then partition each group into payload-bounded inline chunks
+        specs_by_model: dict[str, list[BatchRequestSpec]] = {}
+        for spec in gemini_specs:
+            eff_model = spec.model or self._default_model
+            specs_by_model.setdefault(eff_model, []).append(spec)
 
-        for spec in specs:
-            est_bytes = 0
-            for item in spec.contents:
-                if isinstance(item, Path) and item.exists():
-                    est_bytes += item.stat().st_size
-                elif isinstance(item, str):
-                    est_bytes += len(item.encode("utf-8"))
-                elif hasattr(item, "inline_data") and getattr(item.inline_data, "data", None):
-                    est_bytes += len(item.inline_data.data)
-                else:
-                    est_bytes += 4096
-            # Base64 expansion (~1.34x) + JSON overhead
-            est_wire = int(est_bytes * 1.4) + 2048
-            if current_chunk and current_bytes + est_wire > INLINE_BATCH_MAX_BYTES:
+        chunks: list[list[BatchRequestSpec]] = []
+        for model_specs in specs_by_model.values():
+            current_chunk: list[BatchRequestSpec] = []
+            current_bytes = 0
+            for spec in model_specs:
+                est_bytes = 0
+                for item in spec.contents:
+                    if isinstance(item, Path) and item.exists():
+                        est_bytes += item.stat().st_size
+                    elif isinstance(item, str):
+                        est_bytes += len(item.encode("utf-8"))
+                    elif hasattr(item, "inline_data") and getattr(item.inline_data, "data", None):
+                        est_bytes += len(item.inline_data.data)
+                    else:
+                        est_bytes += 4096
+                # Base64 expansion (~1.34x) + JSON overhead
+                est_wire = int(est_bytes * 1.4) + 2048
+                if current_chunk and current_bytes + est_wire > INLINE_BATCH_MAX_BYTES:
+                    chunks.append(current_chunk)
+                    current_chunk = []
+                    current_bytes = 0
+                current_chunk.append(spec)
+                current_bytes += est_wire
+            if current_chunk:
                 chunks.append(current_chunk)
-                current_chunk = []
-                current_bytes = 0
-            current_chunk.append(spec)
-            current_bytes += est_wire
-        if current_chunk:
-            chunks.append(current_chunk)
 
         terminal_states = {
             "JOB_STATE_SUCCEEDED",
@@ -652,7 +1228,8 @@ class GeminiClient:
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Batch job {getattr(job, 'name', display_name)} timed out after {timeout_s}s"
+                        f"Batch job {getattr(job, 'name', display_name)} timed out after "
+                        f"{timeout_s}s"
                     )
                 time.sleep(poll_interval)
                 job = self._client.batches.get(name=job.name)
@@ -660,15 +1237,41 @@ class GeminiClient:
             dest = getattr(job, "dest", None)
             inlined_responses = getattr(dest, "inlined_responses", None) or []
 
-            # Also support JSONL file destination if SDK returns file_name instead of inlined_responses
-            if not inlined_responses and getattr(dest, "file_name", None):
-                raw_bytes = self._client.files.download(file=dest.file_name)
-                lines = raw_bytes.decode("utf-8").splitlines()
+            dest_file_name = getattr(dest, "file_name", None)
+            # Also support JSONL file destination if SDK returns file_name instead of
+            # inlined_responses
+            if not inlined_responses and dest_file_name:
+                raw_bytes = self._client.files.download(file=dest_file_name)
+                parsed_rows = [
+                    json.loads(line)
+                    for line in raw_bytes.decode("utf-8").splitlines()
+                    if line.strip()
+                ]
+                rows_by_key: dict[str, dict[str, Any]] = {}
+                for row in parsed_rows:
+                    row_key = row.get("key")
+                    if not row_key and isinstance(row.get("metadata"), dict):
+                        row_key = row["metadata"].get("key")
+                    if row_key is not None:
+                        rows_by_key[str(row_key)] = row
+
                 for idx, spec in enumerate(chunk_specs):
-                    if idx >= len(lines):
-                        results[spec.key] = BatchItemResult(key=spec.key, error="Missing batch output line")
-                        continue
-                    row = json.loads(lines[idx])
+                    if rows_by_key:
+                        row = rows_by_key.get(spec.key)
+                        if row is None:
+                            results[spec.key] = BatchItemResult(
+                                key=spec.key,
+                                error=f"Missing batch output for key '{spec.key}'",
+                            )
+                            continue
+                    else:
+                        if idx >= len(parsed_rows):
+                            results[spec.key] = BatchItemResult(
+                                key=spec.key, error="Missing batch output line"
+                            )
+                            continue
+                        row = parsed_rows[idx]
+
                     resp_dict = row.get("response")
                     if not resp_dict:
                         results[spec.key] = BatchItemResult(
@@ -676,16 +1279,32 @@ class GeminiClient:
                         )
                         continue
                     resp_obj = types.GenerateContentResponse.model_validate(resp_dict)
-                    self._record_response_usage(spec.stage_name, resp_obj, doc_id=spec.doc_scope)
+                    self._record_response_usage(
+                        spec.stage_name,
+                        resp_obj,
+                        doc_id=spec.doc_scope,
+                        model=spec.model or model_name,
+                        cost_multiplier=0.5,
+                    )
                     try:
                         self._validate_response(resp_obj, stage_name=spec.stage_name)
                         text = resp_obj.text or ""
-                        parsed = (
+                        parsed_obj: Optional[BaseModel] = (
                             spec.response_schema.model_validate_json(text)
                             if spec.response_schema is not None and text.strip()
                             else None
                         )
-                        results[spec.key] = BatchItemResult(key=spec.key, text=text, parsed=parsed)
+                        if spec.response_schema is not None and parsed_obj is None:
+                            raise GeminiEmptyResponseError(
+                                stage=spec.stage_name,
+                                details=(
+                                    f"Batch item '{spec.key}' returned empty text for schema "
+                                    f"{spec.response_schema.__name__}."
+                                ),
+                            )
+                        results[spec.key] = BatchItemResult(
+                            key=spec.key, text=text, parsed=parsed_obj
+                        )
                     except Exception as exc:
                         results[spec.key] = BatchItemResult(
                             key=spec.key,
@@ -705,14 +1324,28 @@ class GeminiClient:
                     results[spec.key] = BatchItemResult(key=spec.key, error=str(ir.error))
                     continue
                 resp = getattr(ir, "response", None)
-                self._record_response_usage(spec.stage_name, resp, doc_id=spec.doc_scope)
+                self._record_response_usage(
+                    spec.stage_name,
+                    resp,
+                    doc_id=spec.doc_scope,
+                    model=spec.model or model_name,
+                    cost_multiplier=0.5,
+                )
                 try:
                     self._validate_response(resp, stage_name=spec.stage_name)
                     text = getattr(resp, "text", None) or ""
-                    parsed = getattr(resp, "parsed", None)
-                    if parsed is None and spec.response_schema is not None and text.strip():
-                        parsed = spec.response_schema.model_validate_json(text)
-                    results[spec.key] = BatchItemResult(key=spec.key, text=text, parsed=parsed)
+                    parsed_item: Optional[BaseModel] = getattr(resp, "parsed", None)
+                    if parsed_item is None and spec.response_schema is not None and text.strip():
+                        parsed_item = spec.response_schema.model_validate_json(text)
+                    if spec.response_schema is not None and parsed_item is None:
+                        raise GeminiEmptyResponseError(
+                            stage=spec.stage_name,
+                            details=(
+                                f"Batch item '{spec.key}' returned empty text for schema "
+                                f"{spec.response_schema.__name__}."
+                            ),
+                        )
+                    results[spec.key] = BatchItemResult(key=spec.key, text=text, parsed=parsed_item)
                 except Exception as exc:
                     results[spec.key] = BatchItemResult(
                         key=spec.key,

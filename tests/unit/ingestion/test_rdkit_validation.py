@@ -327,7 +327,8 @@ def test_opsin_absent_parity(no_opsin):
         entities=entities2, crop_paths=[], client=client2, config=_default_config(),
         max_attempts=1, context=CTX_37,
     )
-    # Without OPSIN, isomer is not flagged; matching ESI-MS formula in CTX_37 still verifies formula-level
+    # Without OPSIN, isomer is not flagged; matching ESI-MS formula in CTX_37 still verifies
+    # formula-level
     assert updated2[0].provenance_status == "verified_exact"
     assert client2.generate_structured.call_count == 0
 
@@ -564,7 +565,10 @@ def test_unchanged_entities_not_reverified_by_full_oracle(primed_opsin, monkeypa
         corrections=[SmilesCorrectionItem(label="15", corrected_smiles=PARA_15)],
     )
     validate_and_correct_entities(
-        entities=[ChemicalEntity(label="15", smiles=BAD_15), ChemicalEntity(label="2", smiles="CCO")],
+        entities=[
+            ChemicalEntity(label="15", smiles=BAD_15),
+            ChemicalEntity(label="2", smiles="CCO"),
+        ],
         crop_paths=[],
         client=client,
         config=_default_config(),

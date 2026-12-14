@@ -117,27 +117,29 @@ def get_required_pages(
                 if isinstance(p, int) and p >= 1 and (total_pages is None or p <= total_pages):
                     pages.add(p)
     else:
-        for p in source:
-            if hasattr(p, "page") and p.page and p.page >= 1:
-                if total_pages is None or p.page <= total_pages:
-                    pages.add(p.page)
-                pid = getattr(p, "id", "") or ""
+        for item in source:
+            if hasattr(item, "page") and item.page and item.page >= 1:
+                if total_pages is None or item.page <= total_pages:
+                    pages.add(item.page)
+                pid = getattr(item, "id", "") or ""
                 pid_lower = pid.lower()
                 if pid_lower.startswith("unlabeled"):
-                    if p.page > 1 and (total_pages is None or p.page - 1 <= total_pages):
-                        pages.add(p.page - 1)
-                    if total_pages is None or p.page + 1 <= total_pages:
-                        pages.add(p.page + 1)
-                elif (_DUP_ID_RE.search(pid) or _CONT_ID_RE.search(pid)) and p.page > 1:
-                    if total_pages is None or p.page - 1 <= total_pages:
-                        pages.add(p.page - 1)
+                    if item.page > 1 and (total_pages is None or item.page - 1 <= total_pages):
+                        pages.add(item.page - 1)
+                    if total_pages is None or item.page + 1 <= total_pages:
+                        pages.add(item.page + 1)
+                elif (_DUP_ID_RE.search(pid) or _CONT_ID_RE.search(pid)) and item.page > 1:
+                    if total_pages is None or item.page - 1 <= total_pages:
+                        pages.add(item.page - 1)
     return pages
 
 
 def _get_render_page_max_size(config: Any) -> int:
     """Resolve Stage 2 page preview max dimension (px) from config."""
     try:
-        stages = getattr(config, "stages", None) or getattr(getattr(config, "gemini", None), "stages", None)
+        stages = getattr(config, "stages", None) or getattr(
+            getattr(config, "gemini", None), "stages", None
+        )
         classify_stage = getattr(stages, "classify", None)
         if classify_stage is not None:
             val = getattr(classify_stage, "render_page_max_size", None)
@@ -180,9 +182,16 @@ def run_render_pages_with_visuals(
             rect = page.rect
             w = rect.width
             h = rect.height
+            max_dim = max(w, h)
+            if w <= 0 or h <= 0 or max_dim <= 0:
+                logger.warning(
+                    f"Stage 02 [manifest_visuals]: Skipping degenerate {w}x{h} page {p_num} in "
+                    f"{pdf_path.name}."
+                )
+                continue
 
             # Scale to fit within max_size x max_size box preserving aspect ratio
-            scale = min(1.0, max_size / max(w, h))
+            scale = min(1.0, max_size / max_dim)
             mat = fitz.Matrix(scale, scale)
             pix = page.get_pixmap(matrix=mat, alpha=False)
 
@@ -309,7 +318,9 @@ def reconcile_manifest(
             logger.warning(
                 f"Fuzzy-matched visual ID '{v.id}' to expected placeholder '{resolved_id}'.",
             )
-            v = v.model_copy(update={"id": resolved_id})
+            norm_v = v.model_copy(update={"id": resolved_id})
+        else:
+            norm_v = v
 
         exp_page = ph_page_map.get(resolved_id)
         cleaned_pages = _clean_visual_pages(
@@ -321,12 +332,17 @@ def reconcile_manifest(
         cleaned_merged: list[str] = []
         for raw_m in getattr(v, "merged_from", None) or []:
             resolved_m = _resolve_expected_id(raw_m)
-            if resolved_m is not None and resolved_m != resolved_id and resolved_m not in cleaned_merged:
+            if (
+                resolved_m is not None
+                and resolved_m != resolved_id
+                and resolved_m not in cleaned_merged
+            ):
                 cleaned_merged.append(resolved_m)
 
         if resolved_id in valid_by_id:
             logger.warning(
-                f"Model returned duplicate visual ID '{resolved_id}'. Merging pages into first entry.",
+                f"Model returned duplicate visual ID '{resolved_id}'. Merging pages into first "
+                "entry.",
             )
             existing = valid_by_id[resolved_id]
             existing.pages = _clean_visual_pages(
@@ -341,14 +357,16 @@ def reconcile_manifest(
             existing.merged_from = merged_combined
             continue
 
-        v = v.model_copy(update={"pages": cleaned_pages, "merged_from": cleaned_merged})
-        valid_visuals.append(v)
-        valid_by_id[resolved_id] = v
+        norm_v = norm_v.model_copy(update={"pages": cleaned_pages, "merged_from": cleaned_merged})
+        valid_visuals.append(norm_v)
+        valid_by_id[resolved_id] = norm_v
         seen_ids.add(resolved_id)
 
     all_merged_ids: set[str] = set()
     for v in valid_visuals:
-        v.merged_from = [m for m in v.merged_from if m not in seen_ids]
+        v.merged_from = [
+            m for m in v.merged_from if m not in seen_ids and m not in all_merged_ids
+        ]
         merged_pages = [ph_page_map[m] for m in v.merged_from if m in ph_page_map]
         if merged_pages:
             v.pages = _clean_visual_pages(
@@ -431,7 +449,10 @@ def validate_and_retry_manifest(
     initial_max_tokens_exc: Optional[GeminiMaxTokensError] = None,
     visual_domain_profile: Any = None,
 ) -> Manifest:
-    """Reconcile manifest and retry once at temperature >= 0.5 if Stage 2 silent/truncation error occurs."""
+    (
+        "Reconcile manifest and retry once at temperature >= 0.5 if Stage 2 silent/"
+        "truncation error occurs."
+    )
     manifest: Optional[Manifest] = None
     if initial_max_tokens_exc is not None:
         err_reason: Optional[str] = f"max_tokens_truncation: {initial_max_tokens_exc}"
@@ -445,6 +466,12 @@ def validate_and_retry_manifest(
             return manifest
 
     stage_cfg = cfg.gemini.get_stage_config("classify")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     base_temp = getattr(stage_cfg, "temperature", None)
     retry_temp = max(float(base_temp), 0.5) if isinstance(base_temp, (int, float)) else 0.5
     logger.warning(
@@ -473,6 +500,7 @@ def validate_and_retry_manifest(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
         )
     except GeminiMaxTokensError:
         if initial_max_tokens_exc is not None:
@@ -543,7 +571,9 @@ def run_manifest_visuals(
         artifacts.invalidate_from_stage("manifest_visuals")
 
     if artifacts.has_manifest_artifact():
-        logger.info(f"Stage 02 [manifest_visuals]: Reusing cached manifest for '{artifacts.doc_name}'")
+        logger.info(
+            f"Stage 02 [manifest_visuals]: Reusing cached manifest for '{artifacts.doc_name}'"
+        )
         raw = artifacts.load_json(artifacts.manifest_json_path)
         return Manifest.model_validate(raw)
 
@@ -558,6 +588,12 @@ def run_manifest_visuals(
         f"Stage 02 [manifest_visuals]: Classifying {len(placeholders)} placeholders via Gemini…",
     )
     stage_cfg = cfg.gemini.get_stage_config("classify")
+    stage_prov = getattr(stage_cfg, "provider", "gemini")
+    prov_kw = (
+        {"provider": stage_prov}
+        if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
+        else {}
+    )
     static_sys_prompt, user_tpl = _split_manifest_prompt_template(
         cfg,
         visual_domain_profile=visual_domain_profile,
@@ -580,6 +616,7 @@ def run_manifest_visuals(
             media_resolution=stage_cfg.media_resolution,
             thinking_level=stage_cfg.thinking_level,
             thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
         )
     except GeminiMaxTokensError as exc:
         if not _is_silent_error_guard_enabled(cfg):
@@ -650,6 +687,7 @@ def build_manifest_visuals_batch_spec(
         contents=contents,
         stage_name="classify",
         model=stage_cfg.model,
+        provider=getattr(stage_cfg, "provider", None),
         system_instruction=static_sys_prompt,
         max_output_tokens=stage_cfg.max_output_tokens,
         temperature=stage_cfg.temperature,

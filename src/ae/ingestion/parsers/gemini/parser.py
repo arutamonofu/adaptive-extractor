@@ -75,7 +75,7 @@ class GeminiParser(BaseParser):
         self.visual_domain_profile = resolve_ingestion_profile(
             config, visual_domain_profile
         )
-        self._api_key = self._resolve_api_key()
+        self._api_key: Optional[str] = None
         self._client: Optional[GeminiClient] = None
         logger.info("Initialised GeminiParser (Ingestion v2).")
 
@@ -83,7 +83,11 @@ class GeminiParser(BaseParser):
     def client(self) -> GeminiClient:
         """Lazy initialization of GeminiClient."""
         if self._client is None:
-            self._client = GeminiClient(self._gemini_cfg, self._api_key)
+            self._client = GeminiClient(
+                self._gemini_cfg,
+                self._api_key,
+                api_key_resolver=self._resolve_api_key,
+            )
         return self._client
 
     # ------------------------------------------------------------------
@@ -112,6 +116,10 @@ class GeminiParser(BaseParser):
             "GEMINI_API_KEY not found. Set environment variable or configure in .env",
         )
 
+    def _parse_visuals_subdir(self) -> str:
+        subdir = getattr(getattr(self.cfg, "execution", None), "parse_visuals_subdir", None)
+        return str(subdir).strip() if subdir else "04_parse_visuals"
+
     # ------------------------------------------------------------------
     # Parse entrypoint
     # ------------------------------------------------------------------
@@ -123,7 +131,11 @@ class GeminiParser(BaseParser):
             raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
         doc_name = pdf_path.stem
-        artifacts = ArtifactManager(doc_name, base_dir=self.cfg.ingestion_dir)
+        artifacts = ArtifactManager(
+            doc_name,
+            base_dir=self.cfg.ingestion_dir,
+            parse_visuals_subdir=self._parse_visuals_subdir(),
+        )
 
         # Handle stage invalidation
         from_stage = getattr(self.cfg, "from_stage", None)
@@ -150,9 +162,18 @@ class GeminiParser(BaseParser):
                 artifacts,
                 self.cfg,
                 pdf_path=pdf_path,
+                raise_on_unresolved_visual_errors=True,
             )
 
-            # Stage 2: manifest_visuals (renders page previews and builds visual manifest)
+            # Stage 2: manifest_visuals (invalidate before rendering pages if fingerprint changed)
+            fp_s2 = build_stage_fingerprint(
+                "manifest_visuals",
+                self.cfg,
+                visual_domain_profile=self.visual_domain_profile,
+            )
+            if not artifacts.has_valid_stage_meta("manifest_visuals", fp_s2):
+                artifacts.invalidate_from_stage("manifest_visuals")
+
             run_render_pages_with_visuals(
                 pdf_path,
                 placeholders,
@@ -200,19 +221,28 @@ class GeminiParser(BaseParser):
         overwrite = getattr(self.cfg, "overwrite", False)
         use_guard = _is_silent_error_guard_enabled(self.cfg)
         stage1_cfg = self.cfg.gemini.get_stage_config("parse_text")
+        stage1_provider = GeminiClient._normalize_provider(getattr(stage1_cfg, "provider", None))
+        stage2_cfg = self.cfg.gemini.get_stage_config("classify")
+        stage2_provider = GeminiClient._normalize_provider(getattr(stage2_cfg, "provider", None))
         static_sys_prompt = _read_prompt_template()
 
         doc_states: dict[Path, dict] = {}
         all_chunk_specs: list[BatchRequestSpec] = []
         tmp_dirs: list[Path] = []
+        unresolved_docs: list[str] = []
 
         try:
-            # 1. Stage invalidation + prepare Stage 1 batch specs
+            # 1. Stage invalidation + prepare Stage 1 batch specs (or run sync/pool for non-Gemini
+            # providers)
             for pdf_path in resolved_paths:
                 if not pdf_path.exists():
                     raise FileNotFoundError(f"PDF file not found: {pdf_path}")
                 doc_name = pdf_path.stem
-                artifacts = ArtifactManager(doc_name, base_dir=self.cfg.ingestion_dir)
+                artifacts = ArtifactManager(
+                    doc_name,
+                    base_dir=self.cfg.ingestion_dir,
+                    parse_visuals_subdir=self._parse_visuals_subdir(),
+                )
                 if overwrite:
                     artifacts.invalidate_from_stage("parse_text")
                 elif from_stage:
@@ -225,17 +255,31 @@ class GeminiParser(BaseParser):
                 if not artifacts.has_valid_stage_meta("parse_text", fp_s1):
                     artifacts.invalidate_from_stage("parse_text")
 
-                if artifacts.has_parse_text_artifact():
-                    clean_md, placeholders = run_parse_text(
-                        self.client, None, artifacts, self.cfg, pdf_path=pdf_path
-                    )
-                    doc_states[pdf_path] = {
-                        "artifacts": artifacts,
-                        "clean_md": clean_md,
-                        "placeholders": placeholders,
-                        "chunks": [],
-                        "total_pages": total_pages,
-                    }
+                if artifacts.has_parse_text_artifact() or stage1_provider != "gemini":
+                    try:
+                        with self.client.doc_scope(doc_name):
+                            clean_md, placeholders = run_parse_text(
+                                self.client,
+                                None,
+                                artifacts,
+                                self.cfg,
+                                pdf_path=pdf_path,
+                                raise_on_unresolved_visual_errors=True,
+                            )
+                        doc_states[pdf_path] = {
+                            "artifacts": artifacts,
+                            "clean_md": clean_md,
+                            "placeholders": placeholders,
+                            "chunks": [],
+                            "total_pages": total_pages,
+                        }
+                    except GeminiEmptyResponseError as exc:
+                        if len(resolved_paths) == 1:
+                            raise
+                        logger.error(
+                            f"Stage 1 [parse_text] failed for '{doc_name}': {exc}"
+                        )
+                        unresolved_docs.append(doc_name)
                     continue
 
                 chunks, specs, tmp_dir = build_parse_text_batch_specs(
@@ -262,8 +306,9 @@ class GeminiParser(BaseParser):
                 else {}
             )
 
-            # Finalize Stage 1 per document (with Silent-Error Guard & sync fallback on any missing chunk)
-            for pdf_path, state in doc_states.items():
+            # Finalize Stage 1 per document (with Silent-Error Guard & sync fallback on any missing
+            # chunk)
+            for pdf_path, state in list(doc_states.items()):
                 if "clean_md" in state:
                     continue
                 artifacts = state["artifacts"]
@@ -289,16 +334,18 @@ class GeminiParser(BaseParser):
                             item_res is not None
                             and getattr(item_res, "error_type", None) == "GeminiMaxTokensError"
                         ):
-                            exc = GeminiMaxTokensError(
+                            max_tok_exc = GeminiMaxTokensError(
                                 stage="parse_text",
-                                details=item_res.error or f"Batch item '{key}' truncated at MAX_TOKENS.",
+                                details=item_res.error
+                                or f"Batch item '{key}' truncated at MAX_TOKENS.",
                             )
                             if not use_guard:
-                                raise exc
-                            initial_max_tokens_exc = exc
+                                raise max_tok_exc
+                            initial_max_tokens_exc = max_tok_exc
                         elif not chunk_md or not chunk_md.strip():
                             logger.warning(
-                                f"Batch item '{key}' failed/empty ({getattr(item_res, 'error', None)}); "
+                                f"Batch item '{key}' failed/empty ("
+                                f"{getattr(item_res, 'error', None)}); "
                                 f"falling back to sync generate_text."
                             )
                             try:
@@ -364,7 +411,8 @@ class GeminiParser(BaseParser):
                             )
                             if is_visual_tag_silent_error(final_err):
                                 logger.error(
-                                    f"Stage 1 [parse_text]: Unresolved visual tag error for '{key}' "
+                                    f"Stage 1 [parse_text]: Unresolved visual tag error for '{key}"
+                                    "' "
                                     f"({final_err}); skipping chunk and stage artifact cache."
                                 )
                                 should_cache = False
@@ -381,6 +429,10 @@ class GeminiParser(BaseParser):
                         save_artifacts=not has_unresolved_visual_errors,
                         config=self.cfg,
                     )
+                    if has_unresolved_visual_errors:
+                        unresolved_docs.append(artifacts.doc_name)
+                        doc_states.pop(pdf_path, None)
+                        continue
                     state["clean_md"] = clean_md
                     state["placeholders"] = placeholders
         finally:
@@ -391,13 +443,22 @@ class GeminiParser(BaseParser):
                 if td.exists():
                     shutil.rmtree(td, ignore_errors=True)
 
-        # 2. Render page previews and prepare Stage 2 (classify) batch specs
+        if unresolved_docs and not doc_states:
+            raise GeminiEmptyResponseError(
+                stage="parse_text",
+                details=(
+                    f"Unresolved visual tag error(s) in Stage 1 for: {', '.join(unresolved_docs)}"
+                ),
+            )
+
+        # 2. Render page previews and prepare Stage 2 (classify) batch specs (only for Gemini
+        # provider)
         fp_s2 = build_stage_fingerprint(
             "manifest_visuals",
             self.cfg,
             visual_domain_profile=self.visual_domain_profile,
         )
-        classify_kwargs = (
+        classify_kwargs: dict[str, Any] = (
             {"visual_domain_profile": self.visual_domain_profile}
             if self.visual_domain_profile is not None
             else {}
@@ -409,15 +470,16 @@ class GeminiParser(BaseParser):
             if not artifacts.has_valid_stage_meta("manifest_visuals", fp_s2):
                 artifacts.invalidate_from_stage("manifest_visuals")
             run_render_pages_with_visuals(pdf_path, placeholders, artifacts, self.cfg)
-            spec = build_manifest_visuals_batch_spec(
-                placeholders,
-                artifacts,
-                self.cfg,
-                total_pages=state.get("total_pages"),
-                **classify_kwargs,
-            )
-            if spec is not None:
-                classify_specs.append(spec)
+            if stage2_provider == "gemini":
+                classify_spec = build_manifest_visuals_batch_spec(
+                    placeholders,
+                    artifacts,
+                    self.cfg,
+                    total_pages=state.get("total_pages"),
+                    **classify_kwargs,
+                )
+                if classify_spec is not None:
+                    classify_specs.append(classify_spec)
 
         classify_results = (
             self.client.run_batch_requests(classify_specs, display_name="ae-classify")
@@ -431,15 +493,15 @@ class GeminiParser(BaseParser):
             artifacts = state["artifacts"]
             placeholders = state["placeholders"]
             clean_md = state["clean_md"]
-            total_pages = state.get("total_pages")
+            doc_total_pages = state.get("total_pages")
             with self.client.doc_scope(artifacts.doc_name):
-                if artifacts.has_manifest_artifact():
+                if stage2_provider != "gemini" or artifacts.has_manifest_artifact():
                     manifest = run_manifest_visuals(
                         self.client,
                         placeholders,
                         artifacts,
                         self.cfg,
-                        total_pages=total_pages,
+                        total_pages=doc_total_pages,
                         **classify_kwargs,
                     )
                 else:
@@ -452,7 +514,7 @@ class GeminiParser(BaseParser):
                             placeholders,
                             artifacts,
                             self.cfg,
-                            total_pages=total_pages,
+                            total_pages=doc_total_pages,
                             **classify_kwargs,
                         )
                         artifacts.save_json(artifacts.manifest_json_path, manifest)
@@ -461,20 +523,20 @@ class GeminiParser(BaseParser):
                         c_res is not None
                         and getattr(c_res, "error_type", None) == "GeminiMaxTokensError"
                     ):
-                        exc = GeminiMaxTokensError(
+                        classify_max_tok_exc = GeminiMaxTokensError(
                             stage="classify",
                             details=c_res.error or f"Batch item '{c_key}' truncated at MAX_TOKENS.",
                         )
                         if not use_guard:
-                            raise exc
+                            raise classify_max_tok_exc
                         manifest = validate_and_retry_manifest(
                             self.client,
                             None,
                             placeholders,
                             artifacts,
                             self.cfg,
-                            total_pages=total_pages,
-                            initial_max_tokens_exc=exc,
+                            total_pages=doc_total_pages,
+                            initial_max_tokens_exc=classify_max_tok_exc,
                             **classify_kwargs,
                         )
                         artifacts.save_json(artifacts.manifest_json_path, manifest)
@@ -489,7 +551,7 @@ class GeminiParser(BaseParser):
                             placeholders,
                             artifacts,
                             self.cfg,
-                            total_pages=total_pages,
+                            total_pages=doc_total_pages,
                             **classify_kwargs,
                         )
 

@@ -74,6 +74,8 @@ def _build_visual_mention_pattern(visual_id: str) -> Optional[re.Pattern[str]]:
 
 def _trim_before(text: str, max_chars: int) -> tuple[str, bool]:
     """Take up to max_chars from the end of text, snapping to a paragraph or line boundary."""
+    if max_chars <= 0:
+        return "", bool(text.strip())
     if len(text) <= max_chars:
         return text.strip(), False
     tail = text[-max_chars:]
@@ -91,6 +93,8 @@ def _trim_before(text: str, max_chars: int) -> tuple[str, bool]:
 
 def _trim_after(text: str, max_chars: int) -> str:
     """Take up to max_chars from the start of text, snapping to a paragraph or line boundary."""
+    if max_chars <= 0:
+        return ""
     if len(text) <= max_chars:
         return text.strip()
     head = text[:max_chars]
@@ -153,7 +157,10 @@ def _extract_target_compound_tokens(
             start_tok, end_tok = m.group(1), m.group(2)
             if start_tok.isdigit() and end_tok.isdigit():
                 start_num, end_num = int(start_tok), int(end_tok)
-                if 1 <= start_num < end_num and (end_num - start_num) <= _MAX_CONTEXT_RANGE_EXPANSION:
+                if (
+                    1 <= start_num < end_num
+                    and (end_num - start_num) <= _MAX_CONTEXT_RANGE_EXPANSION
+                ):
                     for n in range(start_num, end_num + 1):
                         _add_token(str(n))
             else:
@@ -203,20 +210,56 @@ def _build_callout_token_pattern(compound_tokens: list[str]) -> Optional[re.Patt
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
+def _build_single_token_pattern(tok: str) -> Optional[re.Pattern[str]]:
+    """Build compiled regex matching a single compound label token."""
+    clean = str(tok or "").strip()
+    if not clean:
+        return None
+    esc = re.escape(clean)
+    if len(clean) == 1 and clean.isdigit():
+        return re.compile(
+            rf"(?:Compound|compd\.?|hybrid)\s*\b{esc}\b|\({esc}\)",
+            re.IGNORECASE,
+        )
+    return re.compile(
+        rf"(?:Compound|compd\.?|hybrid)?\s*\b{esc}\b|\({esc}\)",
+        re.IGNORECASE,
+    )
+
+
 def _select_callout_paragraphs(
     paragraphs: list[str],
     compound_tokens: list[str],
     *,
     already_included: str = "",
     max_callout_chars: int = 2000,
+    priority_tokens: Optional[list[str]] = None,
 ) -> list[str]:
-    """Select callout paragraphs sorted in 2 tiers (Formula/HRMS/IUPAC first) then capped by budget."""
-    tok_pat = _build_callout_token_pattern(compound_tokens)
+    """Select callout paragraphs sorted in 2 tiers with priority & round-robin token fairness."""
+    if max_callout_chars <= 0:
+        return []
+
+    effective_tokens: list[str] = []
+    seen_tok_lower: set[str] = set()
+    for raw_tok in list(priority_tokens or []) + list(compound_tokens or []):
+        clean_tok = str(raw_tok or "").strip()
+        if clean_tok and clean_tok.lower() not in seen_tok_lower:
+            seen_tok_lower.add(clean_tok.lower())
+            effective_tokens.append(clean_tok)
+
+    tok_pat = _build_callout_token_pattern(effective_tokens)
     if tok_pat is None:
         return []
 
-    candidates: list[tuple[int, int, str]] = []
+    per_token_pats: list[tuple[str, re.Pattern[str]]] = []
+    for tok in effective_tokens:
+        pat = _build_single_token_pattern(tok)
+        if pat is not None:
+            per_token_pats.append((tok, pat))
+
+    candidates: list[tuple[int, int, str, set[str]]] = []
     consumed_indices: set[int] = set()
+    seen_cands: set[str] = set()
 
     for idx, p_clean in enumerate(paragraphs):
         if idx in consumed_indices:
@@ -238,17 +281,89 @@ def _select_callout_paragraphs(
         if cand_text is None:
             continue
 
-        tier = 0 if _TIER1_CALLOUT_RE.search(cand_text) else 1
-        candidates.append((tier, idx, cand_text))
+        norm_cand = re.sub(r"\s+", " ", cand_text).strip()
+        if norm_cand in seen_cands:
+            continue
+        seen_cands.add(norm_cand)
 
-    candidates.sort(key=lambda item: (item[0], item[1]))
+        tier = 0 if _TIER1_CALLOUT_RE.search(cand_text) else 1
+        matched_tokens = {
+            tok.lower() for tok, pat in per_token_pats if pat.search(cand_text)
+        }
+        candidates.append((tier, idx, cand_text, matched_tokens))
+
+    if not candidates:
+        return []
+
+    priority_order: list[str] = []
+    seen_lower: set[str] = set()
+    for tok in priority_tokens or []:
+        t_low = str(tok or "").strip().lower()
+        if t_low and t_low not in seen_lower:
+            seen_lower.add(t_low)
+            priority_order.append(t_low)
+    remaining_order: list[str] = []
+    for tok in compound_tokens:
+        t_low = str(tok or "").strip().lower()
+        if t_low and t_low not in seen_lower:
+            seen_lower.add(t_low)
+            remaining_order.append(t_low)
+
+    picked_indices: set[int] = set()
+    ordered_candidates: list[tuple[int, int, str]] = []
+
+    def _pick_round_robin(target_tier: int, token_ring: list[str]) -> None:
+        if not token_ring:
+            return
+        ring = list(token_ring)
+        while ring:
+            next_ring: list[str] = []
+            for tok in ring:
+                chosen_i: Optional[int] = None
+                for c_i, (c_tier, _, _, c_tokens) in enumerate(candidates):
+                    if c_i in picked_indices or c_tier != target_tier:
+                        continue
+                    if tok in c_tokens:
+                        chosen_i = c_i
+                        break
+                if chosen_i is not None:
+                    picked_indices.add(chosen_i)
+                    c_tier, c_doc_idx, c_text, _ = candidates[chosen_i]
+                    ordered_candidates.append((c_tier, c_doc_idx, c_text))
+                    next_ring.append(tok)
+            ring = next_ring
+
+    # Tier 0: priority tokens round-robin -> remaining tokens round-robin -> doc order
+    _pick_round_robin(0, priority_order)
+    _pick_round_robin(0, remaining_order)
+    for c_i, (c_tier, c_doc_idx, c_text, _) in enumerate(candidates):
+        if c_i not in picked_indices and c_tier == 0:
+            picked_indices.add(c_i)
+            ordered_candidates.append((c_tier, c_doc_idx, c_text))
+
+    # Tier 1: priority tokens round-robin -> remaining tokens round-robin -> doc order
+    _pick_round_robin(1, priority_order)
+    _pick_round_robin(1, remaining_order)
+    for c_i, (c_tier, c_doc_idx, c_text, _) in enumerate(candidates):
+        if c_i not in picked_indices:
+            picked_indices.add(c_i)
+            ordered_candidates.append((c_tier, c_doc_idx, c_text))
+
     callout_paras: list[str] = []
     used_callout_chars = 0
-    for _, _, cand_text in candidates:
-        if used_callout_chars + len(cand_text) > max_callout_chars and callout_paras:
-            break
-        callout_paras.append(cand_text)
-        used_callout_chars += len(cand_text) + 2
+    for _, _, cand_text in ordered_candidates:
+        trimmed = cand_text
+        if not callout_paras:
+            if len(trimmed) > max_callout_chars:
+                trimmed = _trim_after(trimmed, max_callout_chars)
+            if trimmed:
+                callout_paras.append(trimmed)
+                used_callout_chars += len(trimmed) + 2
+            continue
+        if used_callout_chars + len(trimmed) > max_callout_chars:
+            continue
+        callout_paras.append(trimmed)
+        used_callout_chars += len(trimmed) + 2
     return callout_paras
 
 
@@ -274,8 +389,12 @@ def extract_element_callout_context(
     max_callout_chars: int = 1200,
     enable_chemistry_callouts: Optional[bool] = None,
     visual_domain_profile: Any = None,
+    priority_tokens: Optional[list[str]] = None,
 ) -> str:
-    """Extract callout paragraphs focused specifically on a composite element's compound label/range."""
+    (
+        "Extract callout paragraphs focused specifically on a composite element's compound "
+        "label/range."
+    )
     if not _should_extract_chemistry_callouts(
         enable_chemistry_callouts=enable_chemistry_callouts,
         visual_domain_profile=visual_domain_profile,
@@ -294,6 +413,7 @@ def extract_element_callout_context(
         tokens,
         already_included=exclude_text,
         max_callout_chars=max_callout_chars,
+        priority_tokens=priority_tokens,
     )
     if not callout_paras:
         return ""
@@ -312,6 +432,7 @@ def extract_local_text_context(
     extra_tokens: Optional[list[str]] = None,
     enable_chemistry_callouts: Optional[bool] = None,
     visual_domain_profile: Any = None,
+    priority_tokens: Optional[list[str]] = None,
 ) -> str:
     """Extract N±1 page-window prose, cross-referenced paragraphs, and in-text callouts.
 
@@ -378,15 +499,32 @@ def extract_local_text_context(
     # Find explicit visual cross-references outside the immediate window
     mention_re = _build_visual_mention_pattern(visual_id)
     ref_paras: list[str] = []
-    if mention_re is not None:
+    if mention_re is not None and max_ref_chars > 0:
         used_chars = 0
+        seen_refs: set[str] = set()
         for p_clean in paragraphs:
             if p_clean.startswith("#"):
                 continue
             if p_clean in window_text:
                 continue
             if mention_re.search(p_clean):
-                if used_chars + len(p_clean) > max_ref_chars and ref_paras:
+                norm_ref = re.sub(r"\s+", " ", p_clean).strip()
+                if norm_ref in seen_refs:
+                    continue
+                seen_refs.add(norm_ref)
+                if not ref_paras:
+                    trimmed_ref = (
+                        _trim_after(p_clean, max_ref_chars)
+                        if len(p_clean) > max_ref_chars
+                        else p_clean
+                    )
+                    if trimmed_ref:
+                        ref_paras.append(trimmed_ref)
+                        used_chars += len(trimmed_ref) + 2
+                    if len(p_clean) > max_ref_chars:
+                        break
+                    continue
+                if used_chars + len(p_clean) > max_ref_chars:
                     break
                 ref_paras.append(p_clean)
                 used_chars += len(p_clean) + 2
@@ -394,7 +532,7 @@ def extract_local_text_context(
             sections.append("Cross-referenced paragraphs:\n" + "\n\n".join(ref_paras))
 
     # Extract in-text callouts for compound IDs only when chemistry callout extraction is active
-    if _should_extract_chemistry_callouts(
+    if max_callout_chars > 0 and _should_extract_chemistry_callouts(
         enable_chemistry_callouts=enable_chemistry_callouts,
         visual_domain_profile=visual_domain_profile,
     ):
@@ -402,13 +540,16 @@ def extract_local_text_context(
         compound_tokens = _extract_target_compound_tokens(
             caption, description, extra_tokens=extra_tokens
         )
-        if compound_tokens and (extra_tokens or not visual_id.lower().startswith("unlabeled")):
+        if (compound_tokens or priority_tokens) and (
+            extra_tokens or priority_tokens or not visual_id.lower().startswith("unlabeled")
+        ):
             already_included = window_text + "\n" + "\n".join(ref_paras)
             callout_paras = _select_callout_paragraphs(
                 paragraphs,
                 compound_tokens,
                 already_included=already_included,
                 max_callout_chars=max_callout_chars,
+                priority_tokens=priority_tokens,
             )
             if callout_paras:
                 sections.append("In-text callouts:\n" + "\n\n".join(callout_paras))

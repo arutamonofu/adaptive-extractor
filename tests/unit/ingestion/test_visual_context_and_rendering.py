@@ -1,4 +1,7 @@
-"""Unit tests for local/template context extraction, HTML composite tables, and Markush attachment bindings."""
+(
+    "Unit tests for local/template context extraction, HTML composite tables, and Markush "
+    "attachment bindings."
+)
 
 from __future__ import annotations
 
@@ -116,8 +119,10 @@ def test_extract_element_template_context_html_and_pipe_tables():
         "    <tr><th>C5</th><th>C6</th><th>Sa</th><th>Sa + HS</th></tr>\n"
         "  </thead>\n"
         "  <tbody>\n"
-        '    <tr><td>98a</td><td><element id="mol_98a" /></td><td>H</td><td>0.25</td><td>4</td></tr>\n'
-        '    <tr><td>98b</td><td><element id="mol_98b" /></td><td>F</td><td>0.25</td><td>2</td></tr>\n'
+        "    <tr><td>98a</td><td><element id=\"mol_98a\" "
+        "/></td><td>H</td><td>0.25</td><td>4</td></tr>\n"
+        "    <tr><td>98b</td><td><element id=\"mol_98b\" "
+        "/></td><td>F</td><td>0.25</td><td>2</td></tr>\n"
         "  </tbody>\n"
         "</table>"
     )
@@ -216,7 +221,8 @@ def test_service_passes_local_and_template_context(tmp_path: Path, monkeypatch):
     artifacts.document_md_path.write_text(
         "<!-- document_id: ctx_doc -->\n\n"
         "### 2.2. Indoline Derivatives\n\n"
-        "Reaction of propargyl benzimidazole 33 with 2-azido-1-(indolin-1-yl)ethanone 34 gave 35.\n\n"
+        "Reaction of propargyl benzimidazole 33 with 2-azido-1-(indolin-1-yl)ethanone 34 gave 35.\n"
+        "\n"
         '<visual id="Scheme_8" type="molecular_structure">\n'
         "Scheme 8. Synthesis of 35a-35g.\n"
         "> Synthesis scheme\n"
@@ -236,7 +242,15 @@ def test_service_passes_local_and_template_context(tmp_path: Path, monkeypatch):
     captured: dict[str, str] = {}
 
     def _mock_decompose(
-        client, visual_id, visual_crops, caption, visual_type, arts, config, description="", local_context=""
+        client,
+        visual_id,
+        visual_crops,
+        caption,
+        visual_type,
+        arts,
+        config,
+        description="",
+        local_context="",
     ):
         captured["decompose_local_context"] = local_context
         return VisualDecomposition(
@@ -287,7 +301,8 @@ def test_service_passes_local_and_template_context(tmp_path: Path, monkeypatch):
 def test_context_alphanumeric_ranges_two_tier_sorting_and_element_callouts():
     # Abstract/Results filler (Tier 2: mentions carbonyl/yield without HRMS/Formula/IUPAC)
     results_para = (
-        "Results: Compounds 13-39 containing a carbonyl group were obtained in moderate yield (55%)."
+        "Results: Compounds 13-39 containing a carbonyl group were obtained in moderate yield "
+        "(55%)."
     )
     # Experimental headings + HRMS (Tier 1) far later in the document for 37, 38, and 5a-5d
     exp_13 = (
@@ -295,7 +310,9 @@ def test_context_alphanumeric_ranges_two_tier_sorting_and_element_callouts():
         "White solid, yield 70%. HRMS calcd for C22H16N4."
     )
     exp_37 = (
-        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone (37)\n\n"
+        "#### 4.5.25. (2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-"
+        "yl)(pyridin-4-yl)methanone (37)\n"
+        "\n"
         "White powder, yield 76%. ESI-MS: 460.50 (C28H18FN5O, [M+H]+)."
     )
     exp_5b = (
@@ -310,7 +327,9 @@ def test_context_alphanumeric_ranges_two_tier_sorting_and_element_callouts():
             "### 1.5. Background",
             "General overview.",
             "<!-- page_break -->",
-            '<visual id="Scheme_1" type="molecular_structure">\nScheme 1. Synthesis of 13-39 and 5a-5d.\n</visual>',
+            "<visual id=\"Scheme_1\" type=\"molecular_structure\">\n"
+            "Scheme 1. Synthesis of 13-39 and 5a-5d.\n"
+            "</visual>",
             "<!-- page_break -->",
             "### 2. Discussion",
             "Further commentary.",
@@ -335,7 +354,8 @@ def test_context_alphanumeric_ranges_two_tier_sorting_and_element_callouts():
     assert "Results: Compounds 13-39" not in ctx_tight
     assert "C28H18FN5O" not in ctx_tight
 
-    # Element-focused callout retrieval finds 37-39 specifically even when excluded from Scheme_1 general budget
+    # Element-focused callout retrieval finds 37-39 specifically even when excluded from Scheme_1
+    # general budget
     elem_ctx = extract_element_callout_context(
         doc_md,
         "37-39",
@@ -378,3 +398,27 @@ def test_attachment_type_ring_variable_schema_and_rendering():
     assert "`[*:2]` = R2 (variable ring position)" in rendered
     assert "`[*:3]` = R3 (variable ring position)" in rendered
     assert "(variable ring position) (variable ring position)" not in rendered
+
+
+def test_bug057_select_callout_paragraphs_priority_budget_and_dedup():
+    from ae.ingestion.parsers.gemini.stages.context import _select_callout_paragraphs
+
+    para_3 = "Compound 3 exhibited strong activity; HRMS calcd for C15H14N2O: 238.1106."
+    para_99 = "Compound 99 exhibited moderate activity; HRMS calcd for C16H16N2O: 252.1263."
+    para_long = "Compound 99 NMR spectrum: " + ("CH2 multiplet signal. " * 100)
+
+    # priority_tokens=['3'] must match even when not in compound_tokens, and dedup identical paras
+    picked = _select_callout_paragraphs(
+        [para_99, para_3, para_3, para_long],
+        ["99"],
+        max_callout_chars=500,
+        priority_tokens=["3"],
+    )
+    assert picked[0] == para_3
+    assert picked.count(para_3) == 1
+    assert sum(len(p) for p in picked) <= 500
+
+    # max_callout_chars <= 0 must return empty list
+    assert _select_callout_paragraphs([para_3], ["3"], max_callout_chars=0) == []
+    assert _select_callout_paragraphs([para_3], ["3"], max_callout_chars=-10) == []
+

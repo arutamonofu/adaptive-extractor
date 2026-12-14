@@ -12,7 +12,6 @@ from PIL import Image as PILImage
 from ae.core.config.optimization_settings import (
     ApiClientConfig,
     ExecutionConfig,
-    GeminiDefaultsConfig,
     GeminiParserConfig,
     IngestionConfig,
 )
@@ -27,6 +26,8 @@ from ae.ingestion.parsers.gemini.schemas import (
 )
 from ae.ingestion.parsers.gemini.stages.manifest_visuals import (
     _read_prompt_template as _read_manifest_prompt,
+)
+from ae.ingestion.parsers.gemini.stages.manifest_visuals import (
     build_manifest_visuals_batch_spec,
     get_required_pages,
     reconcile_manifest,
@@ -197,7 +198,11 @@ def test_strip_outer_code_fences_handles_markdown_and_inner_blocks():
 def test_parse_text_does_not_accept_longer_broken_retry(tmp_path: Path):
     pdf_path = _make_pdf(
         tmp_path / "doc.pdf",
-        ["Experimental details: compound 12 was synthesized in 85% yield and recrystallized from EtOH.\n" * 3],
+        [
+            "Experimental details: compound 12 was synthesized in 85% yield and recrystallized from"
+            " EtOH.\n"
+            * 3
+        ],
     )
     artifacts = ArtifactManager("doc", base_dir=tmp_path)
     cfg = IngestionConfig(execution=ExecutionConfig(silent_error_guard=True))
@@ -258,7 +263,9 @@ def test_lazy_chunk_splitting_skips_cached_pages(tmp_path: Path):
     (artifacts.chunks_dir / "chunk_1_1.md").write_text("Cached page 1", encoding="utf-8")
 
     temp_dir = tmp_path / "tmp_split"
-    chunks = split_pdf_into_chunks(pdf_path, temp_dir, chunk_pages=1, chunks_dir=artifacts.chunks_dir)
+    chunks = split_pdf_into_chunks(
+        pdf_path, temp_dir, chunk_pages=1, chunks_dir=artifacts.chunks_dir
+    )
     assert len(chunks) == 2
     assert not (temp_dir / "chunk_1_1.pdf").exists()
     assert (temp_dir / "chunk_2_2.pdf").exists()
@@ -274,7 +281,13 @@ def test_assemble_preserves_internal_page_breaks_when_chunk_pages_gt_1(tmp_path:
     artifacts = ArtifactManager("multi_chunk", base_dir=tmp_path)
     chunks = [(1, 2, tmp_path / "c1.pdf"), (3, 4, tmp_path / "c2.pdf")]
     chunk_results = [
-        '<!-- page_break -->\nPage 1\n\n<!-- page_break -->\n\nPage 2 <visual id="Fig_1" />\n<!-- page_break -->',
+        "<!-- page_break -->\n"
+        "Page 1\n"
+        "\n"
+        "<!-- page_break -->\n"
+        "\n"
+        "Page 2 <visual id=\"Fig_1\" />\n"
+        "<!-- page_break -->",
         "Page 3\n\n<!-- page_break -->\n\nPage 4",
     ]
     clean_md, phs = assemble_parse_text_chunks(chunks, chunk_results, artifacts)
@@ -323,16 +336,18 @@ def test_atomic_write_text_and_batch_inline_limit_and_retry_validation(tmp_path:
             if s.stage_name == "parse_text":
                 out[s.key] = BatchItemResult(key=s.key, text="<!-- omitted -->")
             else:
-                out[s.key] = BatchItemResult(key=s.key, parsed=Manifest(visuals=[], discarded_ids=[]))
+                out[s.key] = BatchItemResult(
+                    key=s.key, parsed=Manifest(visuals=[], discarded_ids=[])
+                )
         return out
 
     mock_client.run_batch_requests.side_effect = _batch_side_effect
     parser.parse_batch([pdf_path])
 
     mock_client.delete_file.assert_called_with(fake_handle)
-    cached = (ArtifactManager("big_batch", base_dir=cfg.ingestion_dir).chunks_dir / "chunk_1_1.md").read_text(
-        encoding="utf-8"
-    )
+    cached = (
+        ArtifactManager("big_batch", base_dir=cfg.ingestion_dir).chunks_dir / "chunk_1_1.md"
+    ).read_text(encoding="utf-8")
     # Broken retry must NOT overwrite original chunk_md
     assert "Repeated garbage line." not in cached
 
@@ -349,7 +364,9 @@ def test_reconcile_manifest_fuzzy_dedup_and_page_bounds():
     ]
     raw = Manifest(
         visuals=[
-            ManifestVisual(id="Fig.-10", type="molecular_structure", pages=[7, 6, 7, 99, 0], description="D"),
+            ManifestVisual(
+                id="Fig.-10", type="molecular_structure", pages=[7, 6, 7, 99, 0], description="D"
+            ),
             ManifestVisual(id="Table_1", type="table", pages=[3], description="T1"),
             ManifestVisual(id="Table_1", type="table", pages=[4, 3], description="T1 dup"),
         ],
@@ -566,7 +583,9 @@ def test_silent_error_guard_stage1_stack_boilerplate_completeness_and_scan(tmp_p
         detect_parse_text_silent_error('</visual>\n<visual id="Fig_1">cap') or ""
     )
     assert "malformed_visual_tag" in (
-        detect_parse_text_silent_error('<visual id="Fig_1">\n<visual id="Fig_2">x</visual>\n</visual>')
+        detect_parse_text_silent_error(
+            '<visual id="Fig_1">\n<visual id="Fig_2">x</visual>\n</visual>'
+        )
         or ""
     )
     assert "unclosed_visual_tag" in (
@@ -607,11 +626,15 @@ def test_silent_error_guard_stage1_stack_boilerplate_completeness_and_scan(tmp_p
 
     # Scan page without text layer (has_visual_content=True)
     assert "silent_omission" in (
-        detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text="", has_visual_content=True)
+        detect_parse_text_silent_error(
+            "<!-- omitted -->", pdf_page_text="", has_visual_content=True
+        )
         or ""
     )
     assert (
-        detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text="", has_visual_content=False)
+        detect_parse_text_silent_error(
+            "<!-- omitted -->", pdf_page_text="", has_visual_content=False
+        )
         is None
     )
 
@@ -628,7 +651,10 @@ def test_silent_error_guard_stage2_all_discarded_and_tightened_drop_and_warning(
     # Tightened high_unexpected_drop: 3/10 unaccounted (30%) triggers
     phs_10 = [PlaceholderItem(id=f"Fig_{i}", caption=f"F{i}", page=1) for i in range(10)]
     raw_drop = Manifest(
-        visuals=[ManifestVisual(id=f"Fig_{i}", type="chart", pages=[1], description="C") for i in range(7)],
+        visuals=[
+            ManifestVisual(id=f"Fig_{i}", type="chart", pages=[1], description="C")
+            for i in range(7)
+        ],
         discarded_ids=[],
     )
     with caplog.at_level("WARNING"):
@@ -741,7 +767,8 @@ def test_batch_error_type_and_parser_direct_max_tokens_retry_and_no_empty_cache(
     )
     assert batch_out["k1"].error_type == "GeminiMaxTokensError"
 
-    # 2. parser.parse_batch retries GeminiMaxTokensError directly at temperature=0.5 (no temp=0.0 sync call)
+    # 2. parser.parse_batch retries GeminiMaxTokensError directly at temperature=0.5 (no temp=0.0
+    # sync call)
     pdf_path = _make_pdf(tmp_path / "batch_mt.pdf", ["Page 1 scientific text."])
     cfg = IngestionConfig(
         ingestion_dir=tmp_path / "ing1",
@@ -782,7 +809,9 @@ def test_batch_error_type_and_parser_direct_max_tokens_retry_and_no_empty_cache(
     mock_client2.make_pdf_part.return_value = "pdf_part"
     mock_client2.generate_text.return_value = "   "
     mock_client2.run_batch_requests.return_value = {
-        "batch_empty_noguard__chunk_1_1": BatchItemResult(key="batch_empty_noguard__chunk_1_1", text="")
+        "batch_empty_noguard__chunk_1_1": BatchItemResult(
+            key="batch_empty_noguard__chunk_1_1", text=""
+        )
     }
     parser2._client = mock_client2
     with pytest.raises(GeminiEmptyResponseError):
@@ -870,7 +899,8 @@ def test_parse_text_repair_id_constraints_dup_collision_empty_pages_and_max_toke
     run_chunked_parse_text(mock_client_unres, pdf_path, arts_unres, cfg)
     assert arts_unres.has_parse_text_artifact() is False
 
-    # 5. Initial GeminiEmptyResponseError followed by retry GeminiMaxTokensError must NOT mask MAX_TOKENS
+    # 5. Initial GeminiEmptyResponseError followed by retry GeminiMaxTokensError must NOT mask
+    # MAX_TOKENS
     arts_mt = ArtifactManager("empty_then_max_tok", base_dir=tmp_path)
     mock_client_mt = MagicMock()
     mock_client_mt.make_pdf_part.return_value = "pdf_part"
@@ -890,7 +920,8 @@ def test_parse_text_repair_id_constraints_dup_collision_empty_pages_and_max_toke
 def test_silent_error_guard_prose_table_substantive_after_refs_and_1_drop():
     # 1. Dropped prose on a table page is caught even with valid <visual>
     dense_prose = (
-        "Compound 15 demonstrated strong antibacterial activity against MRSA strains in vitro. " * 12
+        "Compound 15 demonstrated strong antibacterial activity against MRSA strains in vitro. "
+        * 12
     )
     err_table_prose = detect_parse_text_silent_error(
         '<visual id="Table_1">Table 1. MIC values.</visual>',
@@ -926,7 +957,10 @@ def test_silent_error_guard_prose_table_substantive_after_refs_and_1_drop():
     # 3. Stage 2 manifest silent error triggers even on 1 unaccounted out of 10 placeholders
     phs_10 = [PlaceholderItem(id=f"Fig_{i}", caption=f"F{i}", page=1) for i in range(10)]
     raw_1_drop = Manifest(
-        visuals=[ManifestVisual(id=f"Fig_{i}", type="chart", pages=[1], description="C") for i in range(9)],
+        visuals=[
+            ManifestVisual(id=f"Fig_{i}", type="chart", pages=[1], description="C")
+            for i in range(9)
+        ],
         discarded_ids=[],
     )
     rec_1_drop = reconcile_manifest(raw_1_drop, phs_10)
@@ -999,7 +1033,8 @@ def test_manifest_merged_from_reconcile_render_and_max_tokens_retry_fail(tmp_pat
     )
     assert "Table 1 (continued)" not in enriched_md
 
-    # 2. validate_and_retry_manifest raises GeminiMaxTokensError when retry after MAX_TOKENS still fails validation
+    # 2. validate_and_retry_manifest raises GeminiMaxTokensError when retry after MAX_TOKENS still
+    # fails validation
     (artifacts.pages_dir / "p3.png").write_bytes(b"png")
     (artifacts.pages_dir / "p4.png").write_bytes(b"png")
     (artifacts.pages_dir / "p5.png").write_bytes(b"png")
@@ -1039,13 +1074,17 @@ def test_parse_batch_cleans_up_on_prep_failure_and_no_second_render(tmp_path: Pa
     assert not (cfg.ingestion_dir / "doc1" / "tmp_chunks").exists()
     assert not (cfg.ingestion_dir / "doc2" / "tmp_chunks").exists()
 
-    # Verify parse() invokes run_render_pages_with_visuals only once (for placeholders, not manifest)
+    # Verify parse() invokes run_render_pages_with_visuals only once (for placeholders, not
+    # manifest)
     cfg_sync = IngestionConfig(ingestion_dir=tmp_path / "ing_sync")
     parser_sync = GeminiParser(cfg_sync)
     parser_sync._client = MagicMock()
     monkeypatch.setattr(
         "ae.ingestion.parsers.gemini.parser.run_parse_text",
-        lambda *a, **kw: ('<visual id="Table_1">T1</visual>', [PlaceholderItem(id="Table_1", caption="T1", page=1)]),
+        lambda *a, **kw: (
+            '<visual id="Table_1">T1</visual>',
+            [PlaceholderItem(id="Table_1", caption="T1", page=1)],
+        ),
     )
     render_calls = {"n": 0}
     monkeypatch.setattr(
@@ -1054,7 +1093,9 @@ def test_parse_batch_cleans_up_on_prep_failure_and_no_second_render(tmp_path: Pa
     )
     monkeypatch.setattr(
         "ae.ingestion.parsers.gemini.parser.run_manifest_visuals",
-        lambda *a, **kw: Manifest(visuals=[ManifestVisual(id="Table_1", type="table", pages=[1, 2], description="T1")]),
+        lambda *a, **kw: Manifest(
+            visuals=[ManifestVisual(id="Table_1", type="table", pages=[1, 2], description="T1")]
+        ),
     )
     monkeypatch.setattr(
         "ae.ingestion.parsers.gemini.parser.run_render_manifest",
@@ -1166,7 +1207,9 @@ def test_ingestion_retry_temperature_never_lowers_configured_temp(tmp_path: Path
     from ae.ingestion.parsers.gemini.stages.parse_visuals import parse_single_visual
 
     # 1. Stage 1 (parse_text) with temperature=1.0 keeps 1.0 on retry
-    pdf_path = _make_pdf(tmp_path / "t1.pdf", ["Experimental procedure: compound 1a was synthesized cleanly.\n" * 4])
+    pdf_path = _make_pdf(
+        tmp_path / "t1.pdf", ["Experimental procedure: compound 1a was synthesized cleanly.\n" * 4]
+    )
     arts1 = ArtifactManager("temp1_pt", base_dir=tmp_path)
     cfg_t1 = IngestionConfig(
         execution=ExecutionConfig(silent_error_guard=True),
@@ -1225,7 +1268,9 @@ def test_ingestion_retry_temperature_never_lowers_configured_temp(tmp_path: Path
         pv_temps_1.append(kw["temperature"])
         if len(pv_temps_1) == 1:
             return TableParseResult(status="success", headers=[], table_body="")
-        return TableParseResult(status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |")
+        return TableParseResult(
+            status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |"
+        )
 
     mock_pv_1.generate_structured.side_effect = _pv_gen_1
     parse_single_visual(mock_pv_1, vis, [crop], "Table 1", cfg_t1)
@@ -1239,7 +1284,9 @@ def test_ingestion_retry_temperature_never_lowers_configured_temp(tmp_path: Path
         pv_temps_0.append(kw["temperature"])
         if len(pv_temps_0) == 1:
             return TableParseResult(status="success", headers=[], table_body="")
-        return TableParseResult(status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |")
+        return TableParseResult(
+            status="success", headers=["Cpd"], table_body="| Cpd |\n| --- |\n| 1 |"
+        )
 
     mock_pv_0.generate_structured.side_effect = _pv_gen_0
     parse_single_visual(mock_pv_0, vis, [crop], "Table 1", cfg_t0)
@@ -1247,7 +1294,10 @@ def test_ingestion_retry_temperature_never_lowers_configured_temp(tmp_path: Path
 
 
 def test_ingestion_stages_forward_static_system_instruction(tmp_path: Path):
-    """parse_visuals, localize_page, decompose_visual, localize_elements, and rdkit_validation pass system_instruction."""
+    (
+        "parse_visuals, localize_page, decompose_visual, localize_elements, and rdkit_validation "
+        "pass system_instruction."
+    )
     from ae.ingestion.parsers.gemini.schemas import (
         ChemicalEntity,
         ElementLocalizationResult,
@@ -1301,8 +1351,20 @@ def test_ingestion_stages_forward_static_system_instruction(tmp_path: Path):
     # 3. decompose_visual
     arts = ArtifactManager("sys_inst_test", base_dir=tmp_path)
     c_dec = MagicMock()
-    c_dec.generate_structured.return_value = VisualDecomposition(mode="single", single_type="table", elements=[])
-    decompose_visual(c_dec, "Table_1", [img], "Table 1", "table", arts, cfg, description="MIC", local_context="prose")
+    c_dec.generate_structured.return_value = VisualDecomposition(
+        mode="single", single_type="table", elements=[]
+    )
+    decompose_visual(
+        c_dec,
+        "Table_1",
+        [img],
+        "Table 1",
+        "table",
+        arts,
+        cfg,
+        description="MIC",
+        local_context="prose",
+    )
     dec_kw = c_dec.generate_structured.call_args.kwargs
     dec_contents = c_dec.generate_structured.call_args.args[0]
     assert "### Core Principle: Cognitive Elementarity" in dec_kw["system_instruction"]
@@ -1314,7 +1376,11 @@ def test_ingestion_stages_forward_static_system_instruction(tmp_path: Path):
     c_le.generate_structured.return_value = ElementLocalizationResult(
         boxes=[VisualBox(id="el_1", box_2d=[10, 10, 50, 50], found=True)]
     )
-    elems = [ElementManifestItem(element_id="el_1", type="molecular_structure", label="1a", description="top left")]
+    elems = [
+        ElementManifestItem(
+            element_id="el_1", type="molecular_structure", label="1a", description="top left"
+        )
+    ]
     localize_elements(c_le, "Fig_1", [img], elems, arts, cfg)
     le_kw = c_le.generate_structured.call_args.kwargs
     le_contents = c_le.generate_structured.call_args.args[0]
@@ -1327,9 +1393,55 @@ def test_ingestion_stages_forward_static_system_instruction(tmp_path: Path):
     c_rd.generate_structured.return_value = SmilesCorrectionResponse(
         corrections=[SmilesCorrectionItem(label="1a", corrected_smiles="CCO")]
     )
-    validate_and_correct_entities([ChemicalEntity(label="1a", smiles="INVALID(((")], [img], c_rd, cfg)
+    validate_and_correct_entities(
+        [ChemicalEntity(label="1a", smiles="INVALID(((")], [img], c_rd, cfg
+    )
     rd_kw = c_rd.generate_structured.call_args.kwargs
     rd_contents = c_rd.generate_structured.call_args.args[0]
     assert "Re-examine the image(s)" in rd_kw["system_instruction"]
     assert "Re-examine the image(s)" not in str(rd_contents[-1])
     assert "1a" in str(rd_contents[-1])
+
+
+def test_bug059_mixed_results_with_bottom_refs_and_microscopy_guard():
+    from ae.ingestion.parsers.gemini.schemas import ChartParseResult, TableParseResult
+    from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
+        _is_likely_reference_or_boilerplate_page,
+        detect_parse_text_silent_error,
+        detect_visual_parse_silent_error,
+    )
+
+    page_with_results_and_refs = "\n".join(
+        [
+            "Compound 7a showed potent antibacterial activity with MIC = 0.5 ug/mL.",
+            "Time-kill kinetics demonstrated bactericidal action within 4 hours.",
+            "Cytotoxicity against HepG2 cells remained low with CC50 > 100 uM.",
+            "Selectivity index exceeded 200 across all tested Gram-positive strains.",
+            "Molecular docking placed the benzimidazole core into the ATP-binding pocket.",
+            "Hydrogen bonding to Asp112 and water-mediated contacts stabilized the pose.",
+            "Metabolic stability in human liver microsomes gave t1/2 = 75 min.",
+            "Plasma protein binding was measured at 78% for compound 7a.",
+            "Oral PK in mice yielded Cmax = 2.4 ug/mL and F = 45%.",
+            "No adverse toxicity was observed in the 7-day tolerability study.",
+            "References",
+            "[1] Author A. doi:10.1000/a1",
+            "[2] Author B. doi:10.1000/a2",
+            "[3] Author C. doi:10.1000/a3",
+            "[4] Author D. doi:10.1000/a4",
+            "[5] Author E. doi:10.1000/a5",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(page_with_results_and_refs) is False
+    err = detect_parse_text_silent_error(
+        "<!-- omitted -->", pdf_page_text=page_with_results_and_refs, has_visual_content=True
+    )
+    assert err is not None and "silent_omission" in err
+
+    assert (
+        detect_visual_parse_silent_error(ChartParseResult(content=""), "microscopy")
+        == "empty_chart_content"
+    )
+    assert (
+        detect_visual_parse_silent_error(TableParseResult(content=""), "mixed")
+        == "empty_table_content"
+    )

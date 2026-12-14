@@ -7,8 +7,6 @@ import types
 from collections import OrderedDict
 from unittest.mock import MagicMock
 
-import pytest
-
 from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, ChemicalEntity
 from ae.ingestion.parsers.gemini.stages import ocsr_oracle
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
@@ -345,9 +343,15 @@ def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatc
     assert Chem.MolFromSmiles("c1ccoc1").HasSubstructMatch(intraring_core) is False
 
     # 2. 3-pyridyl vs 4-pyridyl series verification via core(S) <= M_k
-    name_37 = "(2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    name_37 = (
+        "(2-(3-(4-fluorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-"
+        "yl)methanone"
+    )
     smi_37 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(F)cc2)nc2ccccc21"
-    name_38 = "(2-(3-(4-chlorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    name_38 = (
+        "(2-(3-(4-chlorophenyl)-1-phenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-"
+        "yl)methanone"
+    )
     smi_38 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc(Cl)cc2)nc2ccccc21"
     name_39 = "(2-(1,3-diphenyl-1H-pyrazol-4-yl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
     smi_39 = "O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccccc2)nc2ccccc21"
@@ -384,7 +388,8 @@ def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatc
     assert bad_scaffold.provenance_status == "mismatch_flagged"
     assert len(f_bad[0].expected_member_smiles) == 3
 
-    # Correct 4-pyridyl scaffold passes even for R4=H (39) and R4=4-Cl (38) because terminal [*:4] is removed
+    # Correct 4-pyridyl scaffold passes even for R4=H (39) and R4=4-Cl (38) because terminal [*:4]
+    # is removed
     good_scaffold = ChemicalEntity(
         label="37-39",
         smiles="O=C(c1ccncc1)n1c(-c2cn(-c3ccccc3)nc2-c2ccc([*:4])cc2)nc2ccccc21",
@@ -404,7 +409,8 @@ def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatc
     f_rg = verify_entities_with_oracle([phenyl_core], context=ctx_rgroup)
     assert f_rg[0].passed is True
 
-    # substructure_violations backward compatible when attachment_points=None, and validates when provided
+    # substructure_violations backward compatible when attachment_points=None, and validates when
+    # provided
     bad_core_mol = Chem.MolFromSmiles(bad_scaffold.smiles)
     assert substructure_violations(bad_core_mol, f_bad[0]) != []
     assert (
@@ -426,7 +432,9 @@ def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatc
 
 
 def test_clean_latex_strips_html_sub_sup_and_suffix_fallback(monkeypatch):
-    cleaned = _clean_latex_chemical_text("HRMS calcd for C<sub>12</sub>H<sub>11</sub>N<sub>5</sub>O<sup>+</sup> (13<sup>a</sup>)")
+    cleaned = _clean_latex_chemical_text(
+        "HRMS calcd for C<sub>12</sub>H<sub>11</sub>N<sub>5</sub>O<sup>+</sup> (13<sup>a</sup>)"
+    )
     assert "C12H11N5O+" in cleaned
     assert "13a" in cleaned
     assert "<sub>" not in cleaned
@@ -439,7 +447,10 @@ def test_clean_latex_strips_html_sub_sup_and_suffix_fallback(monkeypatch):
     assert cues["10"]["formulas"] == ["C12H11N5O"]
 
     # Suffix fallback after last ' of ' / ': ' when full heading fails OPSIN
-    full_of = "General procedure for preparation of (2-(4-fluorophenyl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    full_of = (
+        "General procedure for preparation of "
+        "(2-(4-fluorophenyl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
+    )
     suf_of = "(2-(4-fluorophenyl)-1H-benzo[d]imidazole-1-yl)(pyridin-4-yl)methanone"
     full_colon = "Compound 11: 2-(4-chlorophenyl)-1H-benzo[d]imidazole"
     suf_colon = "2-(4-chlorophenyl)-1H-benzo[d]imidazole"

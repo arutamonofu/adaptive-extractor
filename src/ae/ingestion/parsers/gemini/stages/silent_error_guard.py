@@ -41,6 +41,25 @@ _SUBSTANTIVE_HEADING_RE = re.compile(
 
 def _is_likely_reference_or_boilerplate_page(raw_pdf_text: str) -> bool:
     lines = [ln.strip() for ln in raw_pdf_text.splitlines() if ln.strip()]
+    doi_pmid_re = re.compile(
+        r"(?:\bPMID\s*:|\b(?:https?://)?(?:dx\.)?doi\.org/|\bdoi\s*:\s*10\.)",
+        re.IGNORECASE,
+    )
+    journal_year_re = re.compile(
+        r"\b(?:19|20)\d{2}[;,]\s*\d+(?:\([^)]+\))?[,:]\s*\d+\s*[-–—]\s*\d+"
+    )
+    ref_prefix_re = re.compile(r"^(?:\[\d+\]|\d+\.\s+[A-Z]|\([a-z]\)\s+[A-Z])")
+
+    def _is_substantive_prose_line(ln: str) -> bool:
+        if (
+            ref_prefix_re.match(ln)
+            or doi_pmid_re.search(ln)
+            or journal_year_re.search(ln)
+            or ln.count(";") >= 2
+        ):
+            return False
+        return len(re.findall(r"[A-Za-z]{2,}", ln)) >= 6
+
     if lines:
         bp_indices = [idx for idx, ln in enumerate(lines[:3]) if _BOILERPLATE_HEADING_RE.match(ln)]
         if bp_indices:
@@ -51,33 +70,31 @@ def _is_likely_reference_or_boilerplate_page(raw_pdf_text: str) -> bool:
             if not has_substantive_after:
                 return True
             return False
+        late_bp_indices = [
+            idx for idx, ln in enumerate(lines[3:], start=3) if _BOILERPLATE_HEADING_RE.match(ln)
+        ]
+        if late_bp_indices:
+            before_lines = lines[: late_bp_indices[0]]
+            if (
+                sum(1 for ln in before_lines if _is_substantive_prose_line(ln)) >= 2
+                or len(before_lines) >= 4
+            ):
+                return False
+
     if len(lines) >= 6:
         if any(_SUBSTANTIVE_HEADING_RE.match(ln) for ln in lines):
             return False
-        ref_lines = sum(
-            1 for ln in lines if re.match(r"^(?:\[\d+\]|\d+\.\s+[A-Z]|\([a-z]\)\s+[A-Z])", ln)
-        )
-        if ref_lines / len(lines) >= 0.50:
+        ref_lines = sum(1 for ln in lines if ref_prefix_re.match(ln))
+        substantive_prose_lines = sum(1 for ln in lines if _is_substantive_prose_line(ln))
+        if ref_lines / len(lines) >= 0.50 and substantive_prose_lines < 4:
             return True
 
-        doi_pmid_hits = sum(
-            1
-            for ln in lines
-            if re.search(
-                r"(?:\bPMID\s*:|\b(?:https?://)?(?:dx\.)?doi\.org/|\bdoi\s*:\s*10\.)",
-                ln,
-                re.IGNORECASE,
-            )
-        )
-        journal_year_hits = sum(
-            1
-            for ln in lines
-            if re.search(
-                r"\b(?:19|20)\d{2}[;,]\s*\d+(?:\([^)]+\))?[,:]\s*\d+\s*[-–—]\s*\d+",
-                ln,
-            )
-        )
-        if doi_pmid_hits >= 5 or (ref_lines >= 4 and (doi_pmid_hits + journal_year_hits) >= 3):
+        doi_pmid_hits = sum(1 for ln in lines if doi_pmid_re.search(ln))
+        journal_year_hits = sum(1 for ln in lines if journal_year_re.search(ln))
+        ref_density = (ref_lines + doi_pmid_hits + journal_year_hits) / len(lines)
+        if substantive_prose_lines < 4 and ref_density >= 0.35 and (
+            doi_pmid_hits >= 5 or (ref_lines >= 4 and (doi_pmid_hits + journal_year_hits) >= 3)
+        ):
             return True
     return False
 
@@ -101,10 +118,8 @@ def detect_parse_text_silent_error(
     # 1. Model output <!-- omitted --> or near-empty text without a valid visual placeholder
     has_valid_visual = bool(_VALID_VISUAL_BLOCK_RE.search(stripped))
     if _OMITTED_RE.match(stripped) or (len(stripped) < 30 and not has_valid_visual):
-        if (
-            len(raw_pdf_text) >= 150
-            and not _is_likely_reference_or_boilerplate_page(raw_pdf_text)
-        ) or (has_visual_content and len(raw_pdf_text) < 150):
+        is_bp = _is_likely_reference_or_boilerplate_page(raw_pdf_text)
+        if (len(raw_pdf_text) >= 150 and not is_bp) or (has_visual_content and not is_bp):
             return (
                 f"silent_omission: PDF page has {len(raw_pdf_text)} chars of extractable text "
                 f"but transcription returned {len(stripped)} chars"
@@ -173,7 +188,10 @@ def detect_parse_text_silent_error(
     if len(lines) >= 8:
         top_line, top_count = Counter(lines).most_common(1)[0]
         if top_count / len(lines) >= 0.60 and top_count >= 5:
-            return f"repetition_collapse: line {top_line[:40]!r} repeated {top_count}/{len(lines)} times"
+            return (
+                f"repetition_collapse: line {top_line[:40]!r} repeated {top_count}/{len(lines)} "
+                "times"
+            )
 
     return None
 
@@ -229,10 +247,16 @@ def detect_manifest_silent_error(
             return f"empty_reconciled_visuals: 0/{len(expected_ids)} placeholders manifested"
 
     if unaccounted_count >= 1:
-        return f"high_unexpected_drop: {unaccounted_count}/{len(expected_ids)} placeholders unaccounted"
+        return (
+            f"high_unexpected_drop: {unaccounted_count}/{len(expected_ids)} placeholders "
+            "unaccounted"
+        )
 
     if rejected_raw_count > 0 and (rejected_raw_count / max(1, len(raw_visuals))) >= 0.5:
-        return f"high_unmatched_ids: {rejected_raw_count}/{len(raw_visuals)} returned visual IDs unmatched"
+        return (
+            f"high_unmatched_ids: {rejected_raw_count}/{len(raw_visuals)} returned visual IDs "
+            "unmatched"
+        )
 
     return None
 
@@ -249,10 +273,28 @@ def detect_visual_parse_silent_error(
         return "null_parse_result"
 
     status = getattr(result, "status", "success")
-    if status in ("failed", "no_extractable_table", "no_extractable_chart", "no_extractable_structure"):
+    if status in (
+        "failed",
+        "no_extractable_table",
+        "no_extractable_chart",
+        "no_extractable_structure",
+    ):
         return None
 
-    if visual_type == "table":
+    effective_type = visual_type
+    if visual_type in ("microscopy", "mixed"):
+        if (
+            hasattr(result, "entities")
+            and not hasattr(result, "table_body")
+            and not hasattr(result, "data_table")
+        ):
+            effective_type = "molecular_structure"
+        elif hasattr(result, "table_body") or hasattr(result, "table_format"):
+            effective_type = "table"
+        else:
+            effective_type = "chart"
+
+    if effective_type == "table":
         content = (getattr(result, "content", "") or "").strip()
         if not content:
             return "empty_table_content"
@@ -271,14 +313,17 @@ def detect_visual_parse_silent_error(
         if len(rows) >= 6:
             top_row, top_count = Counter(rows).most_common(1)[0]
             if top_count / len(rows) >= 0.75 and top_count >= 5:
-                return f"table_row_collapse: row repeated {top_count}/{len(rows)} times ({top_row[:40]!r})"
+                return (
+                    f"table_row_collapse: row repeated {top_count}/{len(rows)} times ("
+                    f"{top_row[:40]!r})"
+                )
 
-    elif visual_type == "chart":
+    elif effective_type == "chart":
         content = (getattr(result, "content", "") or "").strip()
         if not content:
             return "empty_chart_content"
 
-    elif visual_type == "molecular_structure":
+    elif effective_type == "molecular_structure":
         entities = getattr(result, "entities", None)
         if not entities:
             return "empty_molecular_entities"
