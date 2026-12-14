@@ -178,7 +178,9 @@ class GeminiRecitationError(GeminiBlockedError):
     def __init__(
         self,
         stage: str = "unknown",
-        details: str = "Generation blocked by Gemini recitation filter (copyrighted/verbatim text detected).",
+        details: str = (
+            "Generation blocked by Gemini recitation filter (copyrighted/verbatim text detected)."
+        ),
     ):
         super().__init__(
             reason=details,

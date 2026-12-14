@@ -223,7 +223,10 @@ class TestDynamicModelValidation:
         assert exp2.km == 0.065
 
     def test_string_field_default_and_whitespace_coercion(self) -> None:
-        """Test that string fields with default values handle None, empty strings, and whitespace."""
+        (
+            "Test that string fields with default values handle None, empty strings, and "
+            "whitespace."
+        )
         config = SchemaConfig(
             name="test_defaults",
             experiment_fields={
@@ -270,7 +273,10 @@ class TestDynamicModelValidation:
         assert rec7.target_value == "12.5"
 
     def test_save_and_load_preserves_all_constraints(self, tmp_path):
-        from ae.core.schema.dynamic_models import create_all_models, extract_schema_field_constraints
+        from ae.core.schema.dynamic_models import (
+            create_all_models,
+            extract_schema_field_constraints,
+        )
 
         cfg = SchemaConfig(
             name="full_constraints",
@@ -335,6 +341,7 @@ class TestDynamicModelValidation:
 
     def test_row_converter_accepts_dict_and_series_with_missing_values(self):
         import pandas as pd
+
         from ae.core.schema.dynamic_models import create_all_models, create_row_converter
 
         cfg = SchemaConfig(
@@ -360,7 +367,9 @@ class TestDynamicModelValidation:
         assert rec_literal.compound_id == "N/A"
         assert rec_literal.target_value is None
 
-        rec_from_series = converter(pd.Series({"compound_id": "2b", "target_value": "12.5", "score": 3.5}))
+        rec_from_series = converter(
+            pd.Series({"compound_id": "2b", "target_value": "12.5", "score": 3.5})
+        )
         assert rec_from_series is not None
         assert rec_from_series.compound_id == "2b"
         assert rec_from_series.target_value == "12.5"
@@ -718,3 +727,15 @@ class TestDynamicModelValidation:
         )
         assert dup_cfg.unit_pairs == [("val", "unit"), ("temp", "temp_unit")]
         assert dup_cfg.validate() == []
+
+    def test_bug055_convert_scalar_value_rejects_fractional_int_and_non_finite_float(self):
+        """BUG-055: _convert_scalar_value rejects 3.7->int and NaN/inf->float."""
+        from ae.core.schema.dynamic_models import _convert_scalar_value
+
+        assert _convert_scalar_value(3.0, int, FieldSpec(type="int")) == 3
+        with pytest.raises(ValueError):
+            _convert_scalar_value(3.7, int, FieldSpec(type="int"))
+        for val in ("nan", "inf", "-inf", float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                _convert_scalar_value(val, float, FieldSpec(type="float"))
+

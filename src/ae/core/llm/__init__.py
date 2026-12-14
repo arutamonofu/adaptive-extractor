@@ -14,15 +14,15 @@ if TYPE_CHECKING:
     from .provider import (
         BaseHTTPProvider,
         BaseLMProvider,
+        DSPyLMAdapter,
+        GeminiLM,
+        LMProvider,
         OllamaLM,
         OpenRouterLM,
-        GeminiLM,
         create_lm,
         setup_student,
         setup_teacher,
         setup_visual_extractor,
-        LMProvider,
-        DSPyLMAdapter,
     )
 
 

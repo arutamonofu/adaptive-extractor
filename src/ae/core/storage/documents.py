@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ae.core.exceptions import DataNotFoundError, RepositoryError
-from ae.core.utils import normalize_document_key
+from ae.core.utils import atomic_write_text, normalize_document_key
 
 logger = logging.getLogger(__name__)
 
@@ -161,8 +161,8 @@ class DocumentRepository:
             # Create output directory if needed
             file_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # Write text to file
-            file_path.write_text(text, encoding="utf-8")
+            # Write text atomically to file
+            atomic_write_text(file_path, text)
 
             logger.info(f"Saved document to {file_path}")
 

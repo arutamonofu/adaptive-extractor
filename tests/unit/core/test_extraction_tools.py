@@ -1,10 +1,12 @@
-"""Unit tests for declarative ExtractionToolRegistry, schema tools YAML wiring, and lazy RDKit Markush tools."""
+(
+    "Unit tests for declarative ExtractionToolRegistry, schema tools YAML wiring, and lazy RDKit "
+    "Markush tools."
+)
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -57,7 +59,9 @@ class TestExtractionToolRegistryAndSchema:
         assert s1 == ExtractionToolSpec(name="assemble_markush_smiles")
         assert serialize_tool_spec(s1) == "assemble_markush_smiles"
 
-        s2 = normalize_tool_spec({"name": "custom_tool", "params": {"precision": 2}, "enabled": False})
+        s2 = normalize_tool_spec(
+            {"name": "custom_tool", "params": {"precision": 2}, "enabled": False}
+        )
         assert s2.name == "custom_tool"
         assert s2.params == {"precision": 2}
         assert s2.enabled is False
@@ -148,32 +152,45 @@ class TestMarkushChemistryTool:
         Chem = pytest.importorskip("rdkit.Chem")
         scaffold = "Cc1cc2nc(-c3ccc(-c4nnc(N[*:1])s4)cc3)[nH]c2cc1C"
 
-        # Verify against real Kekule GT SMILES from acsomega.2c06142 (including ring numbering collisions 5d, 5e)
+        # Verify against real Kekule GT SMILES from acsomega.2c06142 (including ring numbering
+        # collisions 5d, 5e)
         cases = [
             ("5a", {"1": "C[*:1]"}, "N=1N=C(SC1NC)C=2C=CC(=CC2)C3=NC=4C=C(C(=CC4N3)C)C"),
-            ("5d", {"1": "Clc1ccccc1[*:1]"}, "CC1=CC2=C(C=C1C)N=C(N2)C1=CC=C(C=C1)C1=NN=C(NC2=CC=CC=C2Cl)S1"),
-            ("5e", {"1": "C1CCCCC1[*:1]"}, "CC1=CC2=C(C=C1C)N=C(N2)C1=CC=C(C=C1)C1=NN=C(NC2CCCCC2)S1"),
+            (
+                "5d",
+                {"1": "Clc1ccccc1[*:1]"},
+                "CC1=CC2=C(C=C1C)N=C(N2)C1=CC=C(C=C1)C1=NN=C(NC2=CC=CC=C2Cl)S1",
+            ),
+            (
+                "5e",
+                {"1": "C1CCCCC1[*:1]"},
+                "CC1=CC2=C(C=C1C)N=C(N2)C1=CC=C(C=C1)C1=NN=C(NC2CCCCC2)S1",
+            ),
         ]
         for cid, subs, gt_smiles in cases:
             assembled, err = assemble_markush_single(scaffold, subs)
             assert err is None, f"Failed for {cid}: {err}"
             assert assembled is not None
             assert "[*" not in assembled
-            assert Chem.MolToSmiles(Chem.MolFromSmiles(assembled), isomericSmiles=True) == Chem.MolToSmiles(
-                Chem.MolFromSmiles(gt_smiles), isomericSmiles=True
-            )
+            assert Chem.MolToSmiles(
+                Chem.MolFromSmiles(assembled), isomericSmiles=True
+            ) == Chem.MolToSmiles(Chem.MolFromSmiles(gt_smiles), isomericSmiles=True)
 
     def test_assemble_multiple_sites_symmetric_sites_and_hydrogen_capping(self):
         Chem = pytest.importorskip("rdkit.Chem")
         # Two distinct sites + H capping
         smi, err = assemble_markush_single("c1([*:1])ccc([*:2])cc1", {"1": "Cl[*:1]", "2": "H"})
         assert err is None
-        assert Chem.MolToSmiles(Chem.MolFromSmiles(smi)) == Chem.MolToSmiles(Chem.MolFromSmiles("Clc1ccccc1"))
+        assert Chem.MolToSmiles(Chem.MolFromSmiles(smi)) == Chem.MolToSmiles(
+            Chem.MolFromSmiles("Clc1ccccc1")
+        )
 
         # Symmetric two occurrences of [*:1]
         sym_smi, sym_err = assemble_markush_single("c1([*:1])ccc([*:1])cc1", {"[*:1]": "C[*:1]"})
         assert sym_err is None
-        assert Chem.MolToSmiles(Chem.MolFromSmiles(sym_smi)) == Chem.MolToSmiles(Chem.MolFromSmiles("Cc1ccc(C)cc1"))
+        assert Chem.MolToSmiles(Chem.MolFromSmiles(sym_smi)) == Chem.MolToSmiles(
+            Chem.MolFromSmiles("Cc1ccc(C)cc1")
+        )
 
     def test_batch_tool_isolates_errors_per_compound(self):
         pytest.importorskip("rdkit")
@@ -208,6 +225,7 @@ class TestMarkushChemistryTool:
 
     def test_assemble_markush_preserves_tetrahedral_chirality(self):
         from rdkit import Chem
+
         from ae.core.schema.domain_tools.chemistry import assemble_markush_single
 
         scaf = "c1ccc(Cn2c(C3=NN(c4ccccc4)[C@H]([*:1])C3)nc3ccccc32)cc1"
@@ -300,9 +318,9 @@ class TestMarkushChemistryTool:
 
     def test_markush_prefix_guidance_phase1_alignment_and_single_backward_compat(self):
         from ae.core.schema.domain_tools.chemistry import (
-            MarkushItemInput,
             _CHEMISTRY_STRUCTURED_HINT,
             _MARKUSH_POLICY_HINT,
+            MarkushItemInput,
         )
 
         # Prefix format & cycle rule in policy hint and field schema (no suffix example)

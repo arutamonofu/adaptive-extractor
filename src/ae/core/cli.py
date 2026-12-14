@@ -54,12 +54,10 @@ def run_cli_use_case(
     # 1. Load Settings
     try:
         settings = Settings.load(
-            config_path=args.config,
+            config_path=getattr(args, "config", None),
             dataset=getattr(args, "dataset", None),
             dataset_root=getattr(args, "dataset_root", None),
         )
-        if hasattr(args, "task") and args.task and hasattr(settings, "task"):
-            settings.task.name = args.task
     except FileNotFoundError as e:
         logger.error(f"Configuration file not found: {e}")
         print(f"Error: Configuration file not found: {e}", file=sys.stderr)
@@ -86,13 +84,26 @@ def run_cli_use_case(
 
     # 4. Handle Signals
     cancel_event = threading.Event()
+    prev_sigterm = None
+    prev_sigint = None
+    signals_installed = False
+
     def signal_handler(signum, frame):
-        logger.warning(f"Interrupt signal ({signum}) received. Initiating graceful shutdown...")
+        if cancel_event.is_set():
+            if signum == signal.SIGINT:
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                except ValueError:
+                    pass
+            raise KeyboardInterrupt
         cancel_event.set()
 
     try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
+        signals_installed = True
     except ValueError:
         pass  # If not in main thread
 
@@ -112,3 +123,12 @@ def run_cli_use_case(
     except Exception as e:
         logger.error(f"Unexpected error occurred: {e}", exc_info=True)
         return 1
+    finally:
+        if signals_installed:
+            try:
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+            except ValueError:
+                pass

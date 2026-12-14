@@ -31,14 +31,37 @@ _HYDROGEN_TOKENS = frozenset({"h", "[h]", "*-h", "h-*"})
 
 _MARKUSH_POLICY_HINT = (
     "TOOL `assemble_markush_smiles`:\n"
-    "- The document contains unexpanded Markush scaffolds or R-group fragments with attachment points (`[*:1]`, `[*:2]`, ...).\n"
+    "- The document contains unexpanded Markush scaffolds or R-group fragments with attachment "
+    "points (`[*:1]`, `[*:2]`, ...).\n"
     "- NEVER mentally concatenate or manually rewrite SMILES strings with `[*:n]` placeholders.\n"
-    "- Gather the complete core `scaffold_smiles` and each compound's substituent SMILES map (e.g. `{\"1\": \"[*:1]C\"}`, `{\"1\": \"[*:1]c1ccc(Cl)cc1\"}`), and call `assemble_markush_smiles` once per series in batch.\n"
-    "- PREFIX `[*:n]` RULE FOR CYCLES: Always place `[*:n]` as a prefix at the start of the substituent fragment (e.g. `[*:1]c1ccc(F)cc1`). In any cyclic SMILES notation `...1`, the ring-closing digit denotes the *last* atom of the ring, so appending `[*:1]` as a suffix (`c1...c1[*:1]`) shifts the attachment point from C-1 to the last ring atom and silently changes the positional isomer.\n"
-    "- VERIFY `attached_substituents` ECHO: After calling `assemble_markush_smiles`, verify each entry's `attached_substituents` (canonicalized rooted at `[*:n]` = position 1) against the substituent descriptions in the document; if any positional isomer or attachment site mismatches, immediately re-call `assemble_markush_smiles` with the corrected fragment.\n"
-    "- VARIABLE RING & INTRARING POSITIONS: If `Attachment Points` marks a site as `(variable ring position)` (`ring_variable`), the `[*:n]` position in `<visual>` `scaffold_smiles` is provisional — do NOT blindly attach substituents with explicit ring locants (e.g. `2-Me`, `4-Cl`) to it; prefer `resolve_iupac_to_smiles` when prose gives an explicit IUPAC name, or move `[*:n]` to the true ring locant in `scaffold_smiles` before calling `assemble_markush_smiles`. For intraring variable atoms (`degree >= 2`, e.g. `X = CH / N`), which cannot be assembled by terminal dummy substitution, substitute the actual ring atom into `scaffold_smiles` for each sub-series and assemble only terminal (`degree == 1`) substituents via `assemble_markush_smiles`.\n"
-    "- CROSS-CHECK VLM BLOCKS AGAINST PROSE/IUPAC: Always cross-check substituent positions, positional isomers, and scaffolds parsed in `<visual>` tables/schemes against explicit IUPAC names and compound descriptions in the document text/experimental section. If a `<visual>` block contradicts unambiguous chemical nomenclature in the prose, the text nomenclature takes precedence.\n"
-    "- NO DUMMY CALLS: Never invoke `assemble_markush_smiles` with placeholder/test `compound_id` values (such as `\"test\"`); only call it with real `compound_id`s from the document."
+    "- Gather the complete core `scaffold_smiles` and each compound's substituent SMILES map (e.g. "
+    "`{\"1\": \"[*:1]C\"}`, `{\"1\": \"[*:1]c1ccc(Cl)cc1\"}`), and call `assemble_markush_smiles` "
+    "once per series in batch.\n"
+    "- PREFIX `[*:n]` RULE FOR CYCLES: Always place `[*:n]` as a prefix at the start of the "
+    "substituent fragment (e.g. `[*:1]c1ccc(F)cc1`). In any cyclic SMILES notation `...1`, the "
+    "ring-closing digit denotes the *last* atom of the ring, so appending `[*:1]` as a suffix "
+    "(`c1...c1[*:1]`) shifts the attachment point from C-1 to the last ring atom and silently "
+    "changes the positional isomer.\n"
+    "- VERIFY `attached_substituents` ECHO: After calling `assemble_markush_smiles`, verify each "
+    "entry's `attached_substituents` (canonicalized rooted at `[*:n]` = position 1) against the "
+    "substituent descriptions in the document; if any positional isomer or attachment site "
+    "mismatches, immediately re-call `assemble_markush_smiles` with the corrected fragment.\n"
+    "- VARIABLE RING & INTRARING POSITIONS: If `Attachment Points` marks a site as `(variable ring "
+    "position)` (`ring_variable`), the `[*:n]` position in `<visual>` `scaffold_smiles` is "
+    "provisional — do NOT blindly attach substituents with explicit ring locants (e.g. `2-Me`, "
+    "`4-Cl`) to it; prefer `resolve_iupac_to_smiles` when prose gives an explicit IUPAC name, or "
+    "move `[*:n]` to the true ring locant in `scaffold_smiles` before calling "
+    "`assemble_markush_smiles`. For intraring variable atoms (`degree >= 2`, e.g. `X = CH / N`), "
+    "which cannot be assembled by terminal dummy substitution,"
+    " substitute the actual ring atom into `scaffold_smiles` for each sub-series and assemble only "
+    "terminal (`degree == 1`) substituents via `assemble_markush_smiles`.\n"
+    "- CROSS-CHECK VLM BLOCKS AGAINST PROSE/IUPAC: Always cross-check substituent positions, "
+    "positional isomers, and scaffolds parsed in `<visual>` tables/schemes against explicit IUPAC "
+    "names and compound descriptions in the document text/experimental section. If a `<visual>` "
+    "block contradicts unambiguous chemical nomenclature in the prose, the text nomenclature takes "
+    "precedence.\n"
+    "- NO DUMMY CALLS: Never invoke `assemble_markush_smiles` with placeholder/test `compound_id` "
+    "values (such as `\"test\"`); only call it with real `compound_id`s from the document."
 )
 
 
@@ -133,6 +156,44 @@ def _format_rooted_substituent(sub_str: str, map_num: int) -> Optional[str]:
     )
 
 
+def _molzip_attach(
+    Chem: Any,
+    rw: Any,
+    scaf_dummy_idx: int,
+    sub_mol: Any,
+    sub_dummy_idx: int,
+) -> Any:
+    """Attach ``sub_mol`` onto ``rw`` at ``scaf_dummy_idx`` via ``Chem.molzip``."""
+    saved_labels: list[tuple[int, int, int]] = []
+    for atom in rw.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            a_idx = atom.GetIdx()
+            saved_labels.append((a_idx, atom.GetAtomMapNum(), atom.GetIsotope()))
+            atom.SetAtomMapNum(0)
+            atom.SetIsotope(0)
+    rw.GetAtomWithIdx(scaf_dummy_idx).SetAtomMapNum(9999)
+
+    sub_copy = Chem.RWMol(sub_mol)
+    for atom in sub_copy.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            atom.SetAtomMapNum(0)
+            atom.SetIsotope(0)
+    sub_copy.GetAtomWithIdx(sub_dummy_idx).SetAtomMapNum(9999)
+
+    zipped = Chem.molzip(rw.GetMol(), sub_copy.GetMol())
+    rw_zipped = Chem.RWMol(zipped)
+    for orig_idx, amap, iso in saved_labels:
+        if orig_idx == scaf_dummy_idx:
+            continue
+        new_idx = orig_idx - 1 if orig_idx > scaf_dummy_idx else orig_idx
+        if 0 <= new_idx < rw_zipped.GetNumAtoms():
+            a = rw_zipped.GetAtomWithIdx(new_idx)
+            if a.GetAtomicNum() == 0:
+                a.SetAtomMapNum(amap)
+                a.SetIsotope(iso)
+    return rw_zipped
+
+
 def assemble_markush_single(
     scaffold_smiles: str,
     substituents: Dict[str, str],
@@ -166,6 +227,7 @@ def assemble_markush_single(
 
     rw = Chem.RWMol(scaf_mol)
     allow_scaf_unmapped = len(substituents or {}) == 1
+    used_hydrogen_capping = False
 
     try:
         for raw_key, raw_sub in (substituents or {}).items():
@@ -176,6 +238,7 @@ def assemble_markush_single(
                 return None, f"Empty substituent SMILES for attachment point {map_num}"
 
             sub_str = raw_sub.strip()
+            matched_any = False
 
             while True:
                 scaf_dummies = _find_dummy_atoms(
@@ -183,6 +246,7 @@ def assemble_markush_single(
                 )
                 if not scaf_dummies:
                     break
+                matched_any = True
                 scaf_dummy = scaf_dummies[0]
                 neighbors = list(scaf_dummy.GetNeighbors())
                 if len(neighbors) != 1:
@@ -191,10 +255,25 @@ def assemble_markush_single(
                         f"(got {len(neighbors)})"
                     )
                 scaf_nbr = neighbors[0]
-                scaf_bond = rw.GetBondBetweenAtoms(scaf_dummy.GetIdx(), scaf_nbr.GetIdx()).GetBondType()
+                scaf_bond = rw.GetBondBetweenAtoms(
+                    scaf_dummy.GetIdx(), scaf_nbr.GetIdx()
+                ).GetBondType()
 
                 if _is_hydrogen_substituent(sub_str, map_num):
-                    rw.RemoveAtom(scaf_dummy.GetIdx())
+                    if scaf_bond != Chem.BondType.SINGLE:
+                        return None, (
+                            f"Cannot cap non-single bond ({scaf_bond}) at [*:{map_num}] "
+                            f"with hydrogen"
+                        )
+                    used_hydrogen_capping = True
+                    if hasattr(Chem, "molzip"):
+                        h_mol = Chem.MolFromSmiles("[H][*:9999]")
+                        h_dummy_idx = next(
+                            a.GetIdx() for a in h_mol.GetAtoms() if a.GetAtomicNum() == 0
+                        )
+                        rw = _molzip_attach(Chem, rw, scaf_dummy.GetIdx(), h_mol, h_dummy_idx)
+                    else:
+                        rw.RemoveAtom(scaf_dummy.GetIdx())
                     continue
 
                 sub_mol = Chem.MolFromSmiles(sub_str)
@@ -216,48 +295,29 @@ def assemble_markush_single(
                         f"Substituent attachment dummy in {sub_str!r} must have degree 1"
                     )
                 sub_nbr_idx = sub_nbrs[0].GetIdx()
-                sub_bond = sub_mol.GetBondBetweenAtoms(sub_dummy.GetIdx(), sub_nbr_idx).GetBondType()
+                sub_bond = sub_mol.GetBondBetweenAtoms(
+                    sub_dummy.GetIdx(), sub_nbr_idx
+                ).GetBondType()
                 bond_type = sub_bond if sub_bond != Chem.BondType.SINGLE else scaf_bond
 
                 if bond_type == Chem.BondType.SINGLE and hasattr(Chem, "molzip"):
                     # Preserve tetrahedral chirality natively via RDKit molzip
-                    scaf_dummy_idx = scaf_dummy.GetIdx()
-                    saved_labels: list[tuple[int, int, int]] = []
-                    for atom in rw.GetAtoms():
-                        if atom.GetAtomicNum() == 0:
-                            a_idx = atom.GetIdx()
-                            saved_labels.append((a_idx, atom.GetAtomMapNum(), atom.GetIsotope()))
-                            atom.SetAtomMapNum(0)
-                            atom.SetIsotope(0)
-                    rw.GetAtomWithIdx(scaf_dummy_idx).SetAtomMapNum(9999)
-
-                    sub_copy = Chem.RWMol(sub_mol)
-                    for atom in sub_copy.GetAtoms():
-                        if atom.GetAtomicNum() == 0:
-                            atom.SetAtomMapNum(0)
-                            atom.SetIsotope(0)
-                    sub_copy.GetAtomWithIdx(sub_dummy.GetIdx()).SetAtomMapNum(9999)
-
-                    zipped = Chem.molzip(rw.GetMol(), sub_copy.GetMol())
-                    # Restore remaining dummy labels (indices >= scaf_dummy_idx shifted by -1)
-                    rw_zipped = Chem.RWMol(zipped)
-                    for orig_idx, amap, iso in saved_labels:
-                        if orig_idx == scaf_dummy_idx:
-                            continue
-                        new_idx = orig_idx - 1 if orig_idx > scaf_dummy_idx else orig_idx
-                        if 0 <= new_idx < rw_zipped.GetNumAtoms():
-                            a = rw_zipped.GetAtomWithIdx(new_idx)
-                            if a.GetAtomicNum() == 0:
-                                a.SetAtomMapNum(amap)
-                                a.SetIsotope(iso)
-                    rw = rw_zipped
+                    rw = _molzip_attach(Chem, rw, scaf_dummy.GetIdx(), sub_mol, sub_dummy.GetIdx())
                 else:
                     offset = rw.GetNumAtoms()
                     combo = Chem.RWMol(Chem.CombineMols(rw.GetMol(), sub_mol))
                     combo.AddBond(scaf_nbr.GetIdx(), offset + sub_nbr_idx, bond_type)
-                    for rm_idx in sorted((scaf_dummy.GetIdx(), offset + sub_dummy.GetIdx()), reverse=True):
+                    for rm_idx in sorted(
+                        (scaf_dummy.GetIdx(), offset + sub_dummy.GetIdx()), reverse=True
+                    ):
                         combo.RemoveAtom(rm_idx)
                     rw = combo
+
+            if not matched_any:
+                return None, (
+                    f"Attachment point [*:{map_num}] (key {raw_key!r}) not found in "
+                    f"scaffold {scaffold_smiles!r}"
+                )
 
         mol = rw.GetMol()
         unresolved = [
@@ -266,9 +326,15 @@ def assemble_markush_single(
             if a.GetAtomicNum() == 0
         ]
         if unresolved:
-            return None, f"Unresolved Markush attachment point(s) remaining: {sorted(set(unresolved))}"
+            return (
+                None,
+                f"Unresolved Markush attachment point(s) remaining: {sorted(set(unresolved))}",
+            )
 
         Chem.SanitizeMol(mol)
+        if used_hydrogen_capping:
+            mol = Chem.RemoveHs(mol)
+            Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
         return Chem.MolToSmiles(mol, isomericSmiles=True), None
     except Exception as exc:
         return None, f"Markush assembly failed: {exc}"
@@ -405,7 +471,9 @@ def _parse_json_like_arg(val: Any) -> Any:
 class MarkushItemInput(BaseModel):
     """Single compound R-group assignment for batch Markush assembly."""
 
-    compound_id: str = Field(description="Compound identifier matching the target compound row (e.g. '5a')")
+    compound_id: str = Field(
+        description="Compound identifier matching the target compound row (e.g. '5a')"
+    )
     substituents: Dict[str, str] = Field(
         description=(
             "Mapping from attachment point index (e.g. '1' or '[*:1]') to substituent SMILES "
@@ -470,15 +538,22 @@ def build_markush_assembly_tool(**_: Any) -> Any:
 
 _CHEMISTRY_STRUCTURED_HINT = (
     "CHEMICAL STRUCTURE CROSS-CHECK (VLM vs PROSE/IUPAC):\n"
-    "- Always cross-check substituent positions, positional isomers (e.g. 2-chloro-6-fluorophenyl vs "
-    "5-chloro-2-fluorophenyl, 6-methylpyridin-3-yl vs 2-methylpyridin-4-yl), and scaffolds parsed in "
-    "`<visual>` tables/registries against explicit IUPAC names and compound descriptions in the document "
+    "- Always cross-check substituent positions, positional isomers (e.g. 2-chloro-6-fluorophenyl "
+    "vs "
+    "5-chloro-2-fluorophenyl, 6-methylpyridin-3-yl vs 2-methylpyridin-4-yl), and scaffolds parsed "
+    "in "
+    "`<visual>` tables/registries against explicit IUPAC names and compound descriptions in the "
+    "document "
     "text/experimental section and any computed tool results (if present).\n"
-    "- For Markush tool results in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---`, verify each item's "
-    "`attached_substituents` echo (canonicalized rooted at `[*:n]` = position 1) against the document's "
+    "- For Markush tool results in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---`, verify each "
+    "item's "
+    "`attached_substituents` echo (canonicalized rooted at `[*:n]` = position 1) against the "
+    "document's "
     "substituent descriptions.\n"
-    "- If a `<visual>` SMILES contradicts unambiguous chemical nomenclature in the prose or authoritative "
-    "computed SMILES in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---` (when provided), the prose IUPAC "
+    "- If a `<visual>` SMILES contradicts unambiguous chemical nomenclature in the prose or "
+    "authoritative "
+    "computed SMILES in `--- COMPUTED TOOL RESULTS (AUTHORITATIVE) ---` (when provided), the prose "
+    "IUPAC "
     "nomenclature / computed SMILES takes precedence."
 )
 
@@ -496,14 +571,20 @@ def get_markush_assembly_tool_provider() -> RegisteredToolProvider:
 
 _IUPAC_POLICY_HINT = (
     "TOOL `resolve_iupac_to_smiles`:\n"
-    "- Use this tool when a compound is described by an explicit IUPAC chemical name in prose or the "
-    "experimental section without a ready SMILES, OR when prose specifies explicit substituent locants "
-    "(e.g., `2-chloro-6-fluorophenyl`, `3-chloro-2-fluorophenyl`, `6-methylpyridin-3-yl`) so you can "
+    "- Use this tool when a compound is described by an explicit IUPAC chemical name in prose or "
+    "the "
+    "experimental section without a ready SMILES, OR when prose specifies explicit substituent "
+    "locants "
+    "(e.g., `2-chloro-6-fluorophenyl`, `3-chloro-2-fluorophenyl`, `6-methylpyridin-3-yl`) so you "
+    "can "
     "verify/override `<visual>` OCSR SMILES against positional isomer errors.\n"
-    "- Batch all needed IUPAC names into a single `resolve_iupac_to_smiles` call (prefer `items` with "
+    "- Batch all needed IUPAC names into a single `resolve_iupac_to_smiles` call (prefer `items` "
+    "with "
     "`compound_id` and `iupac_name` when compound IDs are known, or `iupac_names`).\n"
-    "- Calling `resolve_iupac_to_smiles` does NOT replace `assemble_markush_smiles`: if the document "
-    "also contains target R-group series with `[*:n]` Markush scaffolds, still call `assemble_markush_smiles`."
+    "- Calling `resolve_iupac_to_smiles` does NOT replace `assemble_markush_smiles`: if the "
+    "document "
+    "also contains target R-group series with `[*:n]` Markush scaffolds, still call "
+    "`assemble_markush_smiles`."
 )
 
 
@@ -524,12 +605,15 @@ class ResolveIupacBatchInput(BaseModel):
 
     iupac_names: Optional[List[str]] = Field(
         default=None,
-        description="List of IUPAC chemical names to convert into canonical SMILES strings via OPSIN",
+        description=(
+            "List of IUPAC chemical names to convert into canonical SMILES strings via OPSIN"
+        ),
     )
     items: Optional[List[IupacNameItemInput]] = Field(
         default=None,
         description=(
-            "Optional list of {compound_id, iupac_name} entries so resolved SMILES preserve compound_id mapping"
+            "Optional list of {compound_id, iupac_name} entries so resolved SMILES preserve "
+            "compound_id mapping"
         ),
     )
 
@@ -651,6 +735,8 @@ def _invoke_py2opsin_with_timeout(
     uncached_names: List[str],
     tmp_fpath: str,
     timeout_s: float,
+    *,
+    semaphore: Optional[threading.Semaphore] = None,
 ) -> Any:
     """Run py2opsin in a daemon thread with timeout so a hung JVM never deadlocks callers."""
     return opsin_runner.invoke_py2opsin_with_timeout(
@@ -658,6 +744,7 @@ def _invoke_py2opsin_with_timeout(
         uncached_names,
         tmp_fpath=tmp_fpath,
         timeout_s=timeout_s,
+        semaphore=semaphore,
     )
 
 
@@ -685,6 +772,7 @@ def resolve_iupac_batch(
 ) -> Dict[str, Any]:
     """Convert a batch of IUPAC chemical names (optionally keyed by compound_id) via py2opsin."""
     entries: List[Tuple[Optional[str], str]] = []
+    empty_item_errors: List[Dict[str, str]] = []
     for item in items or []:
         if isinstance(item, BaseModel):
             item_dict = item.model_dump()
@@ -698,6 +786,14 @@ def resolve_iupac_batch(
         name = str(raw_name).strip() if raw_name is not None else ""
         if name:
             entries.append((cid, name))
+        else:
+            err_out: Dict[str, str] = {
+                "iupac_name": name,
+                "error": "Empty IUPAC name provided.",
+            }
+            if cid is not None:
+                err_out["compound_id"] = cid
+            empty_item_errors.append(err_out)
 
     for raw_name in iupac_names or []:
         name = str(raw_name).strip()
@@ -705,6 +801,8 @@ def resolve_iupac_batch(
             entries.append((None, name))
 
     if not entries:
+        if empty_item_errors:
+            return {"resolved": [], "errors": empty_item_errors}
         return {"resolved": [], "errors": [{"iupac_name": "", "error": "No IUPAC names provided."}]}
 
     name_to_key = {name: _normalize_iupac_cache_key(name) for _, name in entries}
@@ -751,12 +849,12 @@ def resolve_iupac_batch(
                 or batch_res.io_errors.get(key)
                 or "OPSIN could not parse IUPAC name"
             )
-            err_out: Dict[str, str] = {"iupac_name": name, "error": err_text}
+            err_out = {"iupac_name": name, "error": err_text}
             if cid is not None:
                 err_out["compound_id"] = cid
             errors.append(err_out)
 
-    return {"resolved": resolved, "errors": errors}
+    return {"resolved": resolved, "errors": empty_item_errors + errors}
 
 
 def build_iupac_to_smiles_tool(**_: Any) -> Any:
@@ -774,8 +872,10 @@ def build_iupac_to_smiles_tool(**_: Any) -> Any:
         func=_run_resolve,
         name="resolve_iupac_to_smiles",
         description=(
-            "Convert a batch of IUPAC chemical names into canonical SMILES strings using local OPSIN "
-            "(py2opsin) + RDKit. Useful when SMILES is missing or when cross-checking prose IUPAC names."
+            "Convert a batch of IUPAC chemical names into canonical SMILES strings using local "
+            "OPSIN "
+            "(py2opsin) + RDKit. Useful when SMILES is missing or when cross-checking prose IUPAC "
+            "names."
         ),
         args_schema=ResolveIupacBatchInput,
     )

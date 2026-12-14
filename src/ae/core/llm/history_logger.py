@@ -20,6 +20,13 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.outputs import LLMResult
 from pydantic import BaseModel
 
+from ae.core.llm.pricing import (
+    compute_usage_cost,
+    extract_usage_tokens,
+    is_reasoning_included_in_output,
+)
+from ae.core.utils import atomic_write_json
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_STREAM_BUFFER_CHARS = 2_000_000
@@ -41,6 +48,7 @@ _PRESERVED_ENTRY_FIELDS = (
     "tool_calls",
     "finish_reason",
     "usage",
+    "cost_usd",
     "error",
     "partial_output",
     "llm_run_id",
@@ -56,15 +64,17 @@ def get_extraction_log_context() -> Dict[str, Any]:
 
 
 def update_extraction_log_context(**kwargs: Any) -> None:
-    """Update fields in the current extraction LLM logging context in-place."""
+    """Update fields in the current extraction LLM logging context (copy-on-write)."""
     ctx = _LOG_CONTEXT.get()
     if ctx is None:
         return
+    updated = dict(ctx)
     for key, value in kwargs.items():
         if value is None:
-            ctx.pop(key, None)
+            updated.pop(key, None)
         else:
-            ctx[key] = value
+            updated[key] = value
+    _LOG_CONTEXT.set(updated)
 
 
 @contextmanager
@@ -310,6 +320,14 @@ class LLMHistoryRecorder:
         self._file_limit_warned: bool = False
         self._seen_run_keys: deque[tuple[str, str, str]] = deque(maxlen=4096)
         self._seen_run_keys_set: set[tuple[str, str, str]] = set()
+        self._cost_usd_total: float = 0.0
+        self._cost_by_doc: Dict[str, float] = {}
+        self._tokens_by_doc: Dict[str, Dict[str, int]] = {}
+        self._prompt_tokens_total: int = 0
+        self._completion_tokens_total: int = 0
+        self._cached_tokens_total: int = 0
+        self._reasoning_tokens_total: int = 0
+        self._billed_calls: int = 0
 
     @property
     def recorded_count(self) -> int:
@@ -384,6 +402,77 @@ class LLMHistoryRecorder:
                 self._buffer.append(cleaned)
                 self._recorded_count += 1
 
+            self._accumulate_usage_unlocked(cleaned)
+
+    def _accumulate_usage_unlocked(self, cleaned: Dict[str, Any]) -> None:
+        usage = cleaned.get("usage")
+        raw_cost = cleaned.get("cost_usd")
+        model_name = cleaned.get("model")
+        provider_name = str(cleaned.get("provider") or "").lower()
+
+        entry_cost: float = 0.0
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+            entry_cost = max(0.0, float(raw_cost))
+        elif usage is not None:
+            reasoning_included = is_reasoning_included_in_output(provider_name, usage)
+            entry_cost = compute_usage_cost(
+                model_name,
+                usage,
+                reasoning_included_in_output=reasoning_included,
+            )
+
+        self._cost_usd_total += entry_cost
+        self._billed_calls += 1
+
+        tokens = extract_usage_tokens(usage) if usage is not None else None
+        if tokens is not None:
+            self._prompt_tokens_total += int(tokens["prompt_tokens"])
+            self._completion_tokens_total += int(tokens["completion_tokens"])
+            self._cached_tokens_total += int(tokens["cached_tokens"])
+            self._reasoning_tokens_total += int(tokens["reasoning_tokens"])
+
+        doc_id = cleaned.get("doc_id")
+        if isinstance(doc_id, str) and doc_id.strip():
+            key = doc_id.strip()
+            self._cost_by_doc[key] = round(self._cost_by_doc.get(key, 0.0) + entry_cost, 8)
+            if tokens is not None:
+                doc_tok = self._tokens_by_doc.setdefault(
+                    key,
+                    {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": 0,
+                    },
+                )
+                doc_tok["prompt_tokens"] += int(tokens["prompt_tokens"])
+                doc_tok["completion_tokens"] += int(tokens["completion_tokens"])
+                doc_tok["cached_tokens"] += int(tokens["cached_tokens"])
+                doc_tok["reasoning_tokens"] += int(tokens["reasoning_tokens"])
+
+    def get_cost_summary(self) -> Dict[str, Any]:
+        """Return aggregated USD cost and token totals across recorded calls."""
+        with self._lock:
+            doc_count = len(self._cost_by_doc)
+            cost_per_doc = (self._cost_usd_total / doc_count) if doc_count > 0 else 0.0
+            return {
+                "cost_usd_total": round(self._cost_usd_total, 8),
+                "cost_usd_per_doc": round(cost_per_doc, 8),
+                "doc_count": doc_count,
+                "cost_by_doc": dict(self._cost_by_doc),
+                "tokens_by_doc": {k: dict(v) for k, v in self._tokens_by_doc.items()},
+                "calls": self._billed_calls,
+                "prompt_tokens": self._prompt_tokens_total,
+                "completion_tokens": self._completion_tokens_total,
+                "cached_tokens": self._cached_tokens_total,
+                "reasoning_tokens": self._reasoning_tokens_total,
+            }
+
+    def get_doc_cost(self, doc_id: str) -> float:
+        """Return accumulated USD cost recorded for ``doc_id``."""
+        with self._lock:
+            return round(float(self._cost_by_doc.get(str(doc_id).strip(), 0.0)), 8)
+
     def _ensure_stream_open_unlocked(self) -> bool:
         if self._stream_file is not None:
             return True
@@ -391,7 +480,8 @@ class LLMHistoryRecorder:
             return False
         try:
             self._stream_path.parent.mkdir(parents=True, exist_ok=True)
-            self._stream_file = open(self._stream_path, "a", encoding="utf-8")
+            # Keep stream handle open across writes until close()
+            self._stream_file = open(self._stream_path, "a", encoding="utf-8")  # noqa: SIM115
             return True
         except Exception as exc:
             logger.warning(f"Failed opening LLM history stream {self._stream_path}: {exc}")
@@ -457,16 +547,7 @@ class LLMHistoryRecorder:
         if not entries:
             return 0
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = output_path.with_suffix(".json.tmp")
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(entries, f, ensure_ascii=False, indent=2)
-            temp_path.replace(output_path)
-        except Exception:
-            if temp_path.exists():
-                temp_path.unlink()
-            raise
+        atomic_write_json(output_path, entries, ensure_ascii=False, indent=2)
 
         logger.info(f"Saved {len(entries)} LLM calls to {output_path}")
         return len(entries)
@@ -487,9 +568,28 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         self.default_source = default_source
 
         self._lock = threading.Lock()
+        self._attempt_state = threading.local()
         self._active_runs: Dict[str, Dict[str, Any]] = {}
         self._seen_run_ids: deque[str] = deque(maxlen=512)
         self._seen_run_id_set: set[str] = set()
+
+    def reset_attempt_state(self) -> None:
+        """Reset per-thread attempt telemetry flags before an LLM call."""
+        self._attempt_state.callback_invoked = False
+        self._attempt_state.last_run_id = None
+        self._attempt_state.llm_error_recorded_run_id = None
+        self._attempt_state.last_finish_reason = None
+
+    def get_attempt_state(self) -> Dict[str, Any]:
+        """Return per-thread attempt telemetry captured by this callback handler."""
+        return {
+            "callback_invoked": bool(getattr(self._attempt_state, "callback_invoked", False)),
+            "last_run_id": getattr(self._attempt_state, "last_run_id", None),
+            "llm_error_recorded_run_id": getattr(
+                self._attempt_state, "llm_error_recorded_run_id", None
+            ),
+            "last_finish_reason": getattr(self._attempt_state, "last_finish_reason", None),
+        }
 
     def _mark_seen(self, run_key: str) -> bool:
         """Return True if run_key was not yet seen, and register it in bounded history."""
@@ -515,6 +615,9 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
     ) -> None:
         run_key = str(run_id)
         ctx = get_extraction_log_context()
+        self._attempt_state.callback_invoked = True
+        self._attempt_state.last_run_id = run_key
+        self._attempt_state.last_finish_reason = None
         update_extraction_log_context(
             callback_invoked=True,
             last_run_id=run_key,
@@ -702,7 +805,19 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                 else finish_reason
             )
             if norm_fr:
+                self._attempt_state.last_finish_reason = str(norm_fr)
                 update_extraction_log_context(last_finish_reason=str(norm_fr))
+
+        cost_usd: Optional[float] = None
+        if usage is not None:
+            reasoning_included = is_reasoning_included_in_output(run_info.get("provider"), usage)
+            cost_usd = compute_usage_cost(
+                model_name,
+                usage,
+                reasoning_included_in_output=reasoning_included,
+            )
+            if isinstance(usage, dict) and "cost" not in usage:
+                usage["cost"] = round(cost_usd, 8)
 
         entry: Dict[str, Any] = {
             "timestamp": run_info["timestamp"],
@@ -721,6 +836,7 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
             "tool_calls": tool_calls or None,
             "finish_reason": finish_reason,
             "usage": usage,
+            "cost_usd": round(cost_usd, 8) if cost_usd is not None else None,
             "llm_run_id": run_key,
             "kwargs": run_info["kwargs"],
         }
@@ -735,7 +851,14 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         run_key = str(run_id)
-        update_extraction_log_context(llm_error_recorded_run_id=run_key)
+        self._attempt_state.callback_invoked = True
+        self._attempt_state.last_run_id = run_key
+        self._attempt_state.llm_error_recorded_run_id = run_key
+        update_extraction_log_context(
+            callback_invoked=True,
+            last_run_id=run_key,
+            llm_error_recorded_run_id=run_key,
+        )
         with self._lock:
             if not self._mark_seen(f"err:{run_key}"):
                 return
@@ -765,19 +888,12 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         latency_s = round(time.perf_counter() - run_info["start_time"], 4)
         partial_output = "".join(run_info["stream_chunks"]) if run_info["stream_chunks"] else None
 
+        resp_meta = getattr(error, "response_metadata", None)
         finish_reason = (
             getattr(error, "finish_reason", None)
             or getattr(error, "stop_reason", None)
-            or (
-                getattr(error, "response_metadata", None).get("finish_reason")
-                if isinstance(getattr(error, "response_metadata", None), dict)
-                else None
-            )
-            or (
-                getattr(error, "response_metadata", None).get("stop_reason")
-                if isinstance(getattr(error, "response_metadata", None), dict)
-                else None
-            )
+            or (resp_meta.get("finish_reason") if isinstance(resp_meta, dict) else None)
+            or (resp_meta.get("stop_reason") if isinstance(resp_meta, dict) else None)
         )
         if finish_reason:
             norm_fr = (
@@ -786,6 +902,7 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                 else finish_reason
             )
             if norm_fr:
+                self._attempt_state.last_finish_reason = str(norm_fr)
                 update_extraction_log_context(last_finish_reason=str(norm_fr))
 
         entry: Dict[str, Any] = {
@@ -827,19 +944,8 @@ def save_history(lm: Any, output_path: Path) -> int:
     if not hasattr(lm, "history") or not lm.history:
         return 0
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     clean_history = [_clean_for_json(_clean_entry(entry)) for entry in lm.history]
-
-    temp_path = output_path.with_suffix(".json.tmp")
-    try:
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(clean_history, f, ensure_ascii=False, indent=2)
-        temp_path.replace(output_path)
-    except Exception:
-        if temp_path.exists():
-            temp_path.unlink()
-        raise
+    atomic_write_json(output_path, clean_history, ensure_ascii=False, indent=2)
 
     logger.info(f"Saved {len(clean_history)} LLM calls to {output_path}")
     return len(clean_history)

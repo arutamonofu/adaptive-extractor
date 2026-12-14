@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from .validators import _resolve_dotted_callable
 
@@ -219,7 +219,9 @@ class ExtractionToolRegistry:
         key = name.strip()
         return key in self._providers or key in self._lazy_providers
 
-    def resolve(self, spec: Union[str, Dict[str, Any], ExtractionToolSpec]) -> RegisteredToolProvider:
+    def resolve(
+        self, spec: Union[str, Dict[str, Any], ExtractionToolSpec]
+    ) -> RegisteredToolProvider:
         """Resolve ``spec`` into a RegisteredToolProvider."""
         norm = normalize_tool_spec(spec)
         if norm.name in self._providers:

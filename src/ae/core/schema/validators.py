@@ -12,7 +12,7 @@ import inspect
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Tuple, Union
 
 OnErrorPolicy = Literal["retry", "nullify", "warn"]
 _VALID_ON_ERROR_POLICIES = frozenset({"retry", "nullify", "warn"})
@@ -554,6 +554,7 @@ def compare_field_values_via_validator(
             return raw, (None if raw else "validator_mismatch")
         return None, None
 
+    params: Mapping[str, inspect.Parameter]
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -578,12 +579,14 @@ def compare_field_values_via_validator(
         ignore_values=spec.ignore_values,
     )
     try:
-        res_a = validate_field_value(canon_spec, val_a, required=True)
-        res_b = validate_field_value(canon_spec, val_b, required=True)
+        res_a = validate_field_value(canon_spec, val_a, required=True, registry=reg)
+        res_b = validate_field_value(canon_spec, val_b, required=True, registry=reg)
     except Exception:
         return None, None
 
-    if not (res_a.valid and res_a.value is not None) or not (res_b.valid and res_b.value is not None):
+    if not (res_a.valid and res_a.value is not None) or not (
+        res_b.valid and res_b.value is not None
+    ):
         return False, "invalid_value"
 
     if res_a.value == res_b.value:

@@ -51,7 +51,9 @@ class TestCoreDeclarativeValidators:
             params={"substrings": ["[Unparsed", "TODO"], "case_sensitive": False},
         )
         assert validate_field_value(sub_spec, "valid text", field_name="note").valid is True
-        assert validate_field_value(sub_spec, "contains todo item", field_name="note").valid is False
+        assert (
+            validate_field_value(sub_spec, "contains todo item", field_name="note").valid is False
+        )
 
     def test_regex_non_empty_and_length(self):
         regex_spec = FieldValidatorSpec(
@@ -62,8 +64,14 @@ class TestCoreDeclarativeValidators:
         assert validate_field_value(regex_spec, "ab-123", field_name="code").valid is False
 
         non_empty_spec = FieldValidatorSpec(name="non_empty")
-        assert validate_field_value(non_empty_spec, "   ", field_name="code", required=False).valid is False
-        assert validate_field_value(non_empty_spec, None, field_name="code", required=False).valid is True
+        assert (
+            validate_field_value(non_empty_spec, "   ", field_name="code", required=False).valid
+            is False
+        )
+        assert (
+            validate_field_value(non_empty_spec, None, field_name="code", required=False).valid
+            is True
+        )
 
         len_spec = FieldValidatorSpec(name="length", params={"min_length": 2, "max_length": 5})
         assert validate_field_value(len_spec, "abc", field_name="code").valid is True
@@ -73,7 +81,9 @@ class TestCoreDeclarativeValidators:
     def test_custom_registration_and_dotted_callable(self):
         register_field_validator(
             "starts_with_cif",
-            lambda v: FieldValidationResult(valid=str(v).startswith("data_"), value=v, error="must start with data_"),
+            lambda v: FieldValidationResult(
+                valid=str(v).startswith("data_"), value=v, error="must start with data_"
+            ),
         )
         try:
             spec = FieldValidatorSpec(name="starts_with_cif")
@@ -100,7 +110,10 @@ class TestSmilesDomainValidator:
         spec = FieldValidatorSpec(name="smiles")
 
         assert validate_field_value(spec, "CCO", field_name="smiles", required=False).valid is True
-        assert validate_field_value(spec, "c1ccccc1", field_name="smiles", required=False).valid is True
+        assert (
+            validate_field_value(spec, "c1ccccc1", field_name="smiles", required=False).valid
+            is True
+        )
         assert validate_field_value(spec, None, field_name="smiles", required=False).valid is True
         assert validate_field_value(spec, "", field_name="smiles", required=False).valid is True
         # Missing-value sentinel allowed for optional fields by default
@@ -122,10 +135,14 @@ class TestSmilesDomainValidator:
 
     def test_smiles_validator_options_dummy_fragments_canonicalize(self):
         allow_dummy = FieldValidatorSpec(name="smiles", params={"allow_dummy_atoms": True})
-        assert validate_field_value(allow_dummy, "c1ccc([*:1])cc1", field_name="smiles").valid is True
+        assert (
+            validate_field_value(allow_dummy, "c1ccc([*:1])cc1", field_name="smiles").valid is True
+        )
 
         no_frags = FieldValidatorSpec(name="smiles", params={"allow_fragments": False})
-        assert validate_field_value(no_frags, "CC(=O)[O-].[Na+]", field_name="smiles").valid is False
+        assert (
+            validate_field_value(no_frags, "CC(=O)[O-].[Na+]", field_name="smiles").valid is False
+        )
 
         canon_spec = FieldValidatorSpec(name="smiles", params={"canonicalize": True})
         res = validate_field_value(canon_spec, "OCC", field_name="smiles")
@@ -133,7 +150,9 @@ class TestSmilesDomainValidator:
         assert res.value == "CCO"
 
     def test_chemistry_module_is_lazy_loaded(self, monkeypatch):
-        monkeypatch.delitem(sys.modules, "ae.core.schema.domain_validators.chemistry", raising=False)
+        monkeypatch.delitem(
+            sys.modules, "ae.core.schema.domain_validators.chemistry", raising=False
+        )
         cfg = SchemaConfig(
             name="materials_task",
             fields={
@@ -161,7 +180,9 @@ class TestSchemaConfigAndModelsIntegration:
         )
         with_format = SchemaConfig(
             name="chem",
-            fields={"smiles": FieldSpec(type=str, description="SMILES", required=False, format="smiles")},
+            fields={
+                "smiles": FieldSpec(type=str, description="SMILES", required=False, format="smiles")
+            },
             compare_fields=["smiles"],
         )
         with_refined = SchemaConfig(
@@ -189,7 +210,9 @@ class TestSchemaConfigAndModelsIntegration:
         # Schema without format/validators keeps identical canonical hash
         rebuilt = SchemaConfig(
             name="chem",
-            fields={"smiles": FieldSpec(type=str, description="SMILES", required=False, validators=[])},
+            fields={
+                "smiles": FieldSpec(type=str, description="SMILES", required=False, validators=[])
+            },
             compare_fields=["smiles"],
         )
         assert base.get_schema_hash() == rebuilt.get_schema_hash()
@@ -232,7 +255,10 @@ fields:
         save_schema_to_yaml(loaded, saved_path)
         reloaded = load_schema_from_yaml(saved_path)
         assert reloaded.fields["smiles"].format == "smiles"
-        assert [v.name for v in reloaded.fields["smiles"].get_effective_validators()] == ["smiles", "not_regex"]
+        assert [v.name for v in reloaded.fields["smiles"].get_effective_validators()] == [
+            "smiles",
+            "not_regex",
+        ]
 
     def test_schema_validate_catches_bad_validator_configs(self):
         bad_fmt = SchemaConfig(
@@ -261,7 +287,9 @@ fields:
             name="chem_gemini",
             fields={
                 "compound_id": FieldSpec(type=str, description="ID"),
-                "smiles": FieldSpec(type=str, description="SMILES", required=False, format="smiles"),
+                "smiles": FieldSpec(
+                    type=str, description="SMILES", required=False, format="smiles"
+                ),
             },
             compare_fields=["compound_id"],
         )
@@ -285,8 +313,9 @@ fields:
         assert rec is not None
         assert rec.smiles == "LEGACY_OR_DIRTY_SMILES"
 
-
-    def test_validate_smiles_canonicalize_matches_benzimidazole_tautomers_and_preserves_chirality(self):
+    def test_validate_smiles_canonicalize_matches_benzimidazole_tautomers_and_preserves_chirality(
+        self,
+    ):
         from ae.core.schema.domain_validators.chemistry import validate_smiles
 
         pred_8a = "O=[N+]([O-])c1ccc2[nH]c(-c3ccc(Nc4nc(-c5ccccc5)nc5ccccc45)cc3)nc2c1"
@@ -298,7 +327,10 @@ fields:
 
         chiral_a = "c1ccc(Cn2c(C3=NN(c4ccccc4)[C@H](c4ccccc4)C3)nc3ccccc32)cc1"
         chiral_b = "c1ccc(Cn2c(C3=NN(c4ccccc4)[C@@H](c4ccccc4)C3)nc3ccccc32)cc1"
-        assert validate_smiles(chiral_a, canonicalize=True).value != validate_smiles(chiral_b, canonicalize=True).value
+        assert (
+            validate_smiles(chiral_a, canonicalize=True).value
+            != validate_smiles(chiral_b, canonicalize=True).value
+        )
 
     def test_smiles_isomeric_flag_and_compare_contract(self):
         from ae.core.schema.domain_validators.chemistry import validate_smiles
@@ -319,10 +351,16 @@ fields:
 
         # 2D match when one side has unassigned E/Z or R/S -> (True, None)
         assert compare_field_values_via_validator(spec_default, ez_flat, ez_e) == (True, None)
-        assert compare_field_values_via_validator(spec_default, "CC(O)CC", "C[C@H](O)CC") == (True, None)
+        assert compare_field_values_via_validator(spec_default, "CC(O)CC", "C[C@H](O)CC") == (
+            True,
+            None,
+        )
 
         # Explicit stereo conflict -> (False, "stereo_diff")
-        assert compare_field_values_via_validator(spec_default, ez_e, ez_z) == (False, "stereo_diff")
+        assert compare_field_values_via_validator(spec_default, ez_e, ez_z) == (
+            False,
+            "stereo_diff",
+        )
         assert compare_field_values_via_validator(spec_default, "C[C@H](O)CC", "C[C@@H](O)CC") == (
             False,
             "stereo_diff",
@@ -330,7 +368,10 @@ fields:
 
         # ignore_unassigned_stereo=False rejects missing stereo on one side
         spec_strict = FieldValidatorSpec(name="smiles", params={"ignore_unassigned_stereo": False})
-        assert compare_field_values_via_validator(spec_strict, ez_flat, ez_e) == (False, "stereo_diff")
+        assert compare_field_values_via_validator(spec_strict, ez_flat, ez_e) == (
+            False,
+            "stereo_diff",
+        )
 
         # isomeric=False treats (E) vs (Z) as equivalent
         spec_flat = FieldValidatorSpec(name="smiles", params={"isomeric": False})
@@ -351,14 +392,19 @@ fields:
         def upper_canon(val: str, canonicalize: bool = False, **_: object) -> FieldValidationResult:
             if not isinstance(val, str) or not val.strip():
                 return FieldValidationResult(valid=False, value=val, error="empty")
-            return FieldValidationResult(valid=True, value=val.strip().upper() if canonicalize else val)
+            return FieldValidationResult(
+                valid=True, value=val.strip().upper() if canonicalize else val
+            )
 
         register_field_validator("upper_canon_test", upper_canon)
         try:
             spec = FieldValidatorSpec(name="upper_canon_test")
             assert supports_value_comparison(spec) is True
             assert compare_field_values_via_validator(spec, "abc", " ABC ") == (True, None)
-            assert compare_field_values_via_validator(spec, "abc", "xyz") == (False, "canonical_mismatch")
+            assert compare_field_values_via_validator(spec, "abc", "xyz") == (
+                False,
+                "canonical_mismatch",
+            )
             assert compare_field_values_via_validator(spec, 123, "abc") == (False, "invalid_value")
         finally:
             unregister_field_validator("upper_canon_test")
@@ -381,7 +427,9 @@ class TestUnitNumericQuantityAndComputeValidators:
         for u in ("µg/mL", "µg mL-1", "ug mL^-1", "µg·mL⁻¹", "µM", "uM", "mg/L"):
             assert validate_field_value(spec, u, field_name="target_units").valid is True
 
-        assert validate_field_value(spec, "not_a_unit_xyz", field_name="target_units").valid is False
+        assert (
+            validate_field_value(spec, "not_a_unit_xyz", field_name="target_units").valid is False
+        )
         assert validate_field_value(spec, "123", field_name="target_units").valid is False
 
         assert compare_field_values_via_validator(spec, "µg mL-1", "µg/mL") == (True, None)
@@ -415,10 +463,16 @@ class TestUnitNumericQuantityAndComputeValidators:
             assert validate_field_value(spec, val, field_name="target_value").valid is True
 
         assert validate_field_value(spec, "10–5", field_name="target_value").valid is False
-        assert validate_field_value(spec, "N/A", field_name="target_value", required=True).valid is False
+        assert (
+            validate_field_value(spec, "N/A", field_name="target_value", required=True).valid
+            is False
+        )
 
         assert compare_field_values_via_validator(spec, "19,1", "19.1") == (True, None)
-        assert compare_field_values_via_validator(spec, "12,50 ± 0,40", "12.5 ± 0.4") == (True, None)
+        assert compare_field_values_via_validator(spec, "12,50 ± 0,40", "12.5 ± 0.4") == (
+            True,
+            None,
+        )
         assert compare_field_values_via_validator(spec, "10–25", "10-25") == (True, None)
         # Inequality must NOT equal bare number
         assert compare_field_values_via_validator(spec, "> 128", "128") == (
@@ -522,7 +576,8 @@ compute_validators:
         )
 
         # Thousands separator vs decimal comma vs mixed European/US
-        # Auto mode (thousands_sep=None): ambiguous single comma + 3 digits ("1,000", "1,250") escalates
+        # Auto mode (thousands_sep=None): ambiguous single comma + 3 digits ("1,000", "1,250")
+        # escalates
         assert parse_numeric_quantity("1,250")[0] is None
         assert parse_numeric_quantity("1,000")[0] is None
         assert compare_numeric_quantity_values("1,250", "1.25") == (None, None)
@@ -533,7 +588,10 @@ compute_validators:
         assert parse_numeric_quantity("1,250", thousands_sep=False)[0].value == 1.25
         assert parse_numeric_quantity("1,000", thousands_sep=False)[0].value == 1.0
         assert compare_numeric_quantity_values("1,250", "1.25", thousands_sep=False) == (True, None)
-        assert compare_numeric_quantity_values("1,250", "1250", thousands_sep=False) == (False, "numeric_mismatch")
+        assert compare_numeric_quantity_values("1,250", "1250", thousands_sep=False) == (
+            False,
+            "numeric_mismatch",
+        )
         assert compare_numeric_quantity_values("1,000", "1.0", thousands_sep=False) == (True, None)
 
         # Explicit thousands_sep=True parses US grouping and rejects malformed "1,23.45"
@@ -570,8 +628,18 @@ compute_validators:
         col_specs = [
             {"name": "compute_validators", "expression": "value > 0 and val == 2 and x == 5"},
         ]
-        assert validate_record_compute_validators({"value": "10", "val": "2", "x": "5"}, col_specs)[0].valid is True
-        assert validate_record_compute_validators({"value": "-1", "val": "2", "x": "5"}, col_specs)[0].valid is False
+        assert (
+            validate_record_compute_validators({"value": "10", "val": "2", "x": "5"}, col_specs)[
+                0
+            ].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"value": "-1", "val": "2", "x": "5"}, col_specs)[
+                0
+            ].valid
+            is False
+        )
 
         ineq_specs = [
             {"name": "compute_validators", "expression": "MIC > 0 and MIC <= 10000"},
@@ -589,7 +657,17 @@ compute_validators:
             assert validate_field_value(spec, code, field_name="unit").valid is False
 
         # Known dimensional units with implicit positive exponents and mcg/multi-slash work
-        for u in ("cm2", "m2", "m/s2", "W/m2", "N/mm2", "mcg/mL", "mg/kg/day", "mcg/kg/day", "mg/m2/day"):
+        for u in (
+            "cm2",
+            "m2",
+            "m/s2",
+            "W/m2",
+            "N/mm2",
+            "mcg/mL",
+            "mg/kg/day",
+            "mcg/kg/day",
+            "mg/m2/day",
+        ):
             assert validate_field_value(spec, u, field_name="unit").valid is True
 
         assert compare_unit_values("mcg/mL", "µg/mL") == (True, None)
@@ -655,14 +733,24 @@ compute_validators:
 
         # 2. Unparseable garbage strings fail instead of silently passing via TypeError catch
         specs = [{"name": "compute_validators", "expression": "MIC > 0 and pMIC > 0"}]
-        assert validate_record_compute_validators({"MIC": "garbage", "pMIC": "5"}, specs)[0].valid is False
-        assert validate_record_compute_validators({"MIC": None, "pMIC": "bad"}, specs)[0].valid is False
+        assert (
+            validate_record_compute_validators({"MIC": "garbage", "pMIC": "5"}, specs)[0].valid
+            is False
+        )
+        assert (
+            validate_record_compute_validators({"MIC": None, "pMIC": "bad"}, specs)[0].valid
+            is False
+        )
 
-        cond_specs = [
-            {"name": "compute_validators", "expression": "unit == 'mg/mL' and MIC > 0"}
-        ]
-        assert validate_record_compute_validators({"unit": "mg/mL", "MIC": None}, cond_specs)[0].valid is True
-        assert validate_record_compute_validators({"unit": "mg/mL", "MIC": "bad"}, cond_specs)[0].valid is False
+        cond_specs = [{"name": "compute_validators", "expression": "unit == 'mg/mL' and MIC > 0"}]
+        assert (
+            validate_record_compute_validators({"unit": "mg/mL", "MIC": None}, cond_specs)[0].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"unit": "mg/mL", "MIC": "bad"}, cond_specs)[0].valid
+            is False
+        )
 
         # 3. Schema-level compute_validators execute during sanity validation
         cfg = SchemaConfig(
@@ -731,25 +819,59 @@ compute_validators:
         pytest.importorskip("simpleeval")
         from ae.core.schema.quantity_validators import validate_record_compute_validators
 
-        # 1. Lexicographic comparison on non-scalar quantity strings must skip (not evaluate as string order)
+        # 1. Lexicographic comparison on non-scalar quantity strings must skip (not evaluate as
+        # string order)
         range_specs = [{"name": "compute_validators", "expression": "low <= high"}]
-        assert validate_record_compute_validators({"low": "20 ± 1", "high": "5 ± 1"}, range_specs)[0].valid is True
-        assert validate_record_compute_validators({"low": "9 ± 1", "high": "10 ± 1"}, range_specs)[0].valid is True
-        assert validate_record_compute_validators({"low": ">10", "high": ">2"}, range_specs)[0].valid is True
-        assert validate_record_compute_validators({"low": "20", "high": "5"}, range_specs)[0].valid is False
-        assert validate_record_compute_validators({"low": "garbage", "high": "other"}, range_specs)[0].valid is False
+        assert (
+            validate_record_compute_validators({"low": "20 ± 1", "high": "5 ± 1"}, range_specs)[
+                0
+            ].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"low": "9 ± 1", "high": "10 ± 1"}, range_specs)[
+                0
+            ].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"low": ">10", "high": ">2"}, range_specs)[0].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"low": "20", "high": "5"}, range_specs)[0].valid
+            is False
+        )
+        assert (
+            validate_record_compute_validators({"low": "garbage", "high": "other"}, range_specs)[
+                0
+            ].valid
+            is False
+        )
 
         # 2. And-conjunction must not swallow False conjunct when another conjunct has None
         and_specs = [{"name": "compute_validators", "expression": "max_val > mic and mic > 0"}]
-        assert validate_record_compute_validators({"mic": "-5", "max_val": None}, and_specs)[0].valid is False
-        assert validate_record_compute_validators({"mic": "5", "max_val": None}, and_specs)[0].valid is True
-        assert validate_record_compute_validators({"mic": "bad", "max_val": None}, and_specs)[0].valid is False
+        assert (
+            validate_record_compute_validators({"mic": "-5", "max_val": None}, and_specs)[0].valid
+            is False
+        )
+        assert (
+            validate_record_compute_validators({"mic": "5", "max_val": None}, and_specs)[0].valid
+            is True
+        )
+        assert (
+            validate_record_compute_validators({"mic": "bad", "max_val": None}, and_specs)[0].valid
+            is False
+        )
 
         # 3. Nested exponentiation DoS must be blocked by bit-length guard
         pow_specs = [{"name": "compute_validators", "expression": "(9 ** 999) ** 999 > 0"}]
         res_pow = validate_record_compute_validators({"mic": "1"}, pow_specs)[0]
         assert res_pow.valid is False
-        assert "bit-length" in (res_pow.error or "").lower() or "limit" in (res_pow.error or "").lower()
+        assert (
+            "bit-length" in (res_pow.error or "").lower()
+            or "limit" in (res_pow.error or "").lower()
+        )
 
     def test_scientific_notation_percent_and_extended_units(self):
         from ae.core.schema.quantity_validators import (
@@ -980,3 +1102,68 @@ compute_validators:
         assert validate_numeric_quantity("lgK = abc").valid is False
         assert validate_numeric_quantity("lgK = -1.5", allow_inequality=True).valid is True
         assert validate_numeric_quantity("lgK < -1.5", allow_inequality=False).valid is False
+
+    def test_compute_when_guard_skips_on_none_and_non_scalar_values(self):
+        """BUG-013: when-guard returning non-scalar/None must skip invariant (should_run=False)."""
+        pytest.importorskip("simpleeval")
+        from ae.core.schema.quantity_validators import validate_compute_expression
+
+        for temp_val in (None, "", ">50", "10 ± 3"):
+            res = validate_compute_expression(
+                80,
+                when="temperature > 100",
+                expression="yield_pct < 50",
+                record={"temperature": temp_val, "yield_pct": 80},
+            )
+            assert res.valid is True, (
+                f"Expected valid=True when temperature={temp_val!r}, got {res}"
+            )
+
+        # Compound when with And/Or
+        res_and = validate_compute_expression(
+            80,
+            when="temperature > 100 and pressure > 1",
+            expression="yield_pct < 50",
+            record={"temperature": None, "pressure": 5, "yield_pct": 80},
+        )
+        assert res_and.valid is True
+
+        res_or = validate_compute_expression(
+            80,
+            when="temperature > 100 or pressure > 1",
+            expression="yield_pct < 50",
+            record={"temperature": None, "pressure": 5, "yield_pct": 80},
+        )
+        assert res_or.valid is False
+
+        # When condition actually holds -> invariant must still enforce failure
+        res_enforced = validate_compute_expression(
+            80,
+            when="temperature > 100",
+            expression="yield_pct < 50",
+            record={"temperature": 150, "yield_pct": 80},
+        )
+        assert res_enforced.valid is False
+
+        # Garbage string in numeric when-guard must still error cleanly (valid=False)
+        res_garbage = validate_compute_expression(
+            80,
+            when="temperature > 100",
+            expression="yield_pct < 50",
+            record={"temperature": "not_a_number", "yield_pct": 80},
+        )
+        assert res_garbage.valid is False
+
+    def test_bug050_compute_rejects_bitwise_shift_dos(self):
+        """BUG-050: bitwise shift/bitwise operators are rejected to prevent memory/CPU DoS."""
+        pytest.importorskip("simpleeval")
+        from ae.core.schema.quantity_validators import (
+            evaluate_compute_expression,
+            validate_compute_syntax,
+        )
+
+        for expr in ("1 << 1000000", "1 >> 2", "1 | 2", "1 & 2", "1 ^ 2", "~1"):
+            assert validate_compute_syntax(expr) is not None
+            with pytest.raises(ValueError):
+                evaluate_compute_expression(expr, {})
+

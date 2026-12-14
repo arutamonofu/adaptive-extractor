@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Union
 
 from ae.core.exceptions import DataNotFoundError, InvalidDataFormatError, RepositoryError
-from ae.core.utils import normalize_document_key
+from ae.core.utils import atomic_write_json, normalize_document_key
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +39,44 @@ def _load_json(json_path: Path) -> Dict[str, Any]:
 
     try:
         with open(json_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except json.JSONDecodeError as e:
         raise InvalidDataFormatError("JSON file", f"Invalid JSON: {e}") from e
+
+    if not isinstance(data, dict):
+        raise InvalidDataFormatError(
+            "JSON file",
+            f"Expected JSON object (dict) in {json_path}, got {type(data).__name__}",
+        )
+    return data
+
+
+def _validate_split_docs(split_name: str, docs: Any, split_path: Path) -> List[str]:
+    """Validate that a split entry is a list of document key strings."""
+    if not isinstance(docs, list) or any(not isinstance(d, str) for d in docs):
+        raise InvalidDataFormatError(
+            str(split_path),
+            f"Split '{split_name}' must be a list of document key strings",
+        )
+    return docs
+
+
+def _resolve_split_name(
+    splits: Dict[str, Any], split_name: str, split_path: Path
+) -> Optional[str]:
+    """Resolve split name with exact match first, then case-insensitive fallback."""
+    if split_name in splits:
+        return split_name
+    target = split_name.strip().lower()
+    matches = [k for k in splits if str(k).strip().lower() == target]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise InvalidDataFormatError(
+            str(split_path),
+            f"Ambiguous split '{split_name}': multiple case variants {matches}",
+        )
+    return None
 
 
 def load_all_splits(
@@ -60,7 +95,8 @@ def load_all_splits(
     splits = _load_json(split_path)
 
     result = {}
-    for split_name, docs in splits.items():
+    for split_name, raw_docs in splits.items():
+        docs = _validate_split_docs(split_name, raw_docs, split_path)
         if normalize_keys:
             result[split_name] = {normalize_document_key(d) for d in docs}
         else:
@@ -89,15 +125,16 @@ def load_split(
         InvalidDataFormatError: If JSON format is invalid.
     """
     splits = load_all_splits(split_path, normalize_keys=normalize_keys)
+    resolved_name = _resolve_split_name(splits, split_name, split_path)
 
-    if split_name not in splits:
+    if resolved_name is None:
         logger.warning(
             f"Split '{split_name}' not found in {split_path}. "
             f"Available: {', '.join(splits.keys())}"
         )
         return set()
 
-    return splits[split_name]
+    return splits[resolved_name]
 
 
 def load_split_ordered(
@@ -116,15 +153,16 @@ def load_split_ordered(
         Ordered list of unique document keys in the split.
     """
     splits = _load_json(split_path)
+    resolved_name = _resolve_split_name(splits, split_name, split_path)
 
-    if split_name not in splits:
+    if resolved_name is None:
         logger.warning(
             f"Split '{split_name}' not found in {split_path}. "
             f"Available: {', '.join(splits.keys())}"
         )
         return []
 
-    docs = splits[split_name]
+    docs = _validate_split_docs(resolved_name, splits[resolved_name], split_path)
     if normalize_keys:
         return list(dict.fromkeys(normalize_document_key(d) for d in docs))
     return list(dict.fromkeys(docs))
@@ -154,8 +192,7 @@ def save_splits(
         for split_name, docs in splits.items():
             json_data[split_name] = sorted(list(docs))
 
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(json_data, f, indent=2)
+        atomic_write_json(output_path, json_data, indent=2)
 
         logger.info(f"Saved splits to {output_path}")
         return output_path
@@ -187,11 +224,15 @@ def create_random_split(
     if not 0.0 <= train_ratio <= 1.0:
         raise ValueError(f"train_ratio must be between 0 and 1, got {train_ratio}")
 
-    if seed is not None:
-        random.seed(seed)
-
-    docs = list(documents)
-    random.shuffle(docs)
+    rng = random.Random(seed)
+    docs = list(
+        dict.fromkeys(
+            normalize_document_key(str(d))
+            for d in documents
+            if d is not None and str(d).strip()
+        )
+    )
+    rng.shuffle(docs)
 
     split_idx = int(len(docs) * train_ratio)
 
@@ -205,7 +246,7 @@ def validate_splits(
     splits: Dict[str, Set[str]],
     available_docs: Iterable[str],
 ) -> Dict[str, Dict[str, Any]]:
-    """Validate splits against available documents.
+    """Validate splits against available documents and check cross-split overlaps.
 
     Args:
         splits: Dictionary of splits.
@@ -214,15 +255,31 @@ def validate_splits(
     Returns:
         Dictionary with validation results for each split.
     """
-    available_set = {normalize_document_key(d) for d in available_docs}
-    results = {}
+    available_set = {normalize_document_key(str(d)) for d in available_docs}
+    norm_splits: Dict[str, Set[str]] = {
+        split_name: {normalize_document_key(str(d)) for d in docs}
+        for split_name, docs in splits.items()
+    }
+    results: Dict[str, Dict[str, Any]] = {}
 
-    for split_name, docs in splits.items():
-        missing = docs - available_set
+    for split_name, norm_docs in norm_splits.items():
+        missing = norm_docs - available_set
+        overlaps_with: Dict[str, List[str]] = {}
+        overlap_docs: Set[str] = set()
+        for other_name, other_docs in norm_splits.items():
+            if other_name == split_name:
+                continue
+            shared = norm_docs & other_docs
+            if shared:
+                overlaps_with[other_name] = sorted(shared)
+                overlap_docs.update(shared)
+
         results[split_name] = {
-            "count": len(docs),
-            "missing": sorted(list(missing)),
-            "valid": len(missing) == 0,
+            "count": len(norm_docs),
+            "missing": sorted(missing),
+            "overlap": sorted(overlap_docs),
+            "overlaps_with": overlaps_with,
+            "valid": len(missing) == 0 and len(overlap_docs) == 0,
         }
 
     return results

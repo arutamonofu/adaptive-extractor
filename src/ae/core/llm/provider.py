@@ -18,17 +18,28 @@ Usage:
     response = lm("Your prompt here")
 """
 
-from collections import deque
 import copy
 import json
 import logging
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from datetime import datetime, timezone
 from functools import wraps
 from threading import Lock
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Type,
+    Union,
+    runtime_checkable,
+)
 
 import dspy
 import requests
@@ -36,6 +47,8 @@ import requests
 from ae.core.config.settings import CircuitBreakerConfig, LLMInstanceConfig
 from ae.core.llm.circuit_breaker import CircuitBreaker, CircuitBreakerError
 from ae.core.llm.history_logger import format_error_payload, get_extraction_log_context
+from ae.core.llm.pricing import MODEL_PRICING as MODEL_PRICING
+from ae.core.llm.pricing import compute_usage_cost
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +57,6 @@ logger = logging.getLogger(__name__)
 _PROVIDER_RATE_LIMITERS: Dict[Tuple[str, str], "RateLimiter"] = {}
 _PROVIDER_RATE_LIMITERS_LOCK = threading.Lock()
 
-
-from typing import Protocol, runtime_checkable
 
 @runtime_checkable
 class LMProvider(Protocol):
@@ -87,11 +98,26 @@ class DSPyLMAdapter(dspy.LM):
         self.temperature = getattr(provider, "temperature", 0.0)
         self.max_retries = getattr(provider, "max_retries", 3)
         self.top_p = getattr(provider, "top_p", 1.0)
-        
+
         if hasattr(provider, "kwargs"):
             self.kwargs = provider.kwargs
         else:
             self.kwargs = {}
+
+    @property
+    def enable_cache(self) -> bool:
+        """Whether caching is enabled on the underlying provider."""
+        prov = getattr(self, "provider", None)
+        if prov is None:
+            return False
+        if hasattr(prov, "enable_cache"):
+            return bool(prov.enable_cache)
+        cfg = getattr(prov, "_config", None)
+        cfg_cache = bool(getattr(cfg, "enable_cache", False))
+        or_cache = getattr(prov, "openrouter_cache", None) is True or (
+            getattr(getattr(cfg, "api", None), "openrouter_cache", None) is True
+        )
+        return cfg_cache or or_cache
 
     @property
     def history(self) -> List[Dict[str, Any]]:
@@ -132,7 +158,10 @@ class DSPyLMAdapter(dspy.LM):
             return DSPyLMAdapter(self.provider.copy(**kwargs))
         return DSPyLMAdapter(self.provider)
 
-    def __call__(self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs) -> List[str]:
+    @abstractmethod
+    def __call__(
+        self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs
+    ) -> List[str]:
         if hasattr(self.provider, "temperature"):
             self.provider.temperature = self.temperature
         if hasattr(self.provider, "max_retries"):
@@ -173,7 +202,10 @@ class BaseLMProvider(ABC):
         """
         # Store config for deepcopy
         self._config = config
-        self._shared_cost = {"cumulative_cost": 0.0}
+        self._shared_cost: Dict[str, Any] = {
+            "cumulative_cost": 0.0,
+            "lock": threading.Lock(),
+        }
 
         # Common LLM parameters
         self.model = config.model
@@ -185,34 +217,74 @@ class BaseLMProvider(ABC):
         self._circuit_breaker = circuit_breaker
 
         # History tracking
+        self._history_lock = threading.Lock()
         self._history: deque[Dict[str, Any]] = deque(maxlen=self.MAX_HISTORY)
         self._history_hook: Optional[Callable[[Dict[str, Any]], None]] = None
 
         self.kwargs: Dict[str, Any] = {}
+        self._enable_cache_override: Optional[bool] = None
+
+    @property
+    def enable_cache(self) -> bool:
+        """Whether caching is enabled on this provider."""
+        if self._enable_cache_override is not None:
+            return bool(self._enable_cache_override)
+        cfg = getattr(self, "_config", None)
+        cfg_cache = bool(getattr(cfg, "enable_cache", False))
+        or_cache = getattr(self, "openrouter_cache", None) is True or (
+            getattr(getattr(cfg, "api", None), "openrouter_cache", None) is True
+        )
+        return cfg_cache or or_cache
+
+    @enable_cache.setter
+    def enable_cache(self, val: bool) -> None:
+        self._enable_cache_override = bool(val)
 
     @property
     def cumulative_cost(self) -> float:
         """Get the cumulative cost of requests made by this provider."""
-        return self._shared_cost["cumulative_cost"]
+        lock = self._shared_cost.get("lock")
+        if lock is not None:
+            with lock:
+                return float(self._shared_cost["cumulative_cost"])
+        return float(self._shared_cost["cumulative_cost"])
 
     @cumulative_cost.setter
     def cumulative_cost(self, val: float) -> None:
         """Set the cumulative cost."""
-        self._shared_cost["cumulative_cost"] = val
+        lock = self._shared_cost.get("lock")
+        if lock is not None:
+            with lock:
+                self._shared_cost["cumulative_cost"] = val
+        else:
+            self._shared_cost["cumulative_cost"] = val
+
+    def _add_cost(self, delta: float) -> float:
+        """Atomically add delta to shared cumulative cost and return the new total."""
+        lock = self._shared_cost.get("lock")
+        if lock is not None:
+            with lock:
+                self._shared_cost["cumulative_cost"] += delta
+                return float(self._shared_cost["cumulative_cost"])
+        self._shared_cost["cumulative_cost"] += delta
+        return float(self._shared_cost["cumulative_cost"])
 
     @property
     def history(self) -> List[Dict[str, Any]]:
         """Get the interaction history as a list."""
-        return list(self._history)
+        with self._history_lock:
+            return list(self._history)
 
     @history.setter
     def history(self, val: Any) -> None:
         """Set the interaction history (converts to deque)."""
-        self._history = deque(val or [], maxlen=self.MAX_HISTORY)
+        with self._history_lock:
+            self._history = deque(val or [], maxlen=self.MAX_HISTORY)
 
     def set_history_hook(self, hook: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Attach or clear a callback invoked on each recorded interaction."""
-        self._history_hook = hook
+        with self._history_lock:
+            self._history_hook = hook
 
     def _update_history(
         self,
@@ -258,16 +330,19 @@ class BaseLMProvider(ABC):
         if ctx.get("node"):
             entry["node"] = ctx["node"]
 
-        self._history.append(entry)
-        if self._history_hook is not None:
+        with self._history_lock:
+            self._history.append(entry)
+            hook = self._history_hook
+        if hook is not None:
             try:
-                self._history_hook(entry)
+                hook(entry)
             except Exception as hook_exc:
                 logger.warning(f"History hook failed: {hook_exc}")
 
     def clear_history(self) -> None:
         """Clear the interaction history."""
-        self._history.clear()
+        with self._history_lock:
+            self._history.clear()
 
     def reset_circuit_breaker(self) -> None:
         """Manually reset the circuit breaker to CLOSED state."""
@@ -285,7 +360,8 @@ class BaseLMProvider(ABC):
         """Create a deep copy of this LM instance."""
         cb_copy = copy.deepcopy(self._circuit_breaker) if self._circuit_breaker else None
         new_instance = self.__class__(self._config, circuit_breaker=cb_copy)
-        new_instance._history = copy.deepcopy(self._history)
+        with self._history_lock:
+            new_instance._history = copy.deepcopy(self._history)
         new_instance._shared_cost = self._shared_cost
         return new_instance
 
@@ -301,6 +377,7 @@ class BaseLMProvider(ABC):
         cb_copy = copy.deepcopy(self._circuit_breaker) if self._circuit_breaker else None
         new_instance = self.__class__(self._config, circuit_breaker=cb_copy)
         new_instance._history = self._history  # Share history
+        new_instance._history_lock = self._history_lock
         new_instance._history_hook = self._history_hook
         new_instance._shared_cost = self._shared_cost
 
@@ -318,7 +395,10 @@ class BaseLMProvider(ABC):
 
         return new_instance
 
-    def __call__(self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs) -> List[str]:
+    @abstractmethod
+    def __call__(
+        self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs
+    ) -> List[str]:
         """Call the LLM. Fully overrides dspy.LM.__call__ via Python MRO.
 
         In DSPy 3.x, dspy.LM.__call__ is decorated with @with_callbacks and calls
@@ -350,7 +430,9 @@ class BaseHTTPProvider(BaseLMProvider, ABC):
         self.timeout = config.timeout
         self.provider: str = ""
         self.base_url: str = ""
-        self._reasoning_details: Optional[List[Dict[str, Any]]] = None
+        # Thread-local storage for latency, usage, and reasoning_details tracking
+        self._thread_local = threading.local()
+        self._reasoning_details = None
 
         if self.timeout is not None and self.timeout <= 0:
             raise ValueError("Timeout must be positive")
@@ -364,18 +446,33 @@ class BaseHTTPProvider(BaseLMProvider, ABC):
                 b_url = config.ollama.ollama_base_url or "http://localhost:11434"
                 provider_url = b_url.rstrip("/") + "/api/chat"
             elif config.provider == "api" and config.api:
-                provider_url = (config.api.base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions"
+                provider_url = (config.api.base_url or "https://openrouter.ai/api/v1").rstrip(
+                    "/"
+                ) + "/chat/completions"
             else:
                 provider_url = f"{config.provider}"
             self._rate_limiter = _get_provider_rate_limiter(
                 provider_url, config.rate_limit_delay, model=config.model
             )
 
-        # Thread-local storage for latency tracking
-        import threading
-        self._thread_local = threading.local()
+    @property
+    def _reasoning_details(self) -> Optional[List[Dict[str, Any]]]:
+        tl = getattr(self, "_thread_local", None)
+        if tl is not None:
+            return getattr(tl, "reasoning_details", None)
+        return getattr(self, "_fallback_reasoning_details", None)
 
-    def __call__(self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs) -> List[str]:
+    @_reasoning_details.setter
+    def _reasoning_details(self, value: Optional[List[Dict[str, Any]]]) -> None:
+        tl = getattr(self, "_thread_local", None)
+        if tl is not None:
+            tl.reasoning_details = value
+        else:
+            self._fallback_reasoning_details = value
+
+    def __call__(
+        self, prompt: Optional[Union[str, List[Dict[str, str]]]] = None, **kwargs
+    ) -> List[str]:
         """Execute HTTP request to the LLM provider.
 
         Fully overrides dspy.LM.__call__ via Python MRO so that DSPy 3.x internal
@@ -444,16 +541,20 @@ class BaseHTTPProvider(BaseLMProvider, ABC):
 
     def _execute_request(self, payload: Dict[str, Any]) -> str:
         attempt = 0
+        max_attempts = max(1, self.max_retries)
         last_exception: Optional[Exception] = None
         if hasattr(self, "_thread_local"):
             self._thread_local.last_latency_s = None
             self._thread_local.last_usage = None
 
-        while attempt < self.max_retries:
+        while attempt < max_attempts:
             if self._rate_limiter:
                 self._rate_limiter.wait()
 
-            logger.info(f"[{self.provider}] Sending request to {self.model} (Attempt {attempt + 1}/{self.max_retries})...")
+            logger.info(
+                f"[{self.provider}] Sending request to {self.model} (Attempt {attempt + 1}/"
+                f"{max_attempts})..."
+            )
             start_time = time.perf_counter()
             try:
                 if self._circuit_breaker:
@@ -469,23 +570,23 @@ class BaseHTTPProvider(BaseLMProvider, ABC):
                     self._rate_limiter.update_last_call_time()
                 return res
             except CircuitBreakerError:
-                timeout = self._circuit_breaker.reset_timeout if self._circuit_breaker else "unknown"
-                logger.warning(
-                    f"Circuit breaker OPEN for {self.model}. "
-                    f"Retry after {timeout}s."
+                timeout = (
+                    self._circuit_breaker.reset_timeout if self._circuit_breaker else "unknown"
                 )
+                logger.warning(f"Circuit breaker OPEN for {self.model}. Retry after {timeout}s.")
                 raise
             except Exception as e:
                 last_exception = e
                 attempt += 1
-                logger.warning(f"{self.provider} error (Attempt {attempt}/{self.max_retries}): {e}")
-                if attempt < self.max_retries:
+                logger.warning(f"{self.provider} error (Attempt {attempt}/{max_attempts}): {e}")
+                if attempt < max_attempts:
                     import random
-                    sleep_time = (2 ** attempt) + random.random()
+
+                    sleep_time = (2**attempt) + random.random()
                     time.sleep(sleep_time)
 
         if last_exception:
-            logger.error(f"{self.provider} failed after {self.max_retries} retries: {last_exception}")
+            logger.error(f"{self.provider} failed after {max_attempts} attempts: {last_exception}")
             raise last_exception
         else:
             raise RuntimeError(f"{self.provider} request failed without exception")
@@ -503,9 +604,6 @@ class OllamaLM(BaseHTTPProvider):
         config: LLMInstanceConfig,
         circuit_breaker: Optional[CircuitBreaker] = None,
     ):
-        if circuit_breaker is None:
-            raise ValueError("circuit_breaker is required")
-
         super().__init__(config, circuit_breaker=circuit_breaker)
 
         oc = config.ollama
@@ -619,7 +717,7 @@ _RE_BATCH_DELIMITERS = (
 
 def apply_prompt_caching(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Apply native prompt caching headers/structure to messages.
-    
+
     For a single DSPy string prompt, splits at the dynamic suffix delimiter
     (e.g. '[[ ## document_text ## ]]\n', '[[ ## target_gt_row ## ]]\n',
     '[[ ## target_gt_rows ## ]]\n', or '[[ ## generalized_trigger ## ]]\n')
@@ -643,7 +741,9 @@ def apply_prompt_caching(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 parts = content.rsplit(delimiter, 1)
                 static_prefix = parts[0] + delimiter
                 dynamic_suffix = parts[1]
-                logger.info("Detected DSPy prompt with document delimiter. Splitting for prompt caching.")
+                logger.info(
+                    "Detected DSPy prompt with document delimiter. Splitting for prompt caching."
+                )
                 return [
                     {
                         "role": messages[0]["role"],
@@ -718,7 +818,9 @@ def apply_prompt_caching(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                     ],
                 }
             )
-        elif msg.get("role") == "user" and isinstance(content_val, str) and len(content_val) >= 1500:
+        elif (
+            msg.get("role") == "user" and isinstance(content_val, str) and len(content_val) >= 1500
+        ):
             new_messages.append(
                 {
                     "role": msg["role"],
@@ -778,37 +880,7 @@ def model_supports_sampling_params(model_id: Optional[str]) -> bool:
     return True
 
 
-MODEL_PRICING = {
-    "anthropic/claude-3-5-sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3},
-    "anthropic/claude-3.5-sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3},
-    "anthropic/claude-3-sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3},
-    "anthropic/claude-sonnet-4.6": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
-    "anthropic/claude-sonnet-5.5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
-    "anthropic/claude-haiku-5.5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
-    "google/gemini-2.5-pro": {"input": 1.25, "output": 5.0, "cache_read": 0.125},
-    "google/gemini-2.5-flash": {"input": 0.075, "output": 0.3, "cache_read": 0.0075},
-    "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "google/gemini-3.8-flash": {"input": 0.825, "output": 4.125, "cache_read": 0.0825},
-    "gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "google/gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
-    "google/gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
-    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15},
-    "google/gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15},
-    "google/gemma-4-31b-it": {"input": 0.2, "output": 0.4, "cache_read": 0.2},
-    "meta-llama/llama-3-70b-instruct": {"input": 0.59, "output": 0.79, "cache_read": 0.059},
-    "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28, "cache_read": 0.014},
-    "deepseek/deepseek-v4.1-flash": {"input": 0.0498, "output": 0.1992, "cache_read": 0.000996},
-    "deepseek/deepseek-v4-pro": {"input": 0.9, "output": 1.5, "cache_read": 0.2},
-    "openai/gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
-    "openai/gpt-6.1-terra": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
-    "openai/gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
-    "qwen/qwen3.8-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016},
-    "qwen/qwen3-vl-235b-a22b-instruct": {"input": 0.21, "output": 1.9, "cache_read": 0.1},
-    "qwen/qwen3.5-397b-a17b": {"input": 0.45, "output": 3.0, "cache_read": 0.22},
-    "z-ai/glm-5.3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
-    "inclusionai/ling-3.0-flash-vl": {"input": 0.06, "output": 0.18, "cache_read": 0.012},
-}
+# Pricing registry re-exported from ae.core.llm.pricing for backward compatibility.
 
 
 class OpenRouterLM(BaseHTTPProvider):
@@ -824,8 +896,7 @@ class OpenRouterLM(BaseHTTPProvider):
         api_cfg = config.api
         if api_cfg is None:
             raise ValueError(
-                "API configuration (api section) is required when using "
-                "the OpenRouter provider."
+                "API configuration (api section) is required when using the OpenRouter provider."
             )
         self.max_tokens = api_cfg.max_tokens
         self.provider = "OpenRouter"
@@ -834,20 +905,22 @@ class OpenRouterLM(BaseHTTPProvider):
         self.prompt_caching = getattr(api_cfg, "prompt_caching", None)
         self.prompt_cache_options = getattr(api_cfg, "prompt_cache_options", None)
         import uuid
+
         self.session_id = getattr(api_cfg, "session_id", None) or f"ae-{uuid.uuid4().hex[:12]}"
         self.provider_preferences = getattr(api_cfg, "provider", None)
         self.response_format = getattr(api_cfg, "response_format", None)
 
         if api_cfg.api_key is None:
             raise ValueError(
-                "API key must be set for OpenRouter. "
-                "Set OPENROUTER_API_KEY in .env file."
+                "API key must be set for OpenRouter. Set OPENROUTER_API_KEY in .env file."
             )
         if self.max_tokens <= 0:
             raise ValueError("Max tokens must be positive")
 
         self.api_key = api_cfg.api_key.get_secret_value()
-        self.base_url = (api_cfg.base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions"
+        self.base_url = (api_cfg.base_url or "https://openrouter.ai/api/v1").rstrip(
+            "/"
+        ) + "/chat/completions"
 
     def _prepare_payload(self, messages: List[Dict[str, Any]], **kwargs) -> Dict[str, Any]:
         temperature = kwargs.get("temperature", self.temperature)
@@ -902,14 +975,15 @@ class OpenRouterLM(BaseHTTPProvider):
                 payload["provider"] = mapped_provider
 
         payload = {k: v for k, v in payload.items() if v is not None}
-        
+
         if openrouter_cache is not None:
             payload["_openrouter_cache"] = openrouter_cache
 
         return payload
 
     def _make_request(self, payload: Dict[str, Any]) -> str:
-        openrouter_cache = payload.pop("_openrouter_cache", None)
+        openrouter_cache = payload.get("_openrouter_cache")
+        wire_payload = {k: v for k, v in payload.items() if k != "_openrouter_cache"}
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -924,39 +998,47 @@ class OpenRouterLM(BaseHTTPProvider):
         try:
             with requests.post(
                 self.base_url,
-                json=payload,
+                json=wire_payload,
                 headers=headers,
                 timeout=self.timeout
             ) as response:
                 response.raise_for_status()
                 try:
                     data = response.json()
-                except json.JSONDecodeError as je:
+                except json.JSONDecodeError:
                     logger.error(
                         f"Failed to parse JSON response from OpenRouter. "
                         f"Status code: {response.status_code}. "
                         f"Content preview (first 1000 chars): {response.text[:1000]!r}"
                     )
-                    raise je
+                    raise
 
                 if "choices" in data and len(data["choices"]) > 0:
                     provider_name = data.get("provider")
                     usage = data.get("usage")
                     if usage:
-                        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-                        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-                        total_tokens = int(
-                            usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+                        prompt_tokens = max(0, int(usage.get("prompt_tokens", 0) or 0))
+                        completion_tokens = max(0, int(usage.get("completion_tokens", 0) or 0))
+                        total_tokens = max(
+                            0,
+                            int(
+                                usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+                            ),
                         )
                         prompt_details = usage.get("prompt_tokens_details") or {}
-                        cached_tokens = int(prompt_details.get("cached_tokens", 0) or 0)
-                        cache_write_tokens = int(prompt_details.get("cache_write_tokens", 0) or 0)
+                        cached_tokens = max(0, int(prompt_details.get("cached_tokens", 0) or 0))
+                        cache_write_tokens = max(
+                            0, int(prompt_details.get("cache_write_tokens", 0) or 0)
+                        )
                         completion_details = usage.get("completion_tokens_details") or {}
-                        reasoning_tokens = int(completion_details.get("reasoning_tokens", 0) or 0)
+                        reasoning_tokens = max(
+                            0, int(completion_details.get("reasoning_tokens", 0) or 0)
+                        )
 
                         log_msg = (
                             f"OpenRouter usage for {self.model} (provider={provider_name}): "
-                            f"prompt_tokens={prompt_tokens} (cached={cached_tokens}, write={cache_write_tokens}), "
+                            f"prompt_tokens={prompt_tokens} (cached={cached_tokens}, write="
+                            f"{cache_write_tokens}), "
                             f"completion_tokens={completion_tokens}"
                         )
                         logger.info(log_msg)
@@ -965,22 +1047,28 @@ class OpenRouterLM(BaseHTTPProvider):
                         input_price = getattr(self._config, "input_price_per_1m", None)
                         output_price = getattr(self._config, "output_price_per_1m", None)
                         cache_read_price = getattr(self._config, "cache_read_price_per_1m", None)
+                        cache_write_price = getattr(self._config, "cache_write_price_per_1m", None)
+                        cost = compute_usage_cost(
+                            self.model,
+                            {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "cached_tokens": cached_tokens,
+                                "cache_write_tokens": cache_write_tokens,
+                                "reasoning_tokens": reasoning_tokens,
+                                "provider_cost": usage.get("cost"),
+                            },
+                            input_price_per_1m=input_price,
+                            output_price_per_1m=output_price,
+                            cache_read_price_per_1m=cache_read_price,
+                            cache_write_price_per_1m=cache_write_price,
+                            reasoning_included_in_output=True,
+                        )
 
-                        if input_price is None or output_price is None:
-                            pricing = MODEL_PRICING.get(self.model, {"input": 1.0, "output": 1.0, "cache_read": 0.5})
-                            input_price = pricing["input"]
-                            output_price = pricing["output"]
-                            cache_read_price = pricing.get("cache_read", input_price * 0.1)
-
-                        non_cached_prompt_tokens = max(0, prompt_tokens - cached_tokens)
-                        cost = (
-                            (non_cached_prompt_tokens * input_price) +
-                            (cached_tokens * (cache_read_price or (input_price * 0.1))) +
-                            (completion_tokens * output_price)
-                        ) / 1_000_000.0
-
-                        self.cumulative_cost += cost
-                        logger.info(f"Request cost: ${cost:.6f} | Cumulative: ${self.cumulative_cost:.6f}")
+                        new_cumulative = self._add_cost(cost)
+                        logger.info(
+                            f"Request cost: ${cost:.6f} | Cumulative: ${new_cumulative:.6f}"
+                        )
 
                         usage_payload: Dict[str, Any] = {
                             "prompt_tokens": prompt_tokens,
@@ -1015,8 +1103,9 @@ class OpenRouterLM(BaseHTTPProvider):
         except requests.HTTPError as e:
             logger.error(f"OpenRouter API returned HTTP error: {e}")
             try:
-                error_data = e.response.json()
-                logger.error(f"Error details: {error_data}")
+                error_data = e.response.json() if e.response is not None else None
+                if error_data is not None:
+                    logger.error(f"Error details: {error_data}")
             except Exception:
                 pass
             raise
@@ -1050,7 +1139,12 @@ class GeminiLM(BaseHTTPProvider):
 
         from google import genai
         self._genai = genai
-        self._client = genai.Client(api_key=api_key_str)
+        client_kwargs: Dict[str, Any] = {"api_key": api_key_str}
+        if self.timeout is not None:
+            client_kwargs["http_options"] = genai.types.HttpOptions(
+                timeout=int(self.timeout * 1000)
+            )
+        self._client = genai.Client(**client_kwargs)
         self.provider = "Gemini"
         self.max_output_tokens = (
             getattr(gemini_cfg, "max_output_tokens", 65536) if gemini_cfg else 65536
@@ -1063,14 +1157,15 @@ class GeminiLM(BaseHTTPProvider):
         )
 
     def _prepare_payload(self, messages: List[Dict[str, Any]], **kwargs) -> Dict[str, Any]:
-        system_instruction = None
+        system_parts: List[str] = []
         contents = []
 
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             if role == "system":
-                system_instruction = str(content)
+                if content is not None and str(content):
+                    system_parts.append(str(content))
             elif role == "assistant":
                 contents.append(
                     self._genai.types.Content(
@@ -1085,6 +1180,8 @@ class GeminiLM(BaseHTTPProvider):
                         parts=[self._genai.types.Part.from_text(text=str(content))],
                     )
                 )
+
+        system_instruction: Optional[str] = "\n\n".join(system_parts) if system_parts else None
 
         if not contents and system_instruction:
             contents.append(
@@ -1144,44 +1241,38 @@ class GeminiLM(BaseHTTPProvider):
 
         usage = getattr(response, "usage_metadata", None)
         if usage:
-            prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-            completion_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
-            reasoning_tokens = int(getattr(usage, "thoughts_token_count", 0) or 0)
-            cached_tokens = int(getattr(usage, "cached_content_token_count", 0) or 0)
+            prompt_tokens = max(0, int(getattr(usage, "prompt_token_count", 0) or 0))
+            completion_tokens = max(0, int(getattr(usage, "candidates_token_count", 0) or 0))
+            reasoning_tokens = max(0, int(getattr(usage, "thoughts_token_count", 0) or 0))
+            cached_tokens = max(0, int(getattr(usage, "cached_content_token_count", 0) or 0))
             total_tokens = int(
-                getattr(usage, "total_token_count", 0) or (prompt_tokens + completion_tokens)
+                getattr(usage, "total_token_count", 0)
+                or (prompt_tokens + completion_tokens + reasoning_tokens)
             )
             in_price = getattr(self._config, "input_price_per_1m", None) if self._config else None
             out_price = getattr(self._config, "output_price_per_1m", None) if self._config else None
             cache_read_price = (
                 getattr(self._config, "cache_read_price_per_1m", None) if self._config else None
             )
-            if in_price is None or out_price is None:
-                pricing = (
-                    MODEL_PRICING.get(self.model)
-                    or MODEL_PRICING.get(f"google/{self.model}")
-                    or {"input": 0.0, "output": 0.0, "cache_read": 0.0}
-                )
-                if in_price is None:
-                    in_price = pricing["input"]
-                if out_price is None:
-                    out_price = pricing["output"]
-                if cache_read_price is None:
-                    cache_read_price = pricing.get("cache_read", in_price * 0.1)
-            if cache_read_price is None:
-                cache_read_price = in_price * 0.1
-            non_cached_prompt_tokens = max(0, prompt_tokens - cached_tokens)
-            output_billable_tokens = completion_tokens + reasoning_tokens
-            cost = (
-                (non_cached_prompt_tokens * in_price)
-                + (cached_tokens * cache_read_price)
-                + (output_billable_tokens * out_price)
-            ) / 1_000_000.0
+            cost = compute_usage_cost(
+                self.model,
+                {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cached_tokens": cached_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                },
+                input_price_per_1m=in_price,
+                output_price_per_1m=out_price,
+                cache_read_price_per_1m=cache_read_price,
+                reasoning_included_in_output=False,
+            )
             if self._config:
-                self.cumulative_cost += cost
+                new_cumulative = self._add_cost(cost)
                 logger.info(
-                    f"Gemini usage for {self.model}: {prompt_tokens} input + {completion_tokens} output tokens "
-                    f"(${cost:.6f}, cumulative: ${self.cumulative_cost:.6f})"
+                    f"Gemini usage for {self.model}: {prompt_tokens} input + {completion_tokens} "
+                    "output tokens "
+                    f"(${cost:.6f}, cumulative: ${new_cumulative:.6f})"
                 )
             if hasattr(self, "_thread_local"):
                 self._thread_local.last_usage = {
@@ -1199,7 +1290,12 @@ class GeminiLM(BaseHTTPProvider):
             if candidates:
                 parts = getattr(getattr(candidates[0], "content", None), "parts", None)
                 if parts:
-                    text = "".join(getattr(p, "text", "") for p in parts if hasattr(p, "text"))
+                    text = "".join(
+                        part_text
+                        for p in parts
+                        if not getattr(p, "thought", False)
+                        and isinstance((part_text := getattr(p, "text", None)), str)
+                    )
         return text or ""
 
 
@@ -1232,6 +1328,7 @@ class RateLimiter:
         self.delay = delay
         self.lock = Lock()
         self.last_call_time: Optional[float] = None
+        self._next_allowed: Optional[float] = None
 
     def __deepcopy__(self, memo) -> 'RateLimiter':
         # Share the exact same RateLimiter instance on deepcopy so that copied LM instances
@@ -1242,30 +1339,45 @@ class RateLimiter:
         return self
 
     def wait(self) -> None:
-        """Wait if the rate limit delay has not elapsed since the last call."""
+        """Reserve the next rate-limit slot under the lock and sleep outside it."""
+        if self.delay <= 0:
+            return
+        sleep_time = 0.0
         with self.lock:
-            if self.last_call_time is not None and self.delay > 0:
-                elapsed = time.monotonic() - self.last_call_time
-                if elapsed < self.delay:
-                    sleep_time = self.delay - elapsed
-                    logger.info(f"Rate limiting: sleeping for {sleep_time:.2f}s before request")
-                    time.sleep(sleep_time)
+            now = time.monotonic()
+            min_allowed = self._next_allowed
+            if self.last_call_time is not None:
+                last_bound = self.last_call_time + self.delay
+                if min_allowed is None or last_bound > min_allowed:
+                    min_allowed = last_bound
+            if min_allowed is not None and min_allowed > now:
+                sleep_time = min_allowed - now
+                slot_time = min_allowed
+            else:
+                slot_time = now
+            self._next_allowed = slot_time + self.delay
+            self.last_call_time = slot_time
+        if sleep_time > 0:
+            logger.info(f"Rate limiting: sleeping for {sleep_time:.2f}s before request")
+            time.sleep(sleep_time)
 
     def update_last_call_time(self) -> None:
-        """Update the timestamp of the last successful call."""
+        """Update the timestamp of the last completed call."""
         with self.lock:
-            self.last_call_time = time.monotonic()
+            now = time.monotonic()
+            self.last_call_time = now
+            if self.delay > 0:
+                new_allowed = now + self.delay
+                if self._next_allowed is None or new_allowed > self._next_allowed:
+                    self._next_allowed = new_allowed
 
     def __call__(self, func):
         @wraps(func)
         def wrapper(*args, **kwargs):
             self.wait()
-            try:
-                result = func(*args, **kwargs)
-                self.update_last_call_time()
-                return result
-            except Exception:
-                raise
+            result = func(*args, **kwargs)
+            self.update_last_call_time()
+            return result
         return wrapper
 
 
@@ -1282,21 +1394,27 @@ def _get_provider_rate_limiter(
     Returns:
         Shared RateLimiter instance for this (base_url, model).
     """
-    key = (base_url, model or "")
+    key: Tuple[str, str] = (base_url, model or "")
+    delay_val = float(delay)
     with _PROVIDER_RATE_LIMITERS_LOCK:
-        if key not in _PROVIDER_RATE_LIMITERS:
-            _PROVIDER_RATE_LIMITERS[key] = RateLimiter(delay)
-            logger.debug(f"Created global rate limiter for {key} (delay={delay}s)")
-        return _PROVIDER_RATE_LIMITERS[key]
+        limiter = _PROVIDER_RATE_LIMITERS.get(key)
+        if limiter is None:
+            limiter = RateLimiter(delay_val)
+            _PROVIDER_RATE_LIMITERS[key] = limiter
+            logger.debug(f"Created global rate limiter for {key} (delay={delay_val}s)")
+        elif delay_val > limiter.delay:
+            with limiter.lock:
+                limiter.delay = max(limiter.delay, delay_val)
+        return limiter
 
 
 class LLMProviderRegistry:
     """Registry for LLM providers (Open-Closed Principle compliant)."""
 
     def __init__(self) -> None:
-        self._providers: Dict[str, Type[LMProvider]] = {}
+        self._providers: Dict[str, Type[BaseLMProvider]] = {}
 
-    def register(self, name: str, provider_class: Type[LMProvider]) -> None:
+    def register(self, name: str, provider_class: Type[BaseLMProvider]) -> None:
         """Register an LLM provider class."""
         self._providers[name.lower()] = provider_class
         logger.debug(f"Registered LLM provider '{name}' with class '{provider_class.__name__}'")
@@ -1305,12 +1423,13 @@ class LLMProviderRegistry:
         self,
         config: LLMInstanceConfig,
         circuit_breaker: Optional[CircuitBreaker] = None,
-    ) -> LMProvider:
+    ) -> BaseLMProvider:
         """Create a language model instance using the registered provider."""
         provider_name = config.provider.lower()
         if provider_name not in self._providers:
             raise ValueError(
-                f"Unknown provider: {config.provider}. Registered providers: {sorted(list(self._providers.keys()))}"
+                f"Unknown provider: {config.provider}. Registered providers: "
+                f"{sorted(list(self._providers.keys()))}"
             )
         provider_class = self._providers[provider_name]
         return provider_class(config, circuit_breaker=circuit_breaker)
@@ -1362,7 +1481,9 @@ def create_lm(
     circuit_breaker = None
     if enable_circuit_breaker:
         if circuit_breaker_config is None:
-            raise ValueError("circuit_breaker_config is required when enable_circuit_breaker is True")
+            raise ValueError(
+                "circuit_breaker_config is required when enable_circuit_breaker is True"
+            )
         failure_threshold = circuit_breaker_config.failure_threshold
         reset_timeout = circuit_breaker_config.reset_timeout
 

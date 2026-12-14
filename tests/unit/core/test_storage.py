@@ -81,7 +81,10 @@ class TestStorage:
         assert repo.agents_dir == tmp_path
 
     def test_load_split_ordered_preserves_json_order_and_deduplicates(self, tmp_path):
-        """load_split_ordered preserves non-alphabetical JSON order, deduplicates, and handles missing splits."""
+        (
+            "load_split_ordered preserves non-alphabetical JSON order, deduplicates, and handles "
+            "missing splits."
+        )
         from ae.core.storage.splits import load_split_ordered
 
         splits_file = tmp_path / "splits.json"
@@ -104,4 +107,50 @@ class TestStorage:
         ]
         assert load_split_ordered(splits_file, "val") == ["omega", "delta"]
         assert load_split_ordered(splits_file, "missing_split") == []
+
+    def test_migrations_preserve_meta_json_and_valid_gt_columns(self, tmp_path):
+        (
+            "BUG-017: migrate_all_agents ignores *.meta.json and GroundTruthMigrator preserves "
+            "ID/alias/extra cols."
+        )
+        import pandas as pd
+
+        from ae.core.schema.config import FieldSpec, RowConverterConfig, SchemaConfig
+        from ae.core.storage.migrations import (
+            GroundTruthMigrator,
+            migrate_all_agents,
+            migrate_all_ground_truth,
+        )
+
+        agents_dir = tmp_path / "agents"
+        agents_dir.mkdir()
+        (agents_dir / "agent_1.json").write_text(json.dumps({"dspy": {}}), encoding="utf-8")
+        meta_path = agents_dir / "agent_1.meta.json"
+        meta_path.write_text(json.dumps({"model_version": "v1"}), encoding="utf-8")
+
+        agent_reports = migrate_all_agents(agents_dir, dry_run=False)
+        assert not (agents_dir / "agent_1.meta.json.bak").exists()
+        assert all(not r["path"].endswith(".meta.json") for r in agent_reports)
+
+        gt_dir = tmp_path / "gt"
+        gt_dir.mkdir()
+        gt_csv = gt_dir / "gt.csv"
+        pd.DataFrame(
+            [{"pdf": "doc1.pdf", "compound_id": "A", "mic": "5", "notes": "keep"}]
+        ).to_csv(gt_csv, index=False)
+
+        schema = SchemaConfig(
+            name="s",
+            fields={
+                "compound_id": FieldSpec(type=str, description="ID"),
+                "mic_value": FieldSpec(type=str, description="MIC"),
+            },
+            compare_fields=["compound_id"],
+            row_converter=RowConverterConfig(mapping={"mic_value": ["mic"]}),
+        )
+        migrator = GroundTruthMigrator(schema_config=schema)
+        gt_reports = migrate_all_ground_truth(gt_dir, dry_run=False, migrator=migrator)
+        assert gt_reports[0]["action"] == "skip"
+        df_after = pd.read_csv(gt_csv)
+        assert set(["pdf", "compound_id", "mic", "notes"]).issubset(df_after.columns)
 

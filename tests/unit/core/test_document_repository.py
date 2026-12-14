@@ -1,5 +1,7 @@
-import pytest
 from pathlib import Path
+
+import pytest
+
 from ae.core.storage.documents import DocumentRepository
 
 
@@ -34,7 +36,10 @@ class TestDocumentRepositoryLayouts:
         assert docs["paper2"] == "Content of paper 2"
 
     def test_nested_layout_with_artifacts(self, tmp_path: Path):
-        """Test document discovery and retrieval in nested directory (multi-stage ingestion output)."""
+        (
+            "Test document discovery and retrieval in nested directory (multi-stage ingestion "
+            "output)."
+        )
         ingestion_dir = tmp_path / "ingestion"
         ingestion_dir.mkdir()
 
@@ -119,7 +124,10 @@ class TestDocumentRepositoryLayouts:
         assert repo.get("sample_doc") == "Parsed content"
 
     def test_get_canonical_manifest_text(self, tmp_path: Path):
-        """Prefer 02_manifest_visuals/manifest_enriched_text.md when present and non-empty, else fallback."""
+        (
+            "Prefer 02_manifest_visuals/manifest_enriched_text.md when present and non-empty, else "
+            "fallback."
+        )
         ingestion_dir = tmp_path / "ingestion"
         doc_dir = ingestion_dir / "doc_a"
         manifest_dir = doc_dir / "02_manifest_visuals"

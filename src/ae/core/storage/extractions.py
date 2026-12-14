@@ -12,9 +12,11 @@ from typing import Any, Dict, List, Optional, Type
 from pydantic import BaseModel, ValidationError
 
 from ae.core.exceptions import DataValidationError, InvalidDataFormatError, RepositoryError
-from ae.core.utils import normalize_document_key
+from ae.core.utils import atomic_write_json, normalize_document_key
 
 logger = logging.getLogger(__name__)
+
+_SERVICE_JSON_NAMES = frozenset({"run_summary.json", "_run_summary.json"})
 
 
 class ExtractionRepository:
@@ -95,19 +97,20 @@ class ExtractionRepository:
         stats = {"total": 0, "success": 0, "errors": 0, "records": 0}
 
         for file_path in sorted(results_dir.glob("*.json")):
+            if file_path.name in _SERVICE_JSON_NAMES or file_path.name.endswith(".meta.json"):
+                continue
             stats["total"] += 1
             try:
                 doc_extractions = self._load_extraction_file(
                     file_path, model, strict
                 )
-                if doc_extractions:
-                    doc_key = self._extract_document_key(file_path, doc_extractions)
-                    extractions[doc_key] = doc_extractions
-                    stats["success"] += 1
-                    stats["records"] += len(doc_extractions)
-                    logger.debug(
-                        f"Loaded {len(doc_extractions)} extractions from {file_path.name}"
-                    )
+                doc_key = self._extract_document_key(file_path, doc_extractions)
+                extractions[doc_key] = doc_extractions
+                stats["success"] += 1
+                stats["records"] += len(doc_extractions)
+                logger.debug(
+                    f"Loaded {len(doc_extractions)} extractions from {file_path.name}"
+                )
             except Exception as e:
                 stats["errors"] += 1
                 if strict:
@@ -115,7 +118,7 @@ class ExtractionRepository:
                 else:
                     logger.warning(f"Failed to load extractions from {file_path.name}: {e}")
                     # Add empty entry to track which documents failed
-                    extractions[file_path.stem.lower()] = []
+                    extractions[self._extract_document_key(file_path, [])] = []
 
         # Log summary
         logger.info(
@@ -192,7 +195,7 @@ class ExtractionRepository:
 
         return validated_records
 
-    def _extract_records(self, data: Dict[str, Any], file_path: Path) -> List[Dict[str, Any]]:
+    def _extract_records(self, data: Any, file_path: Path) -> List[Dict[str, Any]]:
         """Extract records from extraction data structure.
 
         Handles various extraction file formats.
@@ -204,13 +207,26 @@ class ExtractionRepository:
         Returns:
             List of raw record dictionaries.
         """
+        if not isinstance(data, (dict, list)):
+            raise InvalidDataFormatError(
+                str(file_path),
+                f"Expected JSON object or list of records, got {type(data).__name__}",
+            )
+
         records = None
 
+        # Structure 4: Direct list of records
+        if isinstance(data, list):
+            records = data
+
         # Structure 1: {"extraction": {"records": [...]}} or {"extraction": {"experiments": [...]}}
-        if "extraction" in data:
+        elif "extraction" in data:
             extraction = data["extraction"]
             if isinstance(extraction, dict):
-                records = extraction.get("records") or extraction.get("experiments")
+                if "records" in extraction and extraction["records"] is not None:
+                    records = extraction["records"]
+                elif "experiments" in extraction and extraction["experiments"] is not None:
+                    records = extraction["experiments"]
 
         # Structure 2: {"records": [...]} or {"experiments": [...]}
         elif "records" in data:
@@ -218,15 +234,15 @@ class ExtractionRepository:
         elif "experiments" in data:
             records = data["experiments"]
 
-        # Structure 3: {"extracted_data": {"records": [...]}} or {"extracted_data": {"experiments": [...]}}
+        # Structure 3: {"extracted_data": {"records": [...]}} or {"extracted_data": {"experiments":
+        # [...]}}
         elif "extracted_data" in data:
             extracted_data = data["extracted_data"]
             if isinstance(extracted_data, dict):
-                records = extracted_data.get("records") or extracted_data.get("experiments")
-
-        # Structure 4: Direct list of records
-        elif isinstance(data, list):
-            records = data
+                if "records" in extracted_data and extracted_data["records"] is not None:
+                    records = extracted_data["records"]
+                elif "experiments" in extracted_data and extracted_data["experiments"] is not None:
+                    records = extracted_data["experiments"]
 
         # No valid structure found
         if records is None:
@@ -292,9 +308,8 @@ class ExtractionRepository:
             if document_metadata:
                 output_data["source_metadata"] = document_metadata
 
-            # Write JSON
-            with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(output_data, f, indent=2, ensure_ascii=False)
+            # Write JSON atomically
+            atomic_write_json(output_path, output_data, indent=2, ensure_ascii=False)
 
             logger.info(f"Saved {len(extractions)} extractions to {output_path}")
 

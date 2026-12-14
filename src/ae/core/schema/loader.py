@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Type
 import yaml
 
 from ae.core.evaluation.entities import Record
+from ae.core.utils import atomic_write_text
 
 from .config import (
     ExtractionBundle,
@@ -165,16 +166,23 @@ def load_schema_from_yaml(
     if not isinstance(yaml_data, dict):
         raise ValueError(f"Invalid YAML format: expected dictionary, got {type(yaml_data)}")
 
+    raw_name = yaml_data.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError("Invalid YAML format: missing or invalid required 'name'")
+
     # Parse fields
     fields: Dict[str, FieldSpec] = {}
-    fields_data = yaml_data.get("fields", {})
+    raw_fields = yaml_data.get("fields")
+    fields_data = {} if raw_fields is None else raw_fields
+    if not isinstance(fields_data, dict):
+        raise ValueError("Invalid YAML format: 'fields' must be a mapping")
 
     for field_name, field_spec in fields_data.items():
         fields[field_name] = _parse_field_spec(field_name, field_spec)
 
     # Parse row converter
     row_converter = RowConverterConfig()
-    if "row_converter" in yaml_data:
+    if yaml_data.get("row_converter") is not None:
         row_converter = _parse_row_converter(yaml_data["row_converter"])
 
     raw_tools = yaml_data.get("tools") or []
@@ -185,6 +193,32 @@ def load_schema_from_yaml(
     if not isinstance(raw_compute_validators, list):
         raise ValueError("Invalid YAML format: 'compute_validators' must be a list")
 
+    raw_compare_fields = yaml_data.get("compare_fields")
+    if raw_compare_fields is None:
+        compare_fields = []
+    elif isinstance(raw_compare_fields, list):
+        compare_fields = raw_compare_fields
+    else:
+        raise ValueError("Invalid YAML format: 'compare_fields' must be a list")
+
+    raw_float_tolerance = yaml_data.get("float_tolerance")
+    if raw_float_tolerance is None:
+        float_tolerance = 0.05
+    elif isinstance(raw_float_tolerance, bool) or not isinstance(raw_float_tolerance, (int, float)):
+        raise ValueError("Invalid YAML format: 'float_tolerance' must be a number")
+    else:
+        float_tolerance = float(raw_float_tolerance)
+
+    raw_judge_desc = yaml_data.get("judge_field_descriptions", None)
+    if raw_judge_desc is not None and not isinstance(raw_judge_desc, dict):
+        raise ValueError("Invalid YAML format: 'judge_field_descriptions' must be a mapping")
+
+    raw_instruction_file = (
+        str(instruction_path)
+        if instruction_path
+        else yaml_data.get("instruction_file", None)
+    )
+
     raw_visual_profile = yaml_data.get("visual_domain_profile", None)
     if isinstance(raw_visual_profile, dict):
         raw_visual_profile = resolve_visual_domain_profile(raw_visual_profile)
@@ -194,13 +228,14 @@ def load_schema_from_yaml(
 
     # Create SchemaConfig
     config = SchemaConfig(
-        name=yaml_data["name"],
+        name=raw_name,
         fields=fields,
-        compare_fields=yaml_data["compare_fields"],
-        float_tolerance=yaml_data["float_tolerance"],
+        compare_fields=compare_fields,
+        float_tolerance=float_tolerance,
         row_converter=row_converter,
         base_class=base_class,
-        instruction_file=str(instruction_path) if instruction_path else None,
+        instruction_file=raw_instruction_file,
+        judge_field_descriptions=raw_judge_desc,
         tools=raw_tools,
         compute_validators=raw_compute_validators,
         visual_domain_profile=raw_visual_profile,
@@ -231,7 +266,9 @@ def load_schema_with_models(
     Returns:
         Tuple of (SchemaConfig, record_model, output_model).
     """
-    config = load_schema_from_yaml(yaml_path, instruction_path=instruction_path, base_class=base_class)
+    config = load_schema_from_yaml(
+        yaml_path, instruction_path=instruction_path, base_class=base_class
+    )
 
     record_model, output_model = create_all_models(config)
 
@@ -342,6 +379,12 @@ def save_schema_to_yaml(
         "float_tolerance": config.float_tolerance,
     }
 
+    if config.instruction_file is not None:
+        yaml_data["instruction_file"] = config.instruction_file
+
+    if config.judge_field_descriptions is not None:
+        yaml_data["judge_field_descriptions"] = dict(config.judge_field_descriptions)
+
     if config.visual_domain_profile is not None:
         if isinstance(config.visual_domain_profile, VisualDomainProfileConfig):
             yaml_data["visual_domain_profile"] = asdict(config.visual_domain_profile)
@@ -373,10 +416,9 @@ def save_schema_to_yaml(
             serialize_validator_spec(v) for v in config.compute_validators
         ]
 
-    # Write YAML
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        yaml.dump(yaml_data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    # Write YAML atomically
+    yaml_text = yaml.dump(yaml_data, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    atomic_write_text(output_path, yaml_text)
 
     logger.info(f"Saved schema configuration to {output_path}")
 

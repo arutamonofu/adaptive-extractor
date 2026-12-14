@@ -40,8 +40,8 @@ def _load_csv(csv_path: Path) -> pd.DataFrame:
 
     try:
         df = pd.read_csv(csv_path)
-    except pd.errors.EmptyDataError:
-        raise InvalidDataFormatError(str(csv_path), "CSV (file is empty)")
+    except pd.errors.EmptyDataError as e:
+        raise InvalidDataFormatError(str(csv_path), "CSV (file is empty)") from e
     except Exception as e:
         raise InvalidDataFormatError(
             str(csv_path), f"CSV (read error: {e})"
@@ -104,29 +104,34 @@ def _group_and_convert(
     conversion_errors = 0
     total_rows = 0
 
-    for doc_id, group in df.groupby(id_column):
-        doc_key = normalize_document_key(str(doc_id))
+    norm_keys = df[id_column].where(df[id_column].notna()).map(
+        lambda v: normalize_document_key(str(v)) if pd.notna(v) else None
+    )
+
+    for doc_key_raw, group in df.groupby(norm_keys, sort=False, dropna=True):
+        doc_key = str(doc_key_raw)
         experiments = []
 
         for idx, row in group.iterrows():
             total_rows += 1
+            raw_doc_id = row[id_column]
             try:
                 exp = row_converter(row)
                 if exp is not None:
                     experiments.append(exp)
                 else:
                     logger.debug(
-                        f"Row converter returned None for row {idx} in {doc_id}"
+                        f"Row converter returned None for row {idx} in {raw_doc_id}"
                     )
                     conversion_errors += 1
             except Exception as e:
                 logger.warning(
-                    f"Failed to convert row {idx} for {doc_id}: {e}"
+                    f"Failed to convert row {idx} for {raw_doc_id}: {e}"
                 )
                 conversion_errors += 1
 
         if experiments:
-            gt_data[doc_key] = experiments
+            gt_data.setdefault(doc_key, []).extend(experiments)
 
     if conversion_errors > 0:
         logger.warning(

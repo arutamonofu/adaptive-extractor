@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import tempfile
@@ -13,6 +14,7 @@ from typing import Any, Callable, Dict, List, MutableMapping, Optional, Sequence
 
 DEFAULT_OPSIN_TIMEOUT_S = 30.0
 DEFAULT_OPSIN_SEMAPHORE = threading.Semaphore(2)
+_PATH_LOCK = threading.Lock()
 
 
 @dataclass
@@ -22,8 +24,8 @@ class OpsinBatchResult:
     cached_hits: Dict[Any, Any] = field(default_factory=dict)
     cached_errors: Dict[Any, str] = field(default_factory=dict)
     fresh_results: Dict[Any, Any] = field(default_factory=dict)
-    parse_errors: Dict[str, str] = field(default_factory=dict)
-    io_errors: Dict[str, str] = field(default_factory=dict)
+    parse_errors: Dict[Any, str] = field(default_factory=dict)
+    io_errors: Dict[Any, str] = field(default_factory=dict)
     unavailable_reason: Optional[str] = None
 
 
@@ -45,10 +47,13 @@ def ensure_java_in_path(
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             bin_dir = str(candidate.parent)
-            cur_path = os.environ.get("PATH", "")
-            path_parts = cur_path.split(os.pathsep) if cur_path else []
-            if bin_dir not in path_parts:
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+            with _PATH_LOCK:
+                cur_path = os.environ.get("PATH", "")
+                path_parts = cur_path.split(os.pathsep) if cur_path else []
+                if bin_dir not in path_parts:
+                    os.environ["PATH"] = (
+                        f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+                    )
             java_exe = which_fn("java")
             if java_exe:
                 return java_exe
@@ -62,8 +67,9 @@ def invoke_py2opsin_with_timeout(
     tmp_fpath: str,
     timeout_s: float,
     wildcard_radicals: Optional[bool] = None,
+    semaphore: Optional[threading.Semaphore] = None,
 ) -> Any:
-    """Run py2opsin in a daemon thread with timeout; worker owns tmp_fpath cleanup."""
+    """Run py2opsin in a daemon thread with timeout; worker owns tmp_fpath & semaphore cleanup."""
     result_box: Dict[str, Any] = {}
     exc_box: List[BaseException] = []
     name_list = list(names)
@@ -85,15 +91,18 @@ def invoke_py2opsin_with_timeout(
                     result_box["value"] = py2opsin_fn(name_list, tmp_fpath=tmp_fpath)
                 except TypeError:
                     result_box["value"] = py2opsin_fn(name_list)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             exc_box.append(exc)
         finally:
-            # Only the worker owns unlinking tmp_fpath so TimeoutError never races py2opsin.
+            # Only the worker owns unlinking tmp_fpath and releasing semaphore so TimeoutError never
+            # races py2opsin.
             if tmp_fpath:
                 try:
                     Path(tmp_fpath).unlink(missing_ok=True)
                 except Exception:
                     pass
+            if semaphore is not None:
+                semaphore.release()
 
     t = threading.Thread(target=_worker, daemon=True)
     try:
@@ -104,6 +113,8 @@ def invoke_py2opsin_with_timeout(
                 Path(tmp_fpath).unlink(missing_ok=True)
             except Exception:
                 pass
+        if semaphore is not None:
+            semaphore.release()
         raise
 
     t.join(timeout=max(0.01, float(timeout_s)))
@@ -195,8 +206,8 @@ def resolve_names_via_py2opsin(
     if not java_ok:
         out.unavailable_reason = "java binary not found in PATH"
         msg = "Java runtime ('java') not found in PATH; py2opsin requires Java."
-        for name in uncached_names:
-            out.io_errors[name] = msg
+        for cache_key, _ in uncached:
+            out.io_errors[cache_key] = msg
         return out
 
     try:
@@ -204,8 +215,8 @@ def resolve_names_via_py2opsin(
     except ImportError as exc:
         out.unavailable_reason = "py2opsin package is not installed"
         msg = f"py2opsin is required for IUPAC resolution: {exc}"
-        for name in uncached_names:
-            out.io_errors[name] = msg
+        for cache_key, _ in uncached:
+            out.io_errors[cache_key] = msg
         return out
 
     sem = semaphore or DEFAULT_OPSIN_SEMAPHORE
@@ -213,28 +224,42 @@ def resolve_names_via_py2opsin(
     io_error_msg: Optional[str] = None
     tmp_fpath: Optional[str] = None
     worker_invoked = False
+    worker_owns_sem = False
 
+    sem.acquire()
     try:
-        with sem:
-            with tempfile.NamedTemporaryFile(
-                mode="w+",
-                suffix=".txt",
-                prefix=tmp_prefix,
-                delete=False,
-                encoding="utf-8",
-            ) as tmp_file:
-                tmp_fpath = tmp_file.name
+        with tempfile.NamedTemporaryFile(
+            mode="w+",
+            suffix=".txt",
+            prefix=tmp_prefix,
+            delete=False,
+            encoding="utf-8",
+        ) as tmp_file:
+            tmp_fpath = tmp_file.name
+        if invoke_fn is not None:
+            try:
+                accepts_sem = "semaphore" in inspect.signature(invoke_fn).parameters
+            except (TypeError, ValueError):
+                accepts_sem = False
             worker_invoked = True
-            if invoke_fn is not None:
-                raw_results = invoke_fn(py2opsin_fn, uncached_names, tmp_fpath, timeout_s)
-            else:
-                raw_results = invoke_py2opsin_with_timeout(
-                    py2opsin_fn,
-                    uncached_names,
-                    tmp_fpath=tmp_fpath,
-                    timeout_s=timeout_s,
-                    wildcard_radicals=wildcard_radicals,
+            if accepts_sem:
+                worker_owns_sem = True
+                raw_results = invoke_fn(
+                    py2opsin_fn, uncached_names, tmp_fpath, timeout_s, semaphore=sem
                 )
+            else:
+                raw_results = invoke_fn(py2opsin_fn, uncached_names, tmp_fpath, timeout_s)
+        else:
+            worker_invoked = True
+            worker_owns_sem = True
+            raw_results = invoke_py2opsin_with_timeout(
+                py2opsin_fn,
+                uncached_names,
+                tmp_fpath=tmp_fpath,
+                timeout_s=timeout_s,
+                wildcard_radicals=wildcard_radicals,
+                semaphore=sem,
+            )
     except Exception as exc:
         io_error_msg = f"OPSIN conversion failed: {exc}"
     finally:
@@ -243,15 +268,17 @@ def resolve_names_via_py2opsin(
                 Path(tmp_fpath).unlink(missing_ok=True)
             except Exception:
                 pass
+        if not worker_owns_sem:
+            sem.release()
 
     if io_error_msg is not None:
-        for name in uncached_names:
-            out.io_errors[name] = io_error_msg
+        for cache_key, _ in uncached:
+            out.io_errors[cache_key] = io_error_msg
         return out
 
     if isinstance(raw_results, bool) or not isinstance(raw_results, (str, list, tuple)):
-        for name in uncached_names:
-            out.io_errors[name] = "OPSIN conversion failed: subprocess/I/O error"
+        for cache_key, _ in uncached:
+            out.io_errors[cache_key] = "OPSIN conversion failed: subprocess/I/O error"
         return out
 
     if isinstance(raw_results, str):
@@ -260,25 +287,25 @@ def resolve_names_via_py2opsin(
         raw_list = list(raw_results)
 
     if len(raw_list) != len(uncached):
-        for name in uncached_names:
-            out.io_errors[name] = (
+        for cache_key, _ in uncached:
+            out.io_errors[cache_key] = (
                 f"OPSIN conversion failed: length mismatch "
                 f"(expected {len(uncached)}, got {len(raw_list)})"
             )
         return out
 
-    for idx, (cache_key, name) in enumerate(uncached):
+    for idx, (cache_key, _name) in enumerate(uncached):
         raw_smi = raw_list[idx]
         smi = str(raw_smi).strip() if raw_smi else ""
         if not smi:
-            out.parse_errors[name] = "OPSIN could not parse IUPAC name"
+            out.parse_errors[cache_key] = "OPSIN could not parse IUPAC name"
             if cache_none_on_miss:
                 out.fresh_results[cache_key] = None
             continue
         if postprocess_smiles is not None:
             processed, err = postprocess_smiles(smi)
             if processed is None:
-                out.parse_errors[name] = err or f"Invalid SMILES from OPSIN: {smi!r}"
+                out.parse_errors[cache_key] = err or f"Invalid SMILES from OPSIN: {smi!r}"
                 if cache_none_on_miss:
                     out.fresh_results[cache_key] = None
                 continue
@@ -286,15 +313,13 @@ def resolve_names_via_py2opsin(
         out.fresh_results[cache_key] = smi
 
     if out.fresh_results or out.parse_errors:
-        key_for_name = {name: cache_key for cache_key, name in uncached}
         with cache_lock:
             for cache_key, val in out.fresh_results.items():
                 if val is not None and negative_cache is not None:
                     negative_cache.pop(cache_key, None)
                 lru_cache_put(cache, cache_key, val, max_size=max_cache_size)
             if negative_cache is not None:
-                for name, err_msg in out.parse_errors.items():
-                    cache_key = key_for_name[name]
+                for cache_key, err_msg in out.parse_errors.items():
                     lru_cache_put(
                         negative_cache,
                         cache_key,

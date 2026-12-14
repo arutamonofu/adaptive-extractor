@@ -51,9 +51,20 @@ class TestLLMHistoryRecorder:
                         HumanMessage(content=f"hello {i}"),
                         AIMessage(
                             content="",
-                            tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Table_1"]}, "id": f"tc_{i}", "type": "tool_call"}],
+                            tool_calls=[
+                                {
+                                    "name": "parse_visuals",
+                                    "args": {"visual_ids": ["Table_1"]},
+                                    "id": f"tc_{i}",
+                                    "type": "tool_call",
+                                }
+                            ],
                         ),
-                        ToolMessage(content="<table>...</table>", tool_call_id=f"tc_{i}", name="parse_visuals"),
+                        ToolMessage(
+                            content="<table>...</table>",
+                            tool_call_id=f"tc_{i}",
+                            name="parse_visuals",
+                        ),
                     ],
                     "outputs": [_SampleRecord(name="x", value=i)],
                 }
@@ -205,11 +216,15 @@ class TestExtractionHistoryCallbackHandler:
         handler = ExtractionHistoryCallbackHandler(recorder)
 
         model = _FakeStreamErrorChatModel(callbacks=[handler])
-        with extraction_log_context(doc_id="doc_cb", node="agent_node", stage="agent_node", attempt=1):
+        with extraction_log_context(
+            doc_id="doc_cb", node="agent_node", stage="agent_node", attempt=1
+        ):
             model.invoke([HumanMessage(content="extract")])
 
         recorder.close()
-        entries = [json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()]
+        entries = [
+            json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()
+        ]
         assert len(entries) == 1
         e = entries[0]
         assert e["doc_id"] == "doc_cb"
@@ -228,12 +243,16 @@ class TestExtractionHistoryCallbackHandler:
         handler = ExtractionHistoryCallbackHandler(recorder)
 
         model = _FakeStreamErrorChatModel(callbacks=[handler])
-        with extraction_log_context(doc_id="doc_stream", node="structured_output_node", stage="structured_output", attempt=2):
+        with extraction_log_context(
+            doc_id="doc_stream", node="structured_output_node", stage="structured_output", attempt=2
+        ):
             with pytest.raises(ConnectionResetError):
                 list(model.stream([HumanMessage(content="extract")]))
 
         recorder.close()
-        entries = [json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()]
+        entries = [
+            json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()
+        ]
         assert len(entries) == 1
         e = entries[0]
         assert e["status"] == "error"
@@ -258,7 +277,35 @@ class TestExtractionHistoryCallbackHandler:
 
     def test_record_deduplicates_identical_run_id_status_stage(self):
         recorder = LLMHistoryRecorder()
-        recorder.record({"llm_run_id": "r1", "status": "success", "stage": "agent_node", "outputs": ["a"]})
-        recorder.record({"llm_run_id": "r1", "status": "success", "stage": "agent_node", "outputs": ["a"]})
-        recorder.record({"llm_run_id": "r1", "status": "error", "stage": "graph_failure", "outputs": []})
+        recorder.record(
+            {"llm_run_id": "r1", "status": "success", "stage": "agent_node", "outputs": ["a"]}
+        )
+        recorder.record(
+            {"llm_run_id": "r1", "status": "success", "stage": "agent_node", "outputs": ["a"]}
+        )
+        recorder.record(
+            {"llm_run_id": "r1", "status": "error", "stage": "graph_failure", "outputs": []}
+        )
         assert recorder.recorded_count == 2
+
+    def test_bug048_update_extraction_log_context_is_copy_on_write(self):
+        (
+            "BUG-048: update_extraction_log_context does not mutate parent/sibling dict after "
+            "copy_context()."
+        )
+        import contextvars
+
+        from ae.core.llm.history_logger import (
+            extraction_log_context,
+            get_extraction_log_context,
+            update_extraction_log_context,
+        )
+
+        with extraction_log_context(doc_id="d1", stage="s1"):
+            ctx_a = contextvars.copy_context()
+            ctx_b = contextvars.copy_context()
+            ctx_a.run(update_extraction_log_context, node="node_a")
+            assert ctx_a.run(get_extraction_log_context)["node"] == "node_a"
+            assert "node" not in ctx_b.run(get_extraction_log_context)
+            assert "node" not in get_extraction_log_context()
+

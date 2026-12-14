@@ -53,11 +53,16 @@ class ExecutionConfig(BaseModel):
     )
     use_inline_pdf: bool = Field(
         default=True,
-        description="Send 1-page PDF chunks inline via Part.from_bytes instead of Files API upload/delete",
+        description=(
+            "Send 1-page PDF chunks inline via Part.from_bytes instead of Files API upload/delete"
+        ),
     )
     merge_t3_t4: bool = Field(
         default=True,
-        description="Merge composite decomposition (T3) and element localization (T4) into one VLM call with fallback",
+        description=(
+            "Merge composite decomposition (T3) and element localization (T4) into one VLM call "
+            "with fallback"
+        ),
     )
     use_batch_api: bool = Field(
         default=False,
@@ -69,7 +74,10 @@ class ExecutionConfig(BaseModel):
     )
     adaptive_table_thinking: bool = Field(
         default=True,
-        description="Use thinking_level='low' for single-page tables while keeping configured level for multi-page tables",
+        description=(
+            "Use thinking_level='low' for single-page tables while keeping configured level for "
+            "multi-page tables"
+        ),
     )
     render_page_max_size: int = Field(
         default=768,
@@ -270,7 +278,9 @@ class MoleculeValidationConfig(BaseModel):
     validate_rdkit: bool = Field(default=True, description="Validate SMILES via RDKit")
     enable_ocsr_oracle: bool = Field(
         default=True,
-        description="Run deterministic cross-modal OCSR oracle (Formula/HRMS, py2opsin IUPAC, ChEMBL)",
+        description=(
+            "Run deterministic cross-modal OCSR oracle (Formula/HRMS, py2opsin IUPAC, ChEMBL)"
+        ),
     )
     max_retries: int = Field(
         default=1,
@@ -294,6 +304,26 @@ class MoleculeValidationConfig(BaseModel):
     chembl_exempt_carbenes: bool = Field(
         default=False,
         description="Exempt carbene or metallocarbene valence ChEMBL warnings",
+    )
+    visual_roundtrip_mode: Literal["off", "unverified_risky", "all_unverified"] = Field(
+        default="unverified_risky",
+        description=(
+            "Selective ViCoR visual round-trip verification mode for RDKit-valid unverified "
+            "structures"
+        ),
+    )
+    visual_roundtrip_min_chain_carbons: int = Field(
+        default=6,
+        ge=2,
+        description=(
+            "Minimum contiguous acyclic aliphatic carbon chain length considered risky in "
+            "unverified_risky mode"
+        ),
+    )
+    visual_roundtrip_min_heavy_atoms: int = Field(
+        default=35,
+        ge=5,
+        description="Minimum heavy atom count considered risky in unverified_risky mode",
     )
 
 
@@ -608,7 +638,9 @@ class IngestionConfig(BaseModel):
                     },
                     "molecule": {
                         "model": _build_stage_model(
-                            extract_raw.get("molecule", {}) if isinstance(extract_raw, dict) else {},
+                            extract_raw.get("molecule", {})
+                            if isinstance(extract_raw, dict)
+                            else {},
                             "medium",
                         ),
                         "validation": {
@@ -642,6 +674,23 @@ class IngestionConfig(BaseModel):
                             )
                             if isinstance(molecules_raw, dict)
                             else getattr(molecules_raw, "chembl_exempt_carbenes", False),
+                            "visual_roundtrip_mode": molecules_raw.get(
+                                "visual_roundtrip_mode", "unverified_risky"
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(
+                                molecules_raw, "visual_roundtrip_mode", "unverified_risky"
+                            ),
+                            "visual_roundtrip_min_chain_carbons": molecules_raw.get(
+                                "visual_roundtrip_min_chain_carbons", 6
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "visual_roundtrip_min_chain_carbons", 6),
+                            "visual_roundtrip_min_heavy_atoms": molecules_raw.get(
+                                "visual_roundtrip_min_heavy_atoms", 35
+                            )
+                            if isinstance(molecules_raw, dict)
+                            else getattr(molecules_raw, "visual_roundtrip_min_heavy_atoms", 35),
                         },
                     },
                 },
@@ -696,7 +745,7 @@ class IngestionConfig(BaseModel):
 
     @property
     def engine(self) -> str:
-        return self.stages.parse_text.model.provider
+        return "gemini"
 
     def get_stage_config(
         self, stage_name: str, sub_stage: Optional[str] = None
@@ -768,6 +817,44 @@ class SyntacticOptimizationConfig(BaseModel):
         default=True,
         description="Enable LLM Semantic Judge during optimization evaluation",
     )
+    optimizer: Literal["distill", "mipro"] = Field(
+        default="distill",
+        description=(
+            "Syntactic optimization engine: 'distill' (lightweight error-driven distiller) or "
+            "'mipro' (legacy CheckpointingMIPROv2)"
+        ),
+    )
+    distill_max_iterations: int = Field(
+        default=4,
+        ge=1,
+        description="Maximum contrastive refinement iterations for ErrorDrivenDistiller",
+    )
+    distill_min_improvement: float = Field(
+        default=0.005,
+        ge=0.0,
+        description=(
+            "Minimum validation F1 improvement required to accept a candidate Student patch"
+        ),
+    )
+    distill_max_tool_demos: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum routing-isolated tool demos persisted for _agent_node",
+    )
+    distill_max_extraction_demos: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum extraction demos persisted for structured_output_node",
+    )
+    distill_max_patch_rules: int = Field(
+        default=6,
+        ge=1,
+        description="Maximum concise error-driven rules added per distillation iteration",
+    )
+    distill_cache_teacher_traces: bool = Field(
+        default=True,
+        description="Reuse cached Teacher traces on trainset across distillation iterations",
+    )
     llm: Optional[LLMConfig] = Field(
         default=None,
         description="MIPROv2 Student & Teacher Language Models",
@@ -777,7 +864,7 @@ class SyntacticOptimizationConfig(BaseModel):
 class ExtractionExecutionConfig(BaseModel):
     """Execution and logging settings for extraction."""
     max_tool_iterations: int = Field(
-        default=5, ge=0, description="Max tool iterations for ReAct extraction graph"
+        default=8, ge=0, description="Max tool iterations for ReAct extraction graph"
     )
     enable_cache: bool = Field(
         default=False,
@@ -799,11 +886,45 @@ class ExtractionExecutionConfig(BaseModel):
     )
     enable_sanity_checks: bool = Field(
         default=True,
-        description="Enable domain-independent decoding sanity checks and retry on structured output anomalies",
+        description=(
+            "Enable domain-independent decoding sanity checks and retry on structured output "
+            "anomalies"
+        ),
     )
     enable_record_dedup: bool = Field(
         default=True,
         description="Enable canonical record deduplication across structured output batches",
+    )
+    enable_source_tracking: bool = Field(
+        default=True,
+        description=(
+            "Request compact source_evidence anchor during structured output and run deterministic "
+            "grounding checks"
+        ),
+    )
+    source_tracking_policy: Literal["warn", "repair"] = Field(
+        default="warn",
+        description=(
+            "Policy when extracted records lack verifiable source grounding: 'warn' or 'repair'"
+        ),
+    )
+    manifest_first_batching: bool = Field(
+        default=False,
+        description=(
+            "Use EntityManifest -> Bounded Batch structured extraction mode for dense documents"
+        ),
+    )
+    manifest_batch_size: int = Field(
+        default=8,
+        ge=1,
+        description="Number of manifest entities per bounded batch in manifest_first_batching mode",
+    )
+    include_schema_descriptions: bool = Field(
+        default=True,
+        description=(
+            "Include compact schema field.description hints inside ExtractionGraph system prompts "
+            "(CPSE)"
+        ),
     )
     agent_thinking_level: Optional[Literal["minimal", "low", "medium", "high"]] = Field(
         default="low",
@@ -827,14 +948,16 @@ class ExtractionConfig(BaseModel):
         description="Pipeline execution and logging control",
     )
     api_client: StageApiClientConfig = Field(
-        default_factory=lambda: StageApiClientConfig(timeout=600, max_retries=5, rate_limit_delay=2.0),
+        default_factory=lambda: StageApiClientConfig(
+            timeout=600, max_retries=5, rate_limit_delay=2.0
+        ),
         description="API client and network transport parameters",
     )
     model: ConfigurableModelSpec = Field(
         default_factory=lambda: ConfigurableModelSpec(
             provider="gemini",
             model="gemini-3.8-flash",
-            temperature=0.0,
+            temperature=1.0,
             top_p=0.95,
         ),
         description="Model configuration for extraction",
@@ -846,13 +969,18 @@ class ExtractionConfig(BaseModel):
         if not isinstance(data, dict):
             return data
 
-        if "execution" not in data and ("enable_cache" in data or "use_cache" in data or "max_tool_iterations" in data or "save_llm_history" in data):
+        exec_field_names = set(ExtractionExecutionConfig.model_fields.keys()) | {"use_cache"}
+        if "execution" not in data and any(k in data for k in exec_field_names):
             res = dict(data)
-            res["execution"] = {
-                "enable_cache": data.get("enable_cache", data.get("use_cache", False)),
-                "max_tool_iterations": data.get("max_tool_iterations", 5),
-                "save_llm_history": data.get("save_llm_history", True),
-            }
+            exec_dict: Dict[str, Any] = {}
+            if "enable_cache" in data:
+                exec_dict["enable_cache"] = data["enable_cache"]
+            elif "use_cache" in data:
+                exec_dict["enable_cache"] = data["use_cache"]
+            for field_name in ExtractionExecutionConfig.model_fields:
+                if field_name != "enable_cache" and field_name in data:
+                    exec_dict[field_name] = data[field_name]
+            res["execution"] = exec_dict
             if "model" not in res:
                 res["model"] = {}
             if "api_client" not in res:
@@ -917,11 +1045,53 @@ class ExtractionConfig(BaseModel):
         self.execution.enable_record_dedup = value
 
     @property
+    def enable_source_tracking(self) -> bool:
+        return self.execution.enable_source_tracking
+
+    @enable_source_tracking.setter
+    def enable_source_tracking(self, value: bool) -> None:
+        self.execution.enable_source_tracking = value
+
+    @property
+    def source_tracking_policy(self) -> Literal["warn", "repair"]:
+        return self.execution.source_tracking_policy
+
+    @source_tracking_policy.setter
+    def source_tracking_policy(self, value: Literal["warn", "repair"]) -> None:
+        self.execution.source_tracking_policy = value
+
+    @property
+    def manifest_first_batching(self) -> bool:
+        return self.execution.manifest_first_batching
+
+    @manifest_first_batching.setter
+    def manifest_first_batching(self, value: bool) -> None:
+        self.execution.manifest_first_batching = value
+
+    @property
+    def manifest_batch_size(self) -> int:
+        return self.execution.manifest_batch_size
+
+    @manifest_batch_size.setter
+    def manifest_batch_size(self, value: int) -> None:
+        self.execution.manifest_batch_size = value
+
+    @property
+    def include_schema_descriptions(self) -> bool:
+        return self.execution.include_schema_descriptions
+
+    @include_schema_descriptions.setter
+    def include_schema_descriptions(self, value: bool) -> None:
+        self.execution.include_schema_descriptions = value
+
+    @property
     def agent_thinking_level(self) -> Optional[Literal["minimal", "low", "medium", "high"]]:
         return self.execution.agent_thinking_level
 
     @agent_thinking_level.setter
-    def agent_thinking_level(self, value: Optional[Literal["minimal", "low", "medium", "high"]]) -> None:
+    def agent_thinking_level(
+        self, value: Optional[Literal["minimal", "low", "medium", "high"]]
+    ) -> None:
         self.execution.agent_thinking_level = value
 
     @property
@@ -968,10 +1138,13 @@ class CircuitBreakerConfig(BaseModel):
 
 class SemanticOptimizationExecutionConfig(BaseModel):
     """Pipeline execution and control settings for Semantic Prompt Optimization."""
-    use_split: str = Field(default="train", description="Dataset split to use for semantic prompt optimization")
+
+    use_split: str = Field(
+        default="train", description="Dataset split to use for semantic prompt optimization"
+    )
     val_split: str = Field(default="val", description="Validation split to evaluate F1")
     f1_threshold: float = Field(
-        default=0.85, ge=0.0, le=1.0, description="F1 threshold for early stopping"
+        default=0.98, ge=0.0, le=1.0, description="F1 threshold for early stopping"
     )
     min_train_docs: int = Field(
         default=6,
@@ -984,11 +1157,15 @@ class SemanticOptimizationExecutionConfig(BaseModel):
         le=1.0,
         description="Minimum strict validation F1 required before early stopping",
     )
+    selection_metric: Literal["micro_f1", "macro_f1"] = Field(
+        default="micro_f1",
+        description="Validation F1 aggregation metric used for selection and Pareto rollback",
+    )
     initial_docs: int = Field(
         default=2, ge=1, description="Number of documents processed in the first iteration"
     )
     step_size: int = Field(
-        default=2, ge=1, description="Number of documents added per subsequent iteration"
+        default=4, ge=1, description="Number of documents added per subsequent iteration"
     )
     row_batch_size: int = Field(
         default=5, ge=1, description="Number of GT rows grouped per column analysis LLM call"
@@ -1004,9 +1181,31 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     harmonize_prompt: bool = Field(
         default=True, description="Whether to run a final LLM prompt harmonization step"
     )
+    compile_column_rules_to_schema_descriptions: bool = Field(
+        default=True,
+        description=(
+            "Compile per-column semantic rules into schema field.description (CPSE) instead of "
+            "duplicating verbose sections in generated_instruction.txt"
+        ),
+    )
+    max_field_description_chars: int = Field(
+        default=400,
+        ge=80,
+        description="Maximum character length for each compiled schema field.description",
+    )
+    hitl_mode: Literal["auto", "interactive"] = Field(
+        default="interactive",
+        description=(
+            "Conflict resolution mode: 'auto' (0 HITL benchmark, no GT/.md mutations) or "
+            "'interactive' (human terminal HITL)"
+        ),
+    )
     infer_schema_constraints: bool = Field(
         default=True,
-        description="Infer and persist refined schema constraints (choices, defaults, descriptions) during generalization",
+        description=(
+            "Infer and persist refined schema constraints (choices, defaults, descriptions) during "
+            "generalization"
+        ),
     )
     min_enum_doc_support: int = Field(
         default=4,
@@ -1025,19 +1224,26 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     )
     residual_enabled: bool = Field(
         default=True,
-        description="Enable Hybrid Anchor (iter 1) + Error-Driven Residual (iter >= 2) optimization mode",
+        description=(
+            "Enable Hybrid Anchor (iter 1) + Error-Driven Residual (iter >= 2) optimization mode"
+        ),
     )
     residual_fallback_threshold: float = Field(
         default=0.35,
         ge=0.0,
         le=1.0,
-        description="Fallback to full stratified analysis if doc F1 or Recall is below this threshold",
+        description=(
+            "Fallback to full stratified analysis if doc F1 or Recall is below this threshold"
+        ),
     )
     residual_skip_f1: float = Field(
         default=0.98,
         ge=0.0,
         le=1.0,
-        description="Zero-Delta Fast-Forward F1 threshold to skip reasoning analysis when discrepancies are absent/negligible",
+        description=(
+            "Zero-Delta Fast-Forward F1 threshold to skip reasoning analysis when discrepancies are"
+            " absent/negligible"
+        ),
     )
     residual_min_col_f1: float = Field(
         default=0.90,
@@ -1048,7 +1254,9 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     residual_max_examples_per_sig: int = Field(
         default=3,
         ge=1,
-        description="Max representative rows analyzed per column mismatch signature in residual mode",
+        description=(
+            "Max representative rows analyzed per column mismatch signature in residual mode"
+        ),
     )
     residual_max_fn_rows: int = Field(
         default=8,
@@ -1058,7 +1266,9 @@ class SemanticOptimizationExecutionConfig(BaseModel):
     residual_max_fp_rows: int = Field(
         default=10,
         ge=1,
-        description="Max representative false-positive rows passed to NegativeRowAnalysis in residual mode",
+        description=(
+            "Max representative false-positive rows passed to NegativeRowAnalysis in residual mode"
+        ),
     )
     max_tool_iterations: int = Field(
         default=5, ge=0, description="Max tool iterations for ReAct nodes"
@@ -1082,8 +1292,21 @@ class SemanticOptimizationExecutionConfig(BaseModel):
         description="Enable LLM response caching during semantic prompt optimization",
     )
     save_llm_history: bool = Field(
-        default=True, description="Whether to save the LLM history log for semantic prompt optimization calls"
+        default=True,
+        description="Whether to save the LLM history log for semantic prompt optimization calls",
     )
+
+    @model_validator(mode="after")
+    def _sync_hitl_mode_and_interactive(self) -> "SemanticOptimizationExecutionConfig":
+        fields_set: set[str] = getattr(self, "model_fields_set", set())
+        if "hitl_mode" in fields_set and "interactive" not in fields_set:
+            self.interactive = self.hitl_mode == "interactive"
+        elif "interactive" in fields_set and "hitl_mode" not in fields_set:
+            self.hitl_mode = "interactive" if self.interactive else "auto"
+        elif self.hitl_mode == "auto" or not self.interactive:
+            self.hitl_mode = "auto"
+            self.interactive = False
+        return self
 
 
 class SemanticOptimizationConfig(BaseModel):
@@ -1094,7 +1317,9 @@ class SemanticOptimizationConfig(BaseModel):
         description="Pipeline execution and control parameters",
     )
     api_client: StageApiClientConfig = Field(
-        default_factory=lambda: StageApiClientConfig(timeout=300, max_retries=5, rate_limit_delay=10.0),
+        default_factory=lambda: StageApiClientConfig(
+            timeout=300, max_retries=5, rate_limit_delay=10.0
+        ),
         description="API client and network transport parameters",
     )
     model: ConfigurableModelSpec = Field(
@@ -1108,7 +1333,10 @@ class SemanticOptimizationConfig(BaseModel):
     )
     tier_4a_model: Optional[ConfigurableModelSpec] = Field(
         default=None,
-        description="Optional Tier 4A worker model specification for per-row/per-doc analyses and visual prep",
+        description=(
+            "Optional Tier 4A worker model specification for per-row/per-doc analyses and visual "
+            "prep"
+        ),
     )
 
     @model_validator(mode="before")
@@ -1120,29 +1348,55 @@ class SemanticOptimizationConfig(BaseModel):
         if "execution" not in data and any(
             k in data for k in [
                 "use_split", "val_split", "f1_threshold", "min_train_docs", "strict_f1_threshold",
-                "initial_docs", "step_size", "row_batch_size", "column_batch_size",
-                "max_rows_per_doc", "harmonize_prompt", "infer_schema_constraints",
-                "min_enum_doc_support", "pareto_regression_threshold",
-                "enable_semantic_judge", "residual_enabled", "residual_fallback_threshold",
-                "residual_skip_f1", "residual_min_col_f1", "residual_max_examples_per_sig",
-                "residual_max_fn_rows", "residual_max_fp_rows", "max_tool_iterations",
-                "artifacts_dir", "resume", "interactive", "corrected_gt_file",
-                "save_llm_history", "enable_cache", "use_cache",
+                "selection_metric",
+                "initial_docs",
+                "step_size",
+                "row_batch_size",
+                "column_batch_size",
+                "max_rows_per_doc",
+                "harmonize_prompt",
+                "compile_column_rules_to_schema_descriptions",
+                "max_field_description_chars",
+                "infer_schema_constraints",
+                "min_enum_doc_support",
+                "pareto_regression_threshold",
+                "enable_semantic_judge",
+                "residual_enabled",
+                "residual_fallback_threshold",
+                "residual_skip_f1",
+                "residual_min_col_f1",
+                "residual_max_examples_per_sig",
+                "residual_max_fn_rows",
+                "residual_max_fp_rows",
+                "max_tool_iterations",
+                "artifacts_dir",
+                "resume",
+                "interactive",
+                "hitl_mode",
+                "corrected_gt_file",
+                "save_llm_history",
+                "enable_cache",
+                "use_cache",
             ]
         ):
             res = dict(data)
             res["execution"] = {
                 "use_split": data.get("use_split", "train"),
                 "val_split": data.get("val_split", "val"),
-                "f1_threshold": data.get("f1_threshold", 0.85),
+                "f1_threshold": data.get("f1_threshold", 0.98),
                 "min_train_docs": data.get("min_train_docs", 6),
                 "strict_f1_threshold": data.get("strict_f1_threshold", 0.90),
+                "selection_metric": data.get("selection_metric", "micro_f1"),
                 "initial_docs": data.get("initial_docs", 2),
-                "step_size": data.get("step_size", 2),
+                "step_size": data.get("step_size", 4),
                 "row_batch_size": data.get("row_batch_size", 5),
                 "column_batch_size": data.get("column_batch_size", 10),
                 "max_rows_per_doc": data.get("max_rows_per_doc", 20),
                 "harmonize_prompt": data.get("harmonize_prompt", True),
+                "compile_column_rules_to_schema_descriptions": data.get(
+                    "compile_column_rules_to_schema_descriptions", True
+                ),
+                "max_field_description_chars": data.get("max_field_description_chars", 400),
                 "infer_schema_constraints": data.get("infer_schema_constraints", True),
                 "min_enum_doc_support": data.get("min_enum_doc_support", 4),
                 "pareto_regression_threshold": data.get("pareto_regression_threshold", 0.01),
@@ -1155,9 +1409,17 @@ class SemanticOptimizationConfig(BaseModel):
                 "residual_max_fn_rows": data.get("residual_max_fn_rows", 8),
                 "residual_max_fp_rows": data.get("residual_max_fp_rows", 10),
                 "max_tool_iterations": data.get("max_tool_iterations", 5),
-                "artifacts_dir": data.get("artifacts_dir", Path("data/interim/semantic_optimization")),
+                "artifacts_dir": data.get(
+                    "artifacts_dir", Path("data/interim/semantic_optimization")
+                ),
                 "resume": data.get("resume", False),
-                "interactive": data.get("interactive", True),
+                "interactive": data.get(
+                    "interactive", data.get("hitl_mode", "interactive") == "interactive"
+                ),
+                "hitl_mode": data.get(
+                    "hitl_mode",
+                    "interactive" if data.get("interactive", True) else "auto",
+                ),
                 "corrected_gt_file": data.get("corrected_gt_file", None),
                 "enable_cache": data.get("enable_cache", data.get("use_cache", True)),
                 "save_llm_history": data.get("save_llm_history", True),
@@ -1190,6 +1452,10 @@ class SemanticOptimizationConfig(BaseModel):
         return self.execution.strict_f1_threshold
 
     @property
+    def selection_metric(self) -> Literal["micro_f1", "macro_f1"]:
+        return self.execution.selection_metric
+
+    @property
     def initial_docs(self) -> int:
         return self.execution.initial_docs
 
@@ -1212,6 +1478,18 @@ class SemanticOptimizationConfig(BaseModel):
     @property
     def harmonize_prompt(self) -> bool:
         return self.execution.harmonize_prompt
+
+    @property
+    def compile_column_rules_to_schema_descriptions(self) -> bool:
+        return self.execution.compile_column_rules_to_schema_descriptions
+
+    @property
+    def max_field_description_chars(self) -> int:
+        return self.execution.max_field_description_chars
+
+    @property
+    def hitl_mode(self) -> Literal["auto", "interactive"]:
+        return self.execution.hitl_mode
 
     @property
     def infer_schema_constraints(self) -> bool:
@@ -1299,15 +1577,28 @@ class SemanticOptimizationConfig(BaseModel):
         """Return validated LLMInstanceConfig for optional Tier 4A worker model."""
         if self.tier_4a_model is None:
             return None
-        import os
-
         from pydantic import SecretStr
+
+        from ae.core.config.llm_settings import GeminiInstanceConfig, resolve_env_api_key
 
         spec = self.tier_4a_model.model_copy(deep=True)
         if spec.provider == "api" and spec.api is not None and spec.api.api_key is None:
-            env_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
+            env_key = resolve_env_api_key(
+                spec.provider,
+                model=spec.model,
+                base_url=spec.api.base_url,
+            )
             if env_key:
                 spec.api.api_key = SecretStr(env_key)
+        elif spec.provider == "gemini":
+            if spec.gemini is None:
+                env_key = resolve_env_api_key(spec.provider, model=spec.model)
+                if env_key:
+                    spec.gemini = GeminiInstanceConfig(api_key=SecretStr(env_key))
+            elif spec.gemini.api_key is None:
+                env_key = resolve_env_api_key(spec.provider, model=spec.model)
+                if env_key:
+                    spec.gemini.api_key = SecretStr(env_key)
         return spec.to_instance_config(
             api_client=self.api_client,
             enable_cache=self.execution.enable_cache,

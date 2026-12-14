@@ -58,7 +58,9 @@ def create_signature(
         output_model = create_output_model(schema_config, record_model)
 
     compiled_docstring = instruction.strip()
-    prompt_hash = hashlib.md5(compiled_docstring.encode("utf-8")).hexdigest()[:8]
+    prompt_hash = hashlib.md5(
+        compiled_docstring.encode("utf-8"), usedforsecurity=False
+    ).hexdigest()[:8]
     signature_name = f"DynamicExtractionSignature_{prompt_hash}"
 
     class_attributes = {

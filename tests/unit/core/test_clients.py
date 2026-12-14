@@ -3,10 +3,13 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
 from pydantic import SecretStr
 
-from ae.core.config.optimization_settings import CircuitBreakerConfig, ExtractionConfig, SemanticOptimizationConfig
+from ae.core.config.optimization_settings import (
+    CircuitBreakerConfig,
+    ExtractionConfig,
+    SemanticOptimizationConfig,
+)
 from ae.extraction.client import ExtractionClient
 from ae.semantic_optimization.client import SemanticOptimizationClient
 
@@ -18,7 +21,9 @@ class TestExtractionClient:
             api_client={"timeout": 120, "max_retries": 3, "rate_limit_delay": 1.0},
             model={"provider": "gemini", "model": "gemini-3.8-flash", "temperature": 0.0},
         )
-        cb_cfg = CircuitBreakerConfig(failure_threshold=5, reset_timeout=30.0, half_open_max_calls=1)
+        cb_cfg = CircuitBreakerConfig(
+            failure_threshold=5, reset_timeout=30.0, half_open_max_calls=1
+        )
 
         client = ExtractionClient(config=ext_cfg, circuit_breaker_config=cb_cfg)
         assert client.model == "gemini-3.8-flash"
@@ -70,12 +75,16 @@ class TestExtractionClient:
 
     def test_save_history(self, tmp_path: Path):
         client = ExtractionClient(
-            config=ExtractionConfig(
-                model={"provider": "gemini", "model": "gemini-3.8-flash"}
-            )
+            config=ExtractionConfig(model={"provider": "gemini", "model": "gemini-3.8-flash"})
         )
         mock_lm = MagicMock()
-        mock_lm.history = [{"messages": [{"role": "user", "content": "hi"}], "outputs": ["hello"], "model": "gemini-3.8-flash"}]
+        mock_lm.history = [
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "outputs": ["hello"],
+                "model": "gemini-3.8-flash",
+            }
+        ]
         client._lm_provider = mock_lm
 
         saved_count = client.save_history(tmp_path, timestamp="test_ts")
@@ -99,6 +108,7 @@ class TestExtractionClient:
 
     def test_streaming_session_unifies_chat_model_and_lm_provider(self, tmp_path: Path):
         import json
+
         from langchain_core.language_models.chat_models import BaseChatModel
         from langchain_core.messages import AIMessage, HumanMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
@@ -111,7 +121,9 @@ class TestExtractionClient:
                 return "fake"
 
             def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="graph ok"))])
+                return ChatResult(
+                    generations=[ChatGeneration(message=AIMessage(content="graph ok"))]
+                )
 
         client = ExtractionClient(
             config=ExtractionConfig(
@@ -152,7 +164,12 @@ class TestExtractionClient:
 class TestSemanticOptimizationClient:
     def test_initialization_from_config(self):
         re_cfg = SemanticOptimizationConfig(
-            execution={"use_split": "train", "val_split": "val", "f1_threshold": 0.90, "enable_cache": True},
+            execution={
+                "use_split": "train",
+                "val_split": "val",
+                "f1_threshold": 0.90,
+                "enable_cache": True,
+            },
             api_client={"timeout": 240, "max_retries": 4, "rate_limit_delay": 5.0},
             model={
                 "provider": "api",
@@ -209,7 +226,13 @@ class TestSemanticOptimizationClient:
             )
         )
         mock_lm = MagicMock()
-        mock_lm.history = [{"messages": [{"role": "user", "content": "hi"}], "outputs": ["hello"], "model": "test-re-model"}]
+        mock_lm.history = [
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "outputs": ["hello"],
+                "model": "test-re-model",
+            }
+        ]
         client._lm_provider = mock_lm
 
         saved_count = client.save_history(tmp_path, timestamp="test_ts")
@@ -222,8 +245,12 @@ class TestSemanticOptimizationClient:
     def test_unified_history_combines_chat_model_and_lm_provider(
         self, mock_create_chat_model, mock_create_lm, tmp_path: Path
     ):
-        """SemanticOptimizationClient records both ChatModel callbacks and LMProvider entries into re_{ts}.json."""
+        (
+            "SemanticOptimizationClient records both ChatModel callbacks and LMProvider entries "
+            "into re_{ts}.json."
+        )
         import json
+
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, LLMResult
 
@@ -259,7 +286,13 @@ class TestSemanticOptimizationClient:
         mock_create_lm.return_value = mock_lm
         client.get_lm_provider()
         hook = mock_lm.set_history_hook.call_args[0][0]
-        hook({"messages": [{"role": "user", "content": "dspy"}], "outputs": ["ok"], "model": "test-re-model"})
+        hook(
+            {
+                "messages": [{"role": "user", "content": "dspy"}],
+                "outputs": ["ok"],
+                "model": "test-re-model",
+            }
+        )
 
         saved_count = client.save_history(tmp_path, timestamp="unified_ts")
         assert saved_count == 2

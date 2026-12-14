@@ -141,23 +141,25 @@ circuit_breaker:
     def test_settings_version_upgrades(self, tmp_path: Path):
         """Test that missing or older version is automatically upgraded to 1."""
         from ae.core.config.loader import load_settings
-        
+
         # 1. Missing version
         dir1 = tmp_path / "missing_version"
         dir1.mkdir()
         (dir1 / "core.yaml").write_text("project:\n  log_level: INFO\n")
-        
+
         from ae.core.config.loader import logger as loader_logger
         with patch.object(loader_logger, "warning") as mock_warning:
             res = load_settings(config_path=dir1, load_env_file=False)
             assert res["version"] == 1
-            mock_warning.assert_any_call("Configuration version is missing. Automatically upgrading to version 1 schema.")
+            mock_warning.assert_any_call(
+                "Configuration version is missing. Automatically upgrading to version 1 schema."
+            )
 
         # 2. Older version (0)
         dir2 = tmp_path / "older_version"
         dir2.mkdir()
         (dir2 / "core.yaml").write_text("version: 0\nproject:\n  log_level: INFO\n")
-        
+
         with patch.object(loader_logger, "info") as mock_info:
             res = load_settings(config_path=dir2, load_env_file=False)
             assert res["version"] == 1
@@ -166,12 +168,14 @@ circuit_breaker:
     def test_settings_newer_version_error(self, tmp_path: Path):
         """Test that a newer schema version raises a ValueError."""
         from ae.core.config.loader import load_settings
-        
+
         dir3 = tmp_path / "newer_version"
         dir3.mkdir()
         (dir3 / "core.yaml").write_text("version: 2\nproject:\n  log_level: INFO\n")
-        
-        with pytest.raises(ValueError, match="Configuration version 2 is newer than supported version 1"):
+
+        with pytest.raises(
+            ValueError, match="Configuration version 2 is newer than supported version 1"
+        ):
             load_settings(config_path=dir3, load_env_file=False)
 
 
@@ -195,7 +199,8 @@ circuit_breaker:
         api_cfg = ApiConfig(max_tokens=256, response_format={"type": "json_object"})
         assert api_cfg.response_format == {"type": "json_object"}
 
-        # 2. SemanticOptimizationConfig legacy migration accepts min_enum_doc_support & pareto_regression_threshold
+        # 2. SemanticOptimizationConfig legacy migration accepts min_enum_doc_support &
+        # pareto_regression_threshold
         re_cfg = SemanticOptimizationConfig.model_validate(
             {
                 "min_enum_doc_support": 3,
@@ -463,4 +468,126 @@ circuit_breaker:
 
         s.apply_dataset(dataset_root=ds_plain)
         assert s.ingestion.visual_domain_profile is None
+
+    def test_apply_api_keys_openrouter_default_api_null_and_tier4a(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        (
+            "BUG-016: _apply_api_keys prioritizes OpenRouter when base_url omitted, handles api: "
+            "null, and resolves tier_4a_model keys."
+        )
+        from ae.core.config.llm_settings import ApiConfig, ConfigurableModelSpec
+        from ae.core.config.loader import _apply_api_keys
+        from ae.core.config.optimization_settings import SemanticOptimizationConfig
+
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-111")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-222")
+        monkeypatch.setenv("GEMINI_API_KEY", "sk-gem-333")
+
+        cfg_data = {
+            "syntactic_optimization": {
+                "llm": {
+                    "student": {
+                        "provider": "api",
+                        "model": "google/gemma-4-31b-it",
+                        "api": {"max_tokens": 256},
+                    },
+                    "teacher": {
+                        "provider": "api",
+                        "model": "qwen/qwen3.5-397b-a17b",
+                        "api": None,
+                    },
+                    "semantic_judge": {
+                        "provider": "api",
+                        "model": "gpt-4o",
+                        "api": {"max_tokens": 256, "base_url": "https://api.openai.com/v1"},
+                    },
+                }
+            }
+        }
+        _apply_api_keys(cfg_data)
+        assert cfg_data["syntactic_optimization"]["llm"]["student"]["api"]["api_key"] == "sk-or-222"
+        assert cfg_data["syntactic_optimization"]["llm"]["teacher"]["api"]["api_key"] == "sk-or-222"
+        assert (
+            cfg_data["syntactic_optimization"]["llm"]["semantic_judge"]["api"]["api_key"]
+            == "sk-openai-111"
+        )
+
+        sem_gem = SemanticOptimizationConfig(
+            tier_4a_model=ConfigurableModelSpec(provider="gemini", model="gemini-3.8-flash")
+        )
+        gem_inst = sem_gem.get_tier_4a_llm_config()
+        assert gem_inst is not None and gem_inst.gemini is not None
+        assert gem_inst.gemini.api_key.get_secret_value() == "sk-gem-333"
+
+        sem_oai = SemanticOptimizationConfig(
+            tier_4a_model=ConfigurableModelSpec(
+                provider="api",
+                model="gpt-4o-mini",
+                api=ApiConfig(max_tokens=512, base_url="https://api.openai.com/v1"),
+            )
+        )
+        oai_inst = sem_oai.get_tier_4a_llm_config()
+        assert oai_inst is not None and oai_inst.api is not None
+        assert oai_inst.api.api_key.get_secret_value() == "sk-openai-111"
+
+    def test_bug053_paths_isolation_migration_and_semantic_judge_union(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (
+            "BUG-053: core.yaml paths, _resolve_paths scope, apply_dataset fallback, "
+            "ExtractionConfig migration, semantic_judge Union."
+        )
+        import yaml
+
+        from ae.core.config.loader import _resolve_paths
+        from ae.core.config.optimization_settings import ExtractionConfig
+
+        ext_cwd = tmp_path / "other_cwd"
+        ext_cwd.mkdir()
+        monkeypatch.chdir(ext_cwd)
+        s = Settings.load(load_env_file=False)
+        assert s.paths.generated_schema_file.is_absolute()
+        assert s.paths.chart_prompt_file.is_absolute()
+        assert s.paths.config_dir.is_absolute()
+
+        res = _resolve_paths(
+            {
+                "paths": {"pdf_dir": "data/pdf", "dataset": "ds1"},
+                "semantic_optimization": {"model": {"model": "x-ai/grok-4"}},
+                "extra": {"unit": "mg/mL"},
+            },
+            tmp_path,
+        )
+        assert res["paths"]["pdf_dir"] == str(tmp_path / "data/pdf")
+        assert res["semantic_optimization"]["model"]["model"] == "x-ai/grok-4"
+        assert res["extra"]["unit"] == "mg/mL"
+
+        cfg = ExtractionConfig.model_validate(
+            {"enable_cache": True, "enable_source_tracking": True, "manifest_first_batching": True}
+        )
+        assert cfg.enable_source_tracking is True
+        assert cfg.manifest_first_batching is True
+
+        repo_root = Path(__file__).resolve().parents[3]
+        custom_dir = tmp_path / "custom_cfg"
+        custom_dir.mkdir()
+        for fn in (
+            "core.yaml",
+            "ingestion.yaml",
+            "extraction.yaml",
+            "syntactic_optimization.yaml",
+            "semantic_optimization.yaml",
+        ):
+            (custom_dir / fn).write_text((repo_root / "config" / fn).read_text(encoding="utf-8"))
+        core_d = yaml.safe_load((custom_dir / "core.yaml").read_text(encoding="utf-8"))
+        core_d["semantic_judge"] = {"provider": "gemini", "model": "gemini-3.8-flash"}
+        (custom_dir / "core.yaml").write_text(yaml.safe_dump(core_d), encoding="utf-8")
+        s2 = Settings.load(config_path=custom_dir, load_env_file=False, dataset="ds1")
+        assert s2.paths.ingestion_dir == repo_root / "data" / "interim" / "ds1" / "ingestion"
+        j = s2.get_semantic_judge_llm_config()
+        assert j is not None and j.timeout == 120 and j.rate_limit_delay == pytest.approx(1.0)
+
 

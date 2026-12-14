@@ -18,12 +18,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from ae.core.config.llm_settings import (
     KNOWN_OPENROUTER_PROVIDERS,
     ApiConfig,
+    ConfigurableModelSpec,
     LLMConfig,
     LLMInstanceConfig,
     OllamaConfig,
     OllamaStudentConfig,
     OllamaTeacherConfig,
     OpenRouterServiceProviderPreferences,
+    StageApiClientConfig,
 )
 from ae.core.config.loader import load_settings
 from ae.core.config.optimization_settings import (
@@ -70,12 +72,15 @@ class Settings(BaseSettings):
     project: ProjectConfig
     paths: PathsConfig
     llm: Optional[LLMConfig] = None
+    semantic_judge: Optional[Union[ConfigurableModelSpec, LLMInstanceConfig]] = None
     ingestion: IngestionConfig
     syntactic_optimization: SyntacticOptimizationConfig
     extraction: ExtractionConfig
     cache: CacheConfig
     circuit_breaker: CircuitBreakerConfig
-    semantic_optimization: SemanticOptimizationConfig = Field(default_factory=SemanticOptimizationConfig)
+    semantic_optimization: SemanticOptimizationConfig = Field(
+        default_factory=SemanticOptimizationConfig
+    )
     config_path: Optional[Path] = Field(
         default=None,
         exclude=True,
@@ -123,11 +128,46 @@ class Settings(BaseSettings):
             self.ingestion.visual_domain_profile = None
             self._profile_from_schema = False
 
+    def _resolve_relative_paths(self) -> None:
+        """Resolve any remaining relative PathsConfig fields when a project root is known."""
+        if self.paths is None:
+            return
+        project_root = self.paths._infer_project_root()
+        if project_root is None and self.config_path is not None:
+            if self.config_path.name == "config" or (self.config_path.parent / "data").is_dir():
+                project_root = self.config_path.parent
+        if project_root is None:
+            return
+        path_fields = (
+            "pdf_dir",
+            "ingestion_dir",
+            "ground_truth_file",
+            "splits_file",
+            "agents_dir",
+            "extracted_dir",
+            "config_dir",
+            "schema_file",
+            "baseline_prompt_file",
+            "generated_prompt_file",
+            "generated_schema_file",
+            "chart_prompt_file",
+            "dataset_root",
+        )
+        updates: dict[str, Path] = {}
+        for fname in path_fields:
+            val = getattr(self.paths, fname, None)
+            if isinstance(val, Path) and not val.is_absolute():
+                updates[fname] = project_root / val
+        if updates:
+            self.paths = self.paths.model_copy(update=updates)
+
     @model_validator(mode="after")
     def sync_settings(self) -> "Settings":
         """Sync cross-config settings and legacy fallbacks."""
         if self.semantic_optimization is None:
             self.semantic_optimization = SemanticOptimizationConfig()
+
+        self._resolve_relative_paths()
 
         if self.paths and (self.paths.dataset is not None or self.paths.dataset_root is not None):
             self.apply_dataset()
@@ -141,13 +181,82 @@ class Settings(BaseSettings):
             self._sync_visual_domain_profile_from_schema()
 
         # Sync llm between root and syntactic_optimization.llm for backward compatibility
-        if self.syntactic_optimization and getattr(self.syntactic_optimization, "llm", None) is not None:
+        if (
+            self.syntactic_optimization
+            and getattr(self.syntactic_optimization, "llm", None) is not None
+        ):
             if self.llm is None:
                 self.llm = self.syntactic_optimization.llm
         elif self.llm is not None and self.syntactic_optimization:
             self.syntactic_optimization.llm = self.llm
 
+        # Sync independent top-level semantic_judge into llm.semantic_judge when available
+        if self.semantic_judge is not None and self.llm is not None:
+            try:
+                resolved_judge = self.get_semantic_judge_llm_config()
+                if resolved_judge is not None:
+                    self.llm.semantic_judge = resolved_judge
+            except Exception as exc:
+                logger.debug(f"Deferred semantic_judge sync (missing key/config): {exc}")
+
         return self
+
+    def get_semantic_judge_llm_config(self) -> Optional[LLMInstanceConfig]:
+        """Resolve independent semantic_judge LLMInstanceConfig if configured."""
+        spec = self.semantic_judge
+        if spec is None:
+            llm_cfg = getattr(self, "llm", None) or getattr(
+                getattr(self, "syntactic_optimization", None), "llm", None
+            )
+            return getattr(llm_cfg, "semantic_judge", None)
+        if isinstance(spec, LLMInstanceConfig):
+            return spec
+        if hasattr(spec, "to_instance_config"):
+            from ae.core.config.llm_settings import GeminiInstanceConfig, resolve_env_api_key
+
+            resolved_spec = spec.model_copy(deep=True)
+            if (
+                resolved_spec.provider == "api"
+                and resolved_spec.api is not None
+                and resolved_spec.api.api_key is None
+            ):
+                env_key = resolve_env_api_key(
+                    resolved_spec.provider,
+                    model=resolved_spec.model,
+                    base_url=resolved_spec.api.base_url,
+                    fallback_openrouter_key=(
+                        self.openrouter_api_key.get_secret_value()
+                        if self.openrouter_api_key is not None
+                        else None
+                    ),
+                    fallback_gemini_key=(
+                        self.gemini_api_key.get_secret_value()
+                        if self.gemini_api_key is not None
+                        else None
+                    ),
+                )
+                if env_key:
+                    resolved_spec.api.api_key = SecretStr(env_key)
+            elif resolved_spec.provider == "gemini":
+                if resolved_spec.gemini is None:
+                    resolved_spec.gemini = GeminiInstanceConfig()
+                if resolved_spec.gemini.api_key is None:
+                    env_key = resolve_env_api_key(
+                        resolved_spec.provider,
+                        model=resolved_spec.model,
+                        fallback_gemini_key=(
+                            self.gemini_api_key.get_secret_value()
+                            if self.gemini_api_key is not None
+                            else None
+                        ),
+                    )
+                    if env_key:
+                        resolved_spec.gemini.api_key = SecretStr(env_key)
+            return resolved_spec.to_instance_config(
+                api_client=StageApiClientConfig(timeout=120, max_retries=5, rate_limit_delay=1.0),
+                enable_cache=False,
+            )
+        return None
 
     def apply_dataset(
         self,
@@ -163,8 +272,12 @@ class Settings(BaseSettings):
         if self.config_path is not None:
             if self.config_path.name == "config" or (self.config_path.parent / "data").is_dir():
                 base_dir = self.config_path.parent
-        elif base_paths.ingestion_dir.is_absolute() or base_paths.schema_file.is_absolute():
-            base_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
+        if base_dir is None:
+            inferred = base_paths._infer_project_root()
+            if inferred is not None:
+                base_dir = inferred
+            elif base_paths.ingestion_dir.is_absolute() or base_paths.schema_file.is_absolute():
+                base_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
 
         if dataset is None and dataset_root is None:
             resolved = base_paths.resolve_dataset(

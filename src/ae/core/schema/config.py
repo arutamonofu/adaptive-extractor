@@ -1030,7 +1030,8 @@ class SchemaConfig:
                 )
             elif spec.default is not None and spec.default not in spec.choices:
                 errors.append(
-                    f"Field '{field_name}': default {spec.default!r} must be one of choices {spec.choices}"
+                    f"Field '{field_name}': default {spec.default!r} must be one of choices "
+                    f"{spec.choices}"
                 )
 
         # Validate numeric constraints
@@ -1108,15 +1109,18 @@ class SchemaConfig:
 
 @dataclass
 class ExtractionBundle:
-    """Class-container representing a fully loaded schema setup with its models, signature, and converter.
-
-    Attributes:
-        config: The core SchemaConfig instance.
-        signature: Generated DSPy signature class.
-        record_model: Generated Pydantic model for individual records.
-        output_model: Generated Pydantic output model.
-        row_converter: Generated converter function (Callable).
-    """
+    (
+        "Class-container representing a fully loaded schema setup with its models, signature, and "
+        "converter.\n"
+        "\n"
+        "    Attributes:\n"
+        "        config: The core SchemaConfig instance.\n"
+        "        signature: Generated DSPy signature class.\n"
+        "        record_model: Generated Pydantic model for individual records.\n"
+        "        output_model: Generated Pydantic output model.\n"
+        "        row_converter: Generated converter function (Callable).\n"
+        "    "
+    )
 
     config: SchemaConfig
     signature: Type

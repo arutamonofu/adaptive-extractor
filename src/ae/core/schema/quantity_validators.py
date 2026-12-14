@@ -68,7 +68,10 @@ _LABELED_REL_PREFIX_RE = re.compile(
     r"^\s*[A-Za-z][A-Za-z0-9_.\- ]{0,24}?\s*(>=|<=|≥|≤|>|<|=|~|≈)\s*(.+)$"
 )
 _STD_SPLIT_RE = re.compile(r"^(.+?)\s*(?:±|\+/-|\+-)\s*(.+)$")
-_NUM_TOKEN = r"[+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?"
+# Regex pattern for numeric tokens, not a credential
+_NUM_TOKEN = (
+    r"[+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?"  # noqa: S105
+)
 _THOUSANDS_COMMA_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:[eE][+-]?\d+)?$")
 _US_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _EU_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?(?:[eE][+-]?\d+)?$")
@@ -89,6 +92,12 @@ _FORBIDDEN_AST_NODES = (
     ast.DictComp,
     ast.GeneratorExp,
     ast.NamedExpr,
+    ast.LShift,
+    ast.RShift,
+    ast.BitAnd,
+    ast.BitOr,
+    ast.BitXor,
+    ast.Invert,
 )
 
 _SAFE_COMPUTE_MAX_EXPR_LEN = 512
@@ -243,7 +252,8 @@ def compare_unit_values(
 
     ureg = _get_unit_registry()
     try:
-        # Probe both 0 and 1 so offset units (°C, degC, K, degF) do not trigger OffsetUnitCalculusError.
+        # Probe both 0 and 1 so offset units (°C, degC, K, degF) do not trigger
+        # OffsetUnitCalculusError.
         val_0 = float(ureg.Quantity(0.0, u_a).to(u_b).magnitude)
         val_1 = float(ureg.Quantity(1.0, u_a).to(u_b).magnitude)
     except Exception:
@@ -585,10 +595,18 @@ def _safe_pow(base: Any, exp: Any) -> Any:
         if isinstance(base, int) and not isinstance(base, bool):
             if base.bit_length() > _SAFE_COMPUTE_MAX_POW_BITS:
                 raise ValueError("base integer exceeds safe bit-length limit")
-            if abs(base) > 1 and exp_f > 0 and base.bit_length() * exp_f > _SAFE_COMPUTE_MAX_POW_BITS:
+            if (
+                abs(base) > 1
+                and exp_f > 0
+                and base.bit_length() * exp_f > _SAFE_COMPUTE_MAX_POW_BITS
+            ):
                 raise ValueError("exponentiation result exceeds safe bit-length limit")
     res = base**exp
-    if isinstance(res, int) and not isinstance(res, bool) and res.bit_length() > _SAFE_COMPUTE_MAX_POW_BITS:
+    if (
+        isinstance(res, int)
+        and not isinstance(res, bool)
+        and res.bit_length() > _SAFE_COMPUTE_MAX_POW_BITS
+    ):
         raise ValueError("exponentiation result exceeds safe bit-length limit")
     return res
 
@@ -654,6 +672,15 @@ def evaluate_compute_expression(expression: str, variables: Dict[str, Any]) -> A
         ) from exc
 
     operators = simpleeval.DEFAULT_OPERATORS.copy()
+    for bitwise_op in (
+        ast.LShift,
+        ast.RShift,
+        ast.BitAnd,
+        ast.BitOr,
+        ast.BitXor,
+        ast.Invert,
+    ):
+        operators.pop(bitwise_op, None)
     operators[ast.Pow] = _safe_pow
     for cmp_node in (ast.Lt, ast.LtE, ast.Gt, ast.GtE):
         operators[cmp_node] = _no_str_order(operators[cmp_node])
@@ -709,7 +736,10 @@ def _extract_referenced_names(expression: str) -> set[str]:
 
 
 def _extract_numeric_context_names(expression: str) -> set[str]:
-    """Return identifier names used in numeric/ordering operations (where strings trigger TypeError)."""
+    (
+        "Return identifier names used in numeric/ordering operations (where strings trigger "
+        "TypeError)."
+    )
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError:
@@ -742,7 +772,10 @@ def _extract_numeric_context_names(expression: str) -> set[str]:
 
 
 def _has_non_scalar_referenced_variable(expression: str, variables: Dict[str, Any]) -> bool:
-    """Return True if TypeError is caused by None/empty/valid non-scalar quantities (not garbage strings)."""
+    (
+        "Return True if TypeError is caused by None/empty/valid non-scalar quantities (not garbage "
+        "strings)."
+    )
     referenced = _extract_referenced_names(expression)
     numeric_ctx_names = _extract_numeric_context_names(expression)
     has_skippable = False
@@ -772,31 +805,61 @@ def _has_non_scalar_referenced_variable(expression: str, variables: Dict[str, An
     return has_skippable
 
 
-def _evaluate_with_non_scalar_skip(expression: str, variables: Dict[str, Any]) -> bool:
-    """Evaluate expression, skipping TypeError from None/non-scalar quantities without swallowing False conjuncts."""
+def _evaluate_with_non_scalar_skip(
+    expression: str,
+    variables: Dict[str, Any],
+    *,
+    on_non_scalar_skip: bool = True,
+) -> bool:
+    (
+        "Evaluate expression, skipping TypeError from None/"
+        "non-scalar quantities without swallowing False conjuncts."
+    )
     try:
         return bool(evaluate_compute_expression(expression, variables))
     except TypeError as exc:
         try:
             tree = ast.parse(expression, mode="eval")
         except SyntaxError:
-            raise exc
+            raise exc from None
         if isinstance(tree.body, ast.BoolOp) and isinstance(tree.body.op, ast.And):
             any_false = False
             first_unskippable: Optional[TypeError] = None
             for sub_node in tree.body.values:
                 sub_expr = ast.unparse(sub_node)
                 try:
-                    if not _evaluate_with_non_scalar_skip(sub_expr, variables):
+                    if not _evaluate_with_non_scalar_skip(
+                        sub_expr,
+                        variables,
+                        on_non_scalar_skip=on_non_scalar_skip,
+                    ):
                         any_false = True
                 except TypeError as sub_exc:
                     if first_unskippable is None:
                         first_unskippable = sub_exc
             if first_unskippable is not None:
-                raise first_unskippable
+                raise first_unskippable from exc
             return not any_false
+        if isinstance(tree.body, ast.BoolOp) and isinstance(tree.body.op, ast.Or):
+            any_true = False
+            first_unskippable = None
+            for sub_node in tree.body.values:
+                sub_expr = ast.unparse(sub_node)
+                try:
+                    if _evaluate_with_non_scalar_skip(
+                        sub_expr,
+                        variables,
+                        on_non_scalar_skip=on_non_scalar_skip,
+                    ):
+                        any_true = True
+                except TypeError as sub_exc:
+                    if first_unskippable is None:
+                        first_unskippable = sub_exc
+            if first_unskippable is not None:
+                raise first_unskippable from exc
+            return any_true
         if _has_non_scalar_referenced_variable(expression, variables):
-            return True
+            return on_non_scalar_skip
         raise
 
 
@@ -827,7 +890,9 @@ def validate_compute_expression(
 
     try:
         if when:
-            should_run = _evaluate_with_non_scalar_skip(str(when), variables)
+            should_run = _evaluate_with_non_scalar_skip(
+                str(when), variables, on_non_scalar_skip=False
+            )
             if not should_run:
                 return FieldValidationResult(valid=True, value=value)
         outcome = _evaluate_with_non_scalar_skip(str(target_expr), variables)

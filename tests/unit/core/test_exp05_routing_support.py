@@ -183,9 +183,14 @@ def test_run_context_tier_4a_context_switching(tmp_path):
 
 
 def test_exp05_config_settings_and_yaml_alignment():
-    """Verify render_page_max_size, enable_record_dedup, tier_4a_model, temperature=0.3, and no fp8 in priority_order."""
+    (
+        "Verify render_page_max_size, enable_record_dedup, tier_4a_model, temperature=0.3, and no "
+        "fp8 in priority_order."
+    )
     from pathlib import Path
+
     import yaml
+
     from ae.core.config.optimization_settings import (
         ExtractionConfig,
         GeminiParserConfig,

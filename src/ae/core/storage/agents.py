@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, field_validator
 
 from ae.core.exceptions import AgentNotFoundError, InvalidAgentError, RepositoryError
+from ae.core.utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +70,11 @@ def _generate_filename(
     if timestamp is None:
         timestamp = datetime.now()
     if isinstance(timestamp, datetime):
-        # Format: YYYYMMDD_HHMMSS
-        timestamp_str = timestamp.strftime("%Y%m%d_%H%M%S")
+        # Format: YYYYMMDD_HHMMSS_ffffff (microsecond precision avoids 1-second collisions)
+        timestamp_str = timestamp.strftime("%Y%m%d_%H%M%S_%f")
     else:
         # If it's a string, make it filename-safe
-        timestamp_str = timestamp.replace(":", "").replace("-", "").replace(".", "_")[:15]
+        timestamp_str = timestamp.replace(":", "").replace("-", "").replace(".", "_")[:22]
 
     return f"agent_{timestamp_str}.json"
 
@@ -149,16 +150,27 @@ def save_agent(
             metadata = AgentMetadata(**metadata)
 
         if filename is None:
-            filename = _generate_filename(metadata.created_at)
-
-        agent_path = agents_dir / filename
+            base_filename = _generate_filename(metadata.created_at)
+            candidate_path = agents_dir / base_filename
+            suffix_idx = 1
+            while candidate_path.exists() or candidate_path.with_suffix(".meta.json").exists():
+                stem = Path(base_filename).stem
+                candidate_path = agents_dir / f"{stem}_{suffix_idx}.json"
+                suffix_idx += 1
+            agent_path = candidate_path
+        else:
+            agent_path = agents_dir / filename
         metadata_path = agent_path.with_suffix(".meta.json")
 
-        with open(agent_path, "w", encoding="utf-8") as f:
-            json.dump(agent, f, indent=2, ensure_ascii=False)
+        # Serialize both payloads before writing either file so a serialization failure
+        # never leaves an agent without .meta.json or truncates existing files.
+        agent_payload = json.dumps(agent, indent=2, ensure_ascii=False)
+        metadata_payload = json.dumps(
+            metadata.model_dump(mode="json"), indent=2, ensure_ascii=False
+        )
 
-        with open(metadata_path, "w", encoding="utf-8") as f:
-            json.dump(metadata.model_dump(mode="json"), f, indent=2, ensure_ascii=False)
+        atomic_write_text(agent_path, agent_payload)
+        atomic_write_text(metadata_path, metadata_payload)
 
         logger.info(f"Saved agent to {agent_path}")
         logger.debug(f"Saved metadata to {metadata_path}")
@@ -218,6 +230,19 @@ def load_agent(
         ) from e
 
 
+_SERVICE_AGENT_JSON_NAMES = frozenset({"run_summary.json", "_run_summary.json", "checkpoint.json"})
+
+
+def _is_agent_json_file(path: Path) -> bool:
+    """Return True when path is an agent JSON artifact rather than metadata or service state."""
+    name = path.name
+    return (
+        not name.endswith(".meta.json")
+        and not name.endswith("_checkpoint.json")
+        and name not in _SERVICE_AGENT_JSON_NAMES
+    )
+
+
 def list_agents(
     agents_dir: Path,
     sort_by: str = "created_at",
@@ -232,22 +257,10 @@ def list_agents(
         List of agent file paths.
     """
     agents_dir = Path(agents_dir)
-    pattern = "agent_*.json"
-    agents = [
-        p for p in agents_dir.glob(pattern)
-        if not p.name.endswith(".meta.json")
-    ]
-
-    # Fallback to listing any JSON files (excluding meta) if no agent_*.json matches,
-    # in case someone lists older structured files during transition.
-    if not agents:
-        agents = [
-            p for p in agents_dir.glob("*.json")
-            if not p.name.endswith(".meta.json")
-        ]
+    agents = [p for p in agents_dir.glob("*.json") if _is_agent_json_file(p)]
 
     if sort_by == "created_at":
-        agents.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        agents.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     elif sort_by == "name":
         agents.sort()
 
@@ -310,7 +323,9 @@ def get_agent_info(
 
     return {
         "path": str(agent_path),
-        "created_at": metadata.created_at.isoformat() if isinstance(metadata.created_at, datetime) else metadata.created_at,
+        "created_at": metadata.created_at.isoformat()
+        if isinstance(metadata.created_at, datetime)
+        else metadata.created_at,
         "model_version": metadata.model_version,
         "metrics": metadata.metrics,
         "description": metadata.description,
@@ -318,10 +333,13 @@ def get_agent_info(
 
 
 class AgentRepository:
-    """Repository pattern wrapper for managing trained agents with metadata.
-
-    Delegates repository actions directly to core functional APIs to maintain backward compatibility.
-    """
+    (
+        "Repository pattern wrapper for managing trained agents with metadata.\n"
+        "\n"
+        "    Delegates repository actions directly to core functional APIs to maintain backward "
+        "compatibility.\n"
+        "    "
+    )
 
     def __init__(self, agents_dir: Path):
         """Initialize the agent repository."""

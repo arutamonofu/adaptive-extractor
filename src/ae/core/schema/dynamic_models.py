@@ -343,9 +343,13 @@ def create_record_model(
 
     # Create the dynamic model with fields
     model = create_model("Record", __base__=base_class, **fields)  # type: ignore[arg-type]
-    model.__ae_compute_validators__ = tuple(
-        normalize_validator_spec(v)
-        for v in (getattr(schema_config, "compute_validators", None) or ())
+    setattr(
+        model,
+        "__ae_compute_validators__",
+        tuple(
+            normalize_validator_spec(v)
+            for v in (getattr(schema_config, "compute_validators", None) or ())
+        ),
     )
 
     logger.info(f"Created record model with {len(fields)} fields")
@@ -400,22 +404,36 @@ def create_output_model(
             return data
 
     model = create_model("ExtractionOutput", __base__=BaseOutput, **fields)
-    model.__ae_extraction_tools__ = tuple(
-        normalize_tool_spec(t) for t in (getattr(schema_config, "tools", None) or ())
+    setattr(
+        model,
+        "__ae_extraction_tools__",
+        tuple(
+            normalize_tool_spec(t) for t in (getattr(schema_config, "tools", None) or ())
+        ),
     )
-    model.__ae_compute_validators__ = tuple(
-        normalize_validator_spec(v)
-        for v in (getattr(schema_config, "compute_validators", None) or ())
+    setattr(
+        model,
+        "__ae_compute_validators__",
+        tuple(
+            normalize_validator_spec(v)
+            for v in (getattr(schema_config, "compute_validators", None) or ())
+        ),
     )
     raw_dedup_fields = getattr(schema_config, "dedup_key_fields", None)
-    model.__ae_dedup_key_fields__ = (
-        tuple(str(f) for f in raw_dedup_fields) if raw_dedup_fields else ()
+    setattr(
+        model,
+        "__ae_dedup_key_fields__",
+        tuple(str(f) for f in raw_dedup_fields) if raw_dedup_fields else (),
     )
     raw_unit_pairs = getattr(schema_config, "unit_pairs", None)
-    model.__ae_unit_pairs__ = (
-        tuple((str(p[0]), str(p[1])) for p in raw_unit_pairs if len(p) == 2)
-        if raw_unit_pairs
-        else ()
+    setattr(
+        model,
+        "__ae_unit_pairs__",
+        (
+            tuple((str(p[0]), str(p[1])) for p in raw_unit_pairs if len(p) == 2)
+            if raw_unit_pairs
+            else ()
+        ),
     )
 
     logger.info("Created output model 'ExtractionOutput'")
@@ -444,11 +462,16 @@ def _convert_scalar_value(value: Any, target_type: Any, spec: FieldSpec) -> Any:
             )
         if isinstance(value, bool):
             raise ValueError("boolean cannot be converted to float")
-        return float(value)
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"non-finite float: {value!r}")
+        return fval
     if target_type is int:
         if isinstance(value, bool):
             raise ValueError("boolean cannot be converted to int")
-        if isinstance(value, float) and value.is_integer():
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise ValueError(f"cannot convert non-integer float {value!r} to int")
             return int(value)
         return int(value)
     if target_type is bool:
@@ -822,7 +845,10 @@ def create_all_models(
 
 
 def _resolve_record_model(output_model: Type[BaseModel]) -> Type[BaseModel]:
-    """Return the underlying record BaseModel from a collection output model, or output_model itself."""
+    (
+        "Return the underlying record BaseModel from a collection output model, or output_model "
+        "itself."
+    )
     if hasattr(output_model, "model_fields") and "records" in output_model.model_fields:
         annotation = output_model.model_fields["records"].annotation
         args = getattr(annotation, "__args__", None)

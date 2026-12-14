@@ -50,7 +50,9 @@ def openrouter_config():
 
 @pytest.fixture
 def circuit_breaker():
-    return CircuitBreaker(failure_threshold=3, reset_timeout=30.0, half_open_max_calls=1, name="test")
+    return CircuitBreaker(
+        failure_threshold=3, reset_timeout=30.0, half_open_max_calls=1, name="test"
+    )
 
 
 # =============================================================================
@@ -237,16 +239,19 @@ class TestLLMProviders:
             "Dynamic document content here"
         )
         messages = [{"role": "system", "content": dspy_prompt}]
-        
+
         cached_messages = apply_prompt_caching(messages)
-        
+
         assert len(cached_messages) == 2
         assert cached_messages[0]["role"] == "system"
         assert isinstance(cached_messages[0]["content"], list)
         assert cached_messages[0]["content"][0]["type"] == "text"
-        assert cached_messages[0]["content"][0]["text"] == "System instructions here...\n[[ ## document_text ## ]]\n"
+        assert (
+            cached_messages[0]["content"][0]["text"]
+            == "System instructions here...\n[[ ## document_text ## ]]\n"
+        )
         assert cached_messages[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
-        
+
         assert cached_messages[1]["role"] == "user"
         assert cached_messages[1]["content"] == "Dynamic document content here"
 
@@ -267,7 +272,7 @@ class TestLLMProviders:
         cached_messages = apply_prompt_caching(messages)
 
         assert len(cached_messages) == 2
-        
+
         # Verify static_prefix contains instructions and the few-shot demo
         static_part = cached_messages[0]["content"][0]
         assert static_part["type"] == "text"
@@ -281,34 +286,43 @@ class TestLLMProviders:
         assert cached_messages[1]["content"] == "Target validation document content"
 
     def test_apply_prompt_caching_standard_messages(self):
-        """Test standard messages format converts the first message content to block with cache_control."""
+        (
+            "Test standard messages format converts the first message content to block with "
+            "cache_control."
+        )
         from ae.core.llm.provider import apply_prompt_caching
 
         messages = [
             {"role": "system", "content": "Static instructions"},
             {"role": "user", "content": "Dynamic question"}
         ]
-        
+
         cached_messages = apply_prompt_caching(messages)
-        
+
         assert len(cached_messages) == 2
         assert cached_messages[0]["role"] == "system"
         assert isinstance(cached_messages[0]["content"], list)
         assert cached_messages[0]["content"][0]["type"] == "text"
         assert cached_messages[0]["content"][0]["text"] == "Static instructions"
         assert cached_messages[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
-        
+
         assert cached_messages[1]["role"] == "user"
         assert cached_messages[1]["content"] == "Dynamic question"
 
     def test_apply_prompt_caching_re_delimiters(self):
-        """Test splitting multi-message RE user prompts on target_gt_rows and generalized_trigger."""
+        (
+            "Test splitting multi-message RE user prompts on target_gt_rows and "
+            "generalized_trigger."
+        )
         from ae.core.llm.provider import apply_prompt_caching
 
         for delimiter in ("[[ ## target_gt_rows ## ]]\n", "[[ ## generalized_trigger ## ]]\n"):
             messages = [
                 {"role": "system", "content": "RE instructions"},
-                {"role": "user", "content": f"Shared raw_text and gt_table\n{delimiter}Dynamic rows"},
+                {
+                    "role": "user",
+                    "content": f"Shared raw_text and gt_table\n{delimiter}Dynamic rows",
+                },
             ]
             cached = apply_prompt_caching(messages)
             assert len(cached) == 2
@@ -332,7 +346,7 @@ class TestLLMProviders:
 
         req_body = json.loads(responses.calls[0].request.body)
         messages = req_body["messages"]
-        
+
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
         assert isinstance(messages[0]["content"], list)
@@ -349,7 +363,7 @@ class TestLLMProviders:
         )
         lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
         assert lm.session_id.startswith("ae-")
-        
+
         lm("Test prompt", session_id="custom-session-id")
         req_body = json.loads(responses.calls[0].request.body)
         assert req_body["session_id"] == "custom-session-id"
@@ -376,7 +390,7 @@ class TestLLMProviders:
         lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
         with caplog.at_level(logging.INFO):
             lm("Test prompt")
-            
+
         assert any(
             "OpenRouter usage" in record.message and "cached=100" in record.message
             for record in caplog.records
@@ -384,7 +398,10 @@ class TestLLMProviders:
 
     @responses.activate
     def test_openrouter_provider_preferences(self, openrouter_config, circuit_breaker, caplog):
-        """Test that provider preferences are passed correctly in request payload with alias mapping."""
+        (
+            "Test that provider preferences are passed correctly in request payload with alias "
+            "mapping."
+        )
         import logging
         responses.post(
             "https://openrouter.ai/api/v1/chat/completions",
@@ -393,21 +410,33 @@ class TestLLMProviders:
         )
         # 1. Test when configured in api config as OpenRouterServiceProviderPreferences
         from ae.core.config.settings import OpenRouterServiceProviderPreferences
-        
+
         with caplog.at_level(logging.WARNING):
             provider_cfg = OpenRouterServiceProviderPreferences(
                 priority_order=["Parasail/FP8", "chutes/fp8", "deepinfra-unknown"],
                 require_parameter_support=True
             )
-        
+
         # Verify lowercase normalisation warning was logged (for Parasail/FP8)
-        assert any("is not lowercase" in record.message and "Parasail/FP8" in record.message for record in caplog.records)
+        assert any(
+            "is not lowercase" in record.message and "Parasail/FP8" in record.message
+            for record in caplog.records
+        )
         # Verify unrecognized provider slug warning was logged (only for deepinfra-unknown)
-        assert any("deepinfra-unknown" in record.message and "is not recognized" in record.message for record in caplog.records)
+        assert any(
+            "deepinfra-unknown" in record.message and "is not recognized" in record.message
+            for record in caplog.records
+        )
         # Verify no unrecognized warning was logged for parasail/fp8 or chutes/fp8
-        assert not any("parasail/fp8" in record.message and "is not recognized" in record.message for record in caplog.records)
-        assert not any("chutes/fp8" in record.message and "is not recognized" in record.message for record in caplog.records)
-        
+        assert not any(
+            "parasail/fp8" in record.message and "is not recognized" in record.message
+            for record in caplog.records
+        )
+        assert not any(
+            "chutes/fp8" in record.message and "is not recognized" in record.message
+            for record in caplog.records
+        )
+
         # Verify values are cleaned and normalised to lowercase
         assert provider_cfg.priority_order == ["parasail/fp8", "chutes/fp8", "deepinfra-unknown"]
 
@@ -421,7 +450,10 @@ class TestLLMProviders:
         }
 
         # 2. Test when passed dynamically as kwargs override (dictionary)
-        lm("Test prompt", provider={"priority_order": ["together"], "require_parameter_support": False})
+        lm(
+            "Test prompt",
+            provider={"priority_order": ["together"], "require_parameter_support": False},
+        )
         req_body_2 = json.loads(responses.calls[1].request.body)
         assert req_body_2["provider"] == {
             "order": ["together"],
@@ -475,7 +507,7 @@ class TestLLMProviders:
         lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
         with caplog.at_level(logging.INFO):
             lm("Test prompt")
-            
+
         assert any(
             "Request completed in" in record.message
             for record in caplog.records
@@ -491,7 +523,7 @@ class TestLLMProviders:
         )
         lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
         lm("Test prompt")
-        
+
         assert len(lm.history) == 1
         assert "latency_s" in lm.history[0]
         assert isinstance(lm.history[0]["latency_s"], float)
@@ -499,7 +531,10 @@ class TestLLMProviders:
 
     @responses.activate
     def test_provider_error_recorded_in_history_and_hook(self, openrouter_config, circuit_breaker):
-        """Test that failed HTTP requests record an error entry in history and invoke _history_hook."""
+        (
+            "Test that failed HTTP requests record an error entry in history and invoke "
+            "_history_hook."
+        )
         responses.post(
             "https://openrouter.ai/api/v1/chat/completions",
             json={"error": "bad gateway"},
@@ -520,7 +555,10 @@ class TestLLMProviders:
         assert hook_entries[0]["status"] == "error"
 
     def test_apply_prompt_caching_re_target_gt_row_delimiter(self):
-        """Test splitting multi-message and single-message RE batch prompts on [[ ## target_gt_row ## ]]."""
+        (
+            "Test splitting multi-message and single-message RE batch prompts on [[ ## "
+            "target_gt_row ## ]]."
+        )
         from ae.core.llm.provider import apply_prompt_caching
 
         # Multi-message DSPy chat format (system + large user message with target_gt_row suffix)
@@ -567,7 +605,10 @@ class TestLLMProviders:
         ],
     )
     def test_apply_prompt_caching_re_residual_delimiters(self, delimiter: str):
-        """Residual RE batch delimiters split static document/GT prefix from dynamic batch suffix."""
+        (
+            "Residual RE batch delimiters split static document/GT prefix from dynamic batch "
+            "suffix."
+        )
         from ae.core.llm.provider import apply_prompt_caching
 
         messages = [
@@ -597,7 +638,9 @@ class TestLLMProviders:
         assert cached_single[1]["content"] == "batch_item_2\n"
 
     @patch("ae.core.llm.provider.requests.post")
-    def test_openrouter_usage_recorded_in_history(self, mock_post, openrouter_config, circuit_breaker):
+    def test_openrouter_usage_recorded_in_history(
+        self, mock_post, openrouter_config, circuit_breaker
+    ):
         """OpenRouterLM records unified usage dict into lm.history[-1]['usage']."""
         from unittest.mock import MagicMock
 
@@ -618,6 +661,7 @@ class TestLLMProviders:
         }
         mock_post.return_value = mock_response
 
+        openrouter_config.model = "google/gemini-2.5-flash"
         lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
         result = lm("hello")
         assert result == ["ok"]
@@ -642,7 +686,9 @@ class TestLLMProviders:
         """GeminiLM records unified usage dict into lm.history[-1]['usage']."""
         from types import SimpleNamespace
         from unittest.mock import MagicMock
+
         from pydantic import SecretStr
+
         from ae.core.config.llm_settings import LLMInstanceConfig
         from ae.core.llm.provider import GeminiLM
 
@@ -682,9 +728,13 @@ class TestLLMProviders:
         assert usage["total_tokens"] == 625
         assert isinstance(usage["cost"], float) and usage["cost"] > 0
 
-    def test_openrouter_rate_limiter_keyed_by_base_url_and_model(self, circuit_breaker):
+    def test_openrouter_rate_limiter_keyed_by_base_url_and_model(
+        self, circuit_breaker, monkeypatch
+    ):
         """Different models on OpenRouter must not share or overwrite each other's RateLimiter."""
         from ae.core.config.llm_settings import ApiConfig, LLMInstanceConfig
+
+        monkeypatch.setattr("ae.core.llm.provider._PROVIDER_RATE_LIMITERS", {})
 
         cfg_qwen = LLMInstanceConfig(
             provider="api",
@@ -741,7 +791,10 @@ class TestLLMProviders:
         ],
     )
     def test_apply_prompt_caching_generalization_and_schema_delimiters(self, delimiter: str):
-        """Generalization and schema_refinement delimiters split static schema/baseline prefix from dynamic payloads."""
+        (
+            "Generalization and schema_refinement delimiters split static schema/baseline prefix "
+            "from dynamic payloads."
+        )
         from ae.core.llm.provider import apply_prompt_caching
 
         messages = [
@@ -767,9 +820,11 @@ class TestLLMProviders:
         """GeminiLM falls back to MODEL_PRICING when explicit per-1M prices are unset."""
         from types import SimpleNamespace
         from unittest.mock import MagicMock
+
         from pydantic import SecretStr
+
         from ae.core.config.llm_settings import LLMInstanceConfig
-        from ae.core.llm.provider import GeminiLM, MODEL_PRICING
+        from ae.core.llm.provider import MODEL_PRICING, GeminiLM
 
         cfg = LLMInstanceConfig(
             provider="gemini",
@@ -795,7 +850,9 @@ class TestLLMProviders:
             lm = GeminiLM(cfg, circuit_breaker=circuit_breaker)
             lm("ping")
 
-        expected_cost = MODEL_PRICING["gemini-3.8-flash"]["input"] + MODEL_PRICING["gemini-3.8-flash"]["output"]
+        expected_cost = (
+            MODEL_PRICING["gemini-3.8-flash"]["input"] + MODEL_PRICING["gemini-3.8-flash"]["output"]
+        )
         assert lm.cumulative_cost == pytest.approx(expected_cost)
         assert lm.history[-1]["usage"]["cost"] == pytest.approx(expected_cost)
 
@@ -803,9 +860,11 @@ class TestLLMProviders:
         """GeminiLM includes thoughts_token_count in billable output cost."""
         from types import SimpleNamespace
         from unittest.mock import MagicMock
+
         from pydantic import SecretStr
+
         from ae.core.config.llm_settings import LLMInstanceConfig
-        from ae.core.llm.provider import GeminiLM, MODEL_PRICING
+        from ae.core.llm.provider import MODEL_PRICING, GeminiLM
 
         cfg = LLMInstanceConfig(
             provider="gemini",
@@ -831,7 +890,9 @@ class TestLLMProviders:
             lm = GeminiLM(cfg, circuit_breaker=circuit_breaker)
             lm("ping")
 
-        expected_cost = MODEL_PRICING["gemini-3.8-flash"]["input"] + MODEL_PRICING["gemini-3.8-flash"]["output"]
+        expected_cost = (
+            MODEL_PRICING["gemini-3.8-flash"]["input"] + MODEL_PRICING["gemini-3.8-flash"]["output"]
+        )
         assert lm.cumulative_cost == pytest.approx(expected_cost)
         assert lm.history[-1]["usage"]["cost"] == pytest.approx(expected_cost)
 
@@ -851,6 +912,156 @@ class TestLLMProviders:
         assert cached[1]["content"][0]["type"] == "text"
         assert cached[1]["content"][0]["text"] == long_doc
         assert cached[1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    @responses.activate
+    def test_max_retries_zero_executes_single_attempt(self, openrouter_config):
+        (
+            "BUG-014: max_retries=0 must execute 1 attempt instead of raising RuntimeError without "
+            "exception."
+        )
+        from ae.core.llm import create_lm
+
+        openrouter_config.max_retries = 0
+        responses.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            json={"choices": [{"message": {"content": "Single attempt ok"}}]},
+            status=200,
+        )
+        lm = create_lm(openrouter_config, enable_circuit_breaker=False)
+        assert lm("hello") == ["Single attempt ok"]
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_max_retries_zero_reraises_actual_error(self, openrouter_config):
+        (
+            "BUG-014: max_retries=0 failure must raise the HTTP/transport exception, not "
+            "RuntimeError."
+        )
+        openrouter_config.max_retries = 0
+        responses.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            json={"error": "bad gateway"},
+            status=502,
+        )
+        lm = OpenRouterLM(openrouter_config, circuit_breaker=None)
+        with pytest.raises(Exception) as exc_info:
+            lm("hello")
+        assert "request failed without exception" not in str(exc_info.value)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_create_lm_ollama_without_circuit_breaker(self, ollama_config):
+        """BUG-014: create_lm(..., enable_circuit_breaker=False) must work for OllamaLM."""
+        from ae.core.llm import create_lm
+
+        responses.post(
+            "http://localhost:11434/api/chat",
+            json={"message": {"content": "Ollama ok"}, "done": True},
+            status=200,
+        )
+        lm = create_lm(ollama_config, enable_circuit_breaker=False)
+        assert isinstance(lm, OllamaLM)
+        assert lm("hello") == ["Ollama ok"]
+
+    def test_gemini_lm_timeout_multiple_system_and_non_text_parts(self, circuit_breaker):
+        (
+            "BUG-015: GeminiLM passes timeout in ms, joins multiple system messages, and ignores "
+            "Part(text=None)/thought."
+        )
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from google.genai import types as genai_types
+        from pydantic import SecretStr
+
+        from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
+        from ae.core.llm.provider import GeminiLM
+
+        cfg = LLMInstanceConfig(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            gemini=GeminiInstanceConfig(api_key=SecretStr("test-key")),
+            timeout=30,
+            max_retries=1,
+            temperature=0.0,
+            top_p=1.0,
+            enable_cache=False,
+        )
+        fake_parts = [
+            genai_types.Part(thought=True, text="internal reasoning"),
+            genai_types.Part(function_call=genai_types.FunctionCall(name="lookup", args={})),
+            genai_types.Part.from_text(text="Final "),
+            genai_types.Part.from_text(text="answer"),
+        ]
+        fake_response = SimpleNamespace(
+            text=None,
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=fake_parts))],
+            usage_metadata=None,
+        )
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        with patch("google.genai.Client", return_value=fake_client) as mock_client_cls:
+            lm = GeminiLM(cfg, circuit_breaker=circuit_breaker)
+            mock_client_cls.assert_called_once()
+            call_kwargs = mock_client_cls.call_args.kwargs
+            assert call_kwargs["api_key"] == "test-key"
+            assert call_kwargs["http_options"].timeout == 30000
+
+            result = lm(
+                [
+                    {"role": "system", "content": "Rule 1"},
+                    {"role": "system", "content": "Rule 2"},
+                    {"role": "user", "content": "Question"},
+                ]
+            )
+
+        assert result == ["Final answer"]
+        gen_cfg = fake_client.models.generate_content.call_args.kwargs["config"]
+        assert gen_cfg.system_instruction == "Rule 1\n\nRule 2"
+
+    def test_bug049_openrouter_retry_keeps_cache_header(self, openrouter_config, circuit_breaker):
+        """BUG-049: retry does not lose X-OpenRouter-Cache header or leak _openrouter_cache."""
+        import requests as req_lib
+
+        openrouter_config.max_retries = 2
+        lm = OpenRouterLM(openrouter_config, circuit_breaker=circuit_breaker)
+
+        calls = []
+
+        class _Resp:
+            def __init__(self, code: int) -> None:
+                self.status_code = code
+                self.text = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise req_lib.HTTPError(f"HTTP {self.status_code}", response=self)
+
+            def json(self):
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        def _fake_post(url, json, headers, timeout):
+            calls.append((dict(headers), dict(json)))
+            return _Resp(503 if len(calls) == 1 else 200)
+
+        with patch("ae.core.llm.provider.requests.post", side_effect=_fake_post), patch(
+            "ae.core.llm.provider.time.sleep"
+        ):
+            assert lm("hi", openrouter_cache=True) == ["ok"]
+
+        assert len(calls) == 2
+        assert calls[0][0].get("X-OpenRouter-Cache") == "true"
+        assert calls[1][0].get("X-OpenRouter-Cache") == "true"
+        assert "_openrouter_cache" not in calls[0][1]
+        assert "_openrouter_cache" not in calls[1][1]
+
 
 
 
