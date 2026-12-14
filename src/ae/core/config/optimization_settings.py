@@ -1274,7 +1274,7 @@ class SemanticOptimizationExecutionConfig(BaseModel):
         default=5, ge=0, description="Max tool iterations for ReAct nodes"
     )
     artifacts_dir: Path = Field(
-        default=Path("data/interim/semantic_optimization"),
+        default=Path("data/interim/benzimidazole_antibiotics/semantic_optimization"),
         description="Directory for intermediate semantic optimization artifacts",
     )
     resume: bool = Field(
@@ -1284,7 +1284,10 @@ class SemanticOptimizationExecutionConfig(BaseModel):
         default=True, description="Enable interactive human-in-the-loop conflict resolution"
     )
     corrected_gt_file: Optional[Path] = Field(
-        default=None, description="Path to save the corrected copy of Ground Truth"
+        default=Path(
+            "data/interim/benzimidazole_antibiotics/semantic_optimization/ground_truth_corrected.csv"
+        ),
+        description="Path to save the corrected copy of Ground Truth",
     )
     enable_cache: bool = Field(
         default=True,
@@ -1410,7 +1413,8 @@ class SemanticOptimizationConfig(BaseModel):
                 "residual_max_fp_rows": data.get("residual_max_fp_rows", 10),
                 "max_tool_iterations": data.get("max_tool_iterations", 5),
                 "artifacts_dir": data.get(
-                    "artifacts_dir", Path("data/interim/semantic_optimization")
+                    "artifacts_dir",
+                    Path("data/interim/benzimidazole_antibiotics/semantic_optimization"),
                 ),
                 "resume": data.get("resume", False),
                 "interactive": data.get(

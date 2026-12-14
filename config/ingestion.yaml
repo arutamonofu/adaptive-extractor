@@ -8,7 +8,7 @@ ingestion:
   execution:
     overwrite: false              # Overwrite already ingested document files (rerun from transcribe)
     from_stage: null              # Resume pipeline from specific stage (null or stage name)
-    save_llm_history: false       # Save debug visual/overlay dumps in data/interim/ingestion/{doc}/debug
+    save_llm_history: false       # Save debug visual/overlay dumps in data/interim/<dataset>/ingestion/{doc}/debug
 
     concurrency:
       max_documents: 2            # Maximum number of PDF documents processed concurrently

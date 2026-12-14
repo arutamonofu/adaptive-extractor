@@ -31,11 +31,11 @@ semantic_optimization:
     residual_max_fn_rows: 8       # Max representative FN rows analyzed per document
     residual_max_fp_rows: 10      # Max representative FP rows passed to NegativeRowAnalysis
     max_tool_iterations: 5        # Max visual unpacking tool iterations in ReAct nodes
-    artifacts_dir: "data/interim/semantic_optimization"
+    artifacts_dir: "data/interim/benzimidazole_antibiotics/semantic_optimization"
     resume: false                 # Resume from cached intermediate artifacts
     hitl_mode: "interactive"      # Conflict resolution mode: "auto" (0 HITL) or "interactive" (terminal HITL)
     interactive: true             # Interactive human-in-the-loop conflict resolution
-    corrected_gt_file: "data/interim/semantic_optimization/ground_truth_corrected.csv"
+    corrected_gt_file: "data/interim/benzimidazole_antibiotics/semantic_optimization/ground_truth_corrected.csv"
     enable_cache: true            # Enable LLM response caching for semantic optimization steps
     save_llm_history: true        # Save LLM interaction history in research/experiments/_runtime/logs/llm/semantic_optimization
 

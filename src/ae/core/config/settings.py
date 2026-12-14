@@ -169,7 +169,31 @@ class Settings(BaseSettings):
 
         self._resolve_relative_paths()
 
-        if self.paths and (self.paths.dataset is not None or self.paths.dataset_root is not None):
+        path_overrides = {
+            "pdf_dir",
+            "ingestion_dir",
+            "ground_truth_file",
+            "splits_file",
+            "agents_dir",
+            "extracted_dir",
+            "generated_prompt_file",
+            "generated_schema_file",
+        }
+        has_explicit_dataset = bool(
+            self.paths
+            and (
+                "dataset" in self.paths.model_fields_set
+                or "dataset_root" in self.paths.model_fields_set
+            )
+        )
+        has_explicit_paths = bool(
+            self.paths and (path_overrides & self.paths.model_fields_set)
+        )
+        if self.paths and (
+            self.paths.dataset_root is not None
+            or has_explicit_dataset
+            or not has_explicit_paths
+        ):
             self.apply_dataset()
         else:
             if (

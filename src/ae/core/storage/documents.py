@@ -22,16 +22,16 @@ class DocumentRepository:
 
     Example:
         ```python
-        repo = DocumentRepository(ingestion_dir=Path("data/interim/ingestion"))
+        repo = DocumentRepository(ingestion_dir=Path("data/interim/<dataset>/ingestion"))
 
         # Load a single document
-        text = repo.load(Path("data/interim/ingestion/document.md"))
+        text = repo.load(Path("data/interim/<dataset>/ingestion/document.md"))
 
         # Load all documents
         all_docs = repo.load_all()  # Dict[str, str]
 
         # Save a document
-        repo.save(markdown_text, Path("data/interim/ingestion/new_doc.md"))
+        repo.save(markdown_text, Path("data/interim/<dataset>/ingestion/new_doc.md"))
         ```
     """
 

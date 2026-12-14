@@ -12,14 +12,15 @@ paths:
   schema_file: "config/schema.yaml"
   baseline_prompt_file: "config/baseline_instruction.txt"
   chart_prompt_file: "config/chart_instruction.txt"
-  pdf_dir: "data/raw/pdf"
-  ground_truth_file: "data/raw/ground_truth/Benzimidazole antibiotics_corrected.csv"
-  splits_file: "data/raw/splits/Benzimidazole antibiotics.json"
-  ingestion_dir: "data/interim/ingestion"
-  generated_prompt_file: "data/interim/semantic_optimization/generated_instruction.txt"
-  generated_schema_file: "data/interim/semantic_optimization/generated_schema.yaml"
-  agents_dir: "data/processed/agents"
-  extracted_dir: "data/processed/extracted"
+  dataset: "benzimidazole_antibiotics"
+  pdf_dir: "data/datasets/benzimidazole_antibiotics/pdf"
+  ground_truth_file: "data/datasets/benzimidazole_antibiotics/ground_truth/ground_truth.csv"
+  splits_file: "data/datasets/benzimidazole_antibiotics/sampling/splits.json"
+  ingestion_dir: "data/interim/benzimidazole_antibiotics/ingestion"
+  generated_prompt_file: "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_instruction.txt"
+  generated_schema_file: "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_schema.yaml"
+  agents_dir: "data/processed/benzimidazole_antibiotics/agents"
+  extracted_dir: "data/processed/benzimidazole_antibiotics/extracted"
 
 # Caching configurations for LLM responses
 cache:

@@ -33,7 +33,7 @@ class ExtractionRepository:
 
         repo = ExtractionRepository()
         extractions = repo.load(
-            results_dir=Path("data/extractions"),
+            results_dir=Path("data/processed/<dataset>/extracted"),
             record_model=bundle.record_model
         )
         ```

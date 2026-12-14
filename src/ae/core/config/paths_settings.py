@@ -30,30 +30,33 @@ class ProjectConfig(BaseModel):
         return v
 
 
+DEFAULT_DATASET = "benzimidazole_antibiotics"
+
+
 class PathsConfig(BaseModel):
     """File system paths configuration."""
     pdf_dir: Path = Field(
-        default=Path("data/raw/pdfs"),
+        default=Path(f"data/datasets/{DEFAULT_DATASET}/pdf"),
         description="Directory containing PDF files to process"
     )
     ingestion_dir: Path = Field(
-        default=Path("data/interim/ingestion"),
+        default=Path(f"data/interim/{DEFAULT_DATASET}/ingestion"),
         description="Directory for ingested/parsed document outputs"
     )
     ground_truth_file: Path = Field(
-        default=Path("data/raw/ground_truth.csv"),
+        default=Path(f"data/datasets/{DEFAULT_DATASET}/ground_truth/ground_truth.csv"),
         description="Path to ground truth CSV file"
     )
     splits_file: Path = Field(
-        default=Path("data/processed/splits.json"),
+        default=Path(f"data/datasets/{DEFAULT_DATASET}/sampling/splits.json"),
         description="Path to JSON file with data splits (train/val/test)"
     )
     agents_dir: Path = Field(
-        default=Path("data/processed/agents"),
+        default=Path(f"data/processed/{DEFAULT_DATASET}/agents"),
         description="Directory for storing trained agents"
     )
     extracted_dir: Path = Field(
-        default=Path("data/processed/extracted"),
+        default=Path(f"data/processed/{DEFAULT_DATASET}/extracted"),
         description="Directory for final extraction outputs"
     )
     config_dir: Path = Field(
@@ -69,24 +72,24 @@ class PathsConfig(BaseModel):
         description="Path to baseline instruction text file"
     )
     generated_prompt_file: Path = Field(
-        default=Path("data/interim/semantic_optimization/generated_instruction.txt"),
+        default=Path(f"data/interim/{DEFAULT_DATASET}/semantic_optimization/generated_instruction.txt"),
         description="Path to generated/optimized instruction text file"
     )
     generated_schema_file: Path = Field(
-        default=Path("data/interim/semantic_optimization/generated_schema.yaml"),
+        default=Path(f"data/interim/{DEFAULT_DATASET}/semantic_optimization/generated_schema.yaml"),
         description="Path to generated/refined extraction schema YAML file"
     )
     chart_prompt_file: Path = Field(
         default=Path("config/chart_instruction.txt"),
         description="Path to optional chart prompt instruction file"
     )
-    dataset: Optional[str] = Field(
-        default=None,
-        description="Optional dataset profile name for isolated interim/processed paths"
+    dataset: str = Field(
+        default=DEFAULT_DATASET,
+        description="Dataset profile name for isolated dataset/interim/processed paths"
     )
     dataset_root: Optional[Path] = Field(
         default=None,
-        description="Optional root directory for raw dataset inputs"
+        description="Optional root directory for dataset inputs"
     )
     _base_optional_paths: Optional[dict[str, Path]] = PrivateAttr(default=None)
 
@@ -102,15 +105,11 @@ class PathsConfig(BaseModel):
 
     @field_validator("dataset", mode="before")
     @classmethod
-    def validate_dataset(cls, v: Any) -> Optional[str]:
-        """Validate dataset profile name against path traversal."""
-        if v is None:
-            return None
+    def validate_dataset(cls, v: Any) -> str:
+        """Validate dataset profile name is a non-empty safe path segment."""
         if not isinstance(v, str):
             raise ValueError(f"Invalid dataset name {v!r}: expected str")
         cleaned = v.strip()
-        if not cleaned:
-            return None
         return cls._validate_dataset_name(cleaned)
 
     @field_validator(
@@ -158,8 +157,7 @@ class PathsConfig(BaseModel):
         dataset_root: Optional[Union[str, Path]] = None,
         base_dir: Optional[Path] = None,
     ) -> "PathsConfig":
-        """Resolve dataset-isolated interim/processed paths and raw dataset inputs."""
-        already_resolved = self._base_optional_paths is not None
+        """Resolve dataset-isolated interim/processed paths and dataset inputs."""
         base_optional = self._base_optional_paths or {
             "schema_file": self.schema_file,
             "baseline_prompt_file": self.baseline_prompt_file,
@@ -169,8 +167,8 @@ class PathsConfig(BaseModel):
         if dataset is not None:
             if not isinstance(dataset, str):
                 raise ValueError(f"Invalid dataset name {dataset!r}: expected str")
-            ds = dataset.strip() or None
-        elif already_resolved and dataset_root is not None:
+            ds: Optional[str] = self._validate_dataset_name(dataset.strip())
+        elif dataset_root is not None:
             ds = None
         else:
             ds = self.dataset
@@ -180,13 +178,13 @@ class PathsConfig(BaseModel):
                 ds_root = Path(dataset_root.strip()) if dataset_root.strip() else None
             else:
                 ds_root = Path(dataset_root)
-        elif already_resolved and dataset is not None:
+        elif dataset is not None:
             ds_root = None
         else:
             ds_root = self.dataset_root
 
         if ds is None and ds_root is None:
-            return self.model_copy(deep=True)
+            ds = DEFAULT_DATASET
 
         if ds is not None:
             ds = self._validate_dataset_name(ds)
