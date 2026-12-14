@@ -6,12 +6,14 @@ using a trained agent.
 
 import logging
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ae.core.llm.circuit_breaker import CircuitBreakerError
 from ae.core.storage import DocumentRepository, ExtractionRepository
+from ae.core.utils import atomic_write_json
 from ae.extraction.manager import AgentManager
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,7 @@ class BatchExtractionRequest:
     dataset: Optional[str] = None
     dataset_root: Optional[Path] = None
     schema_config: Optional[Any] = None
+    cancel_event: Optional[threading.Event] = None
 
 
 @dataclass
@@ -66,6 +69,9 @@ class BatchExtractionResponse:
     output_dir: Optional[Path] = None
     error_message: Optional[str] = None
     aborted: bool = False
+    cost_usd_total: float = 0.0
+    cost_usd_per_doc: float = 0.0
+    cost_by_doc: Dict[str, float] = field(default_factory=dict)
 
 
 class BatchExtractionUseCase:
@@ -157,8 +163,28 @@ class BatchExtractionUseCase:
             # Run extractions
             stats = {"success": 0, "failed": 0, "total": len(request.document_ids)}
             aborted = False
+            abort_reason = "Batch processing was aborted due to CircuitBreakerError."
+            cost_by_doc: Dict[str, float] = {}
+            succeeded_doc_ids: List[str] = []
+            recorder = getattr(request.client, "history_recorder", None) if request.client else None
+
+            def _read_doc_cost(target_doc_id: str) -> Optional[float]:
+                if request.client is not None and hasattr(request.client, "get_doc_cost"):
+                    return float(request.client.get_doc_cost(target_doc_id))
+                if recorder is not None and hasattr(recorder, "get_doc_cost"):
+                    return float(recorder.get_doc_cost(target_doc_id))
+                return None
 
             for idx, doc_id in enumerate(request.document_ids):
+                if request.cancel_event is not None and request.cancel_event.is_set():
+                    logger.warning(
+                        f"[{idx + 1}/{len(request.document_ids)}] Cancellation requested; "
+                        "stopping batch extraction."
+                    )
+                    stats["failed"] += len(request.document_ids) - idx
+                    aborted = True
+                    abort_reason = "Batch extraction cancelled by user."
+                    break
                 try:
                     # Get document text
                     doc_text = self.document_repo.get(doc_id)
@@ -180,35 +206,114 @@ class BatchExtractionUseCase:
 
                     # Save extraction
                     recs = getattr(prediction, "records", getattr(prediction, "experiments", []))
+                    doc_meta: Dict[str, Any] = {"document_id": doc_id}
+                    doc_cost = _read_doc_cost(doc_id)
+                    if doc_cost is not None:
+                        doc_meta["cost_usd"] = round(doc_cost, 8)
+                        cost_by_doc[doc_id] = round(doc_cost, 8)
+                    graph_obj = getattr(agent, "_graph", None)
+                    if graph_obj is not None and hasattr(graph_obj, "get_last_source_tracking"):
+                        st_report = graph_obj.get_last_source_tracking(doc_id)
+                        if isinstance(st_report, dict) and st_report:
+                            doc_meta["source_tracking"] = st_report
+
                     output_path = request.output_dir / f"{doc_id}.json"
                     self.extraction_repo.save(
                         extractions=recs,
                         output_path=output_path,
-                        document_metadata={
-                            "document_id": doc_id,
-                        },
+                        document_metadata=doc_meta,
                     )
 
                     stats["success"] += 1
+                    succeeded_doc_ids.append(doc_id)
                     logger.debug(
                         f"[{idx + 1}/{len(request.document_ids)}] Completed {doc_id}: "
                         f"{len(recs)} records"
                     )
 
                 except CircuitBreakerError as e:
+                    doc_cost = _read_doc_cost(doc_id)
+                    if doc_cost is not None and doc_cost > 0:
+                        cost_by_doc[doc_id] = round(doc_cost, 8)
                     logger.error(
-                        f"[{idx + 1}/{len(request.document_ids)}] Circuit breaker OPEN for {doc_id}: "
+                        f"[{idx + 1}/{len(request.document_ids)}] Circuit breaker OPEN for {doc_id}"
+                        ": "
                         f"{e}. Stopping batch processing."
                     )
                     stats["failed"] += len(request.document_ids) - idx
                     aborted = True
                     break
                 except Exception as e:
+                    doc_cost = _read_doc_cost(doc_id)
+                    if doc_cost is not None and doc_cost > 0:
+                        cost_by_doc[doc_id] = round(doc_cost, 8)
                     logger.error(
                         f"[{idx + 1}/{len(request.document_ids)}] Failed to process {doc_id}: {e}"
                     )
                     stats["failed"] += 1
                     continue
+
+            cost_summary: Dict[str, Any] = {}
+            if request.client is not None and hasattr(request.client, "get_cost_summary"):
+                cost_summary = request.client.get_cost_summary()
+            elif recorder is not None and hasattr(recorder, "get_cost_summary"):
+                cost_summary = recorder.get_cost_summary()
+
+            summary_cost_by_doc = cost_summary.get("cost_by_doc")
+            if isinstance(summary_cost_by_doc, dict):
+                for raw_key, raw_val in summary_cost_by_doc.items():
+                    key = str(raw_key).strip()
+                    if not key:
+                        continue
+                    try:
+                        val = round(float(raw_val), 8)
+                    except (TypeError, ValueError):
+                        continue
+                    if key not in cost_by_doc or val > cost_by_doc[key]:
+                        cost_by_doc[key] = val
+
+            cost_usd_total = float(
+                cost_summary.get("cost_usd_total", sum(cost_by_doc.values())) or 0.0
+            )
+            billed_docs = len(cost_by_doc) if cost_by_doc else stats["success"]
+            cost_usd_per_billed_doc = (
+                round(cost_usd_total / billed_docs, 8) if billed_docs > 0 else 0.0
+            )
+            if cost_by_doc:
+                succeeded_cost_total = sum(cost_by_doc.get(d, 0.0) for d in succeeded_doc_ids)
+            else:
+                succeeded_cost_total = cost_usd_total
+            cost_usd_per_succeeded_doc = (
+                round(succeeded_cost_total / stats["success"], 8)
+                if stats["success"] > 0
+                else 0.0
+            )
+            cost_usd_per_doc = cost_usd_per_billed_doc
+
+            try:
+                summary_payload = {
+                    "total_documents": stats["total"],
+                    "extractions_saved": stats["success"],
+                    "failed_documents": stats["failed"],
+                    "aborted": aborted,
+                    "cost_usd_total": round(cost_usd_total, 8),
+                    "cost_usd_per_doc": cost_usd_per_doc,
+                    "cost_usd_per_billed_doc": cost_usd_per_billed_doc,
+                    "cost_usd_per_succeeded_doc": cost_usd_per_succeeded_doc,
+                    "cost_by_doc": cost_by_doc,
+                    "prompt_tokens": int(cost_summary.get("prompt_tokens", 0) or 0),
+                    "completion_tokens": int(cost_summary.get("completion_tokens", 0) or 0),
+                    "cached_tokens": int(cost_summary.get("cached_tokens", 0) or 0),
+                    "reasoning_tokens": int(cost_summary.get("reasoning_tokens", 0) or 0),
+                }
+                atomic_write_json(
+                    request.output_dir / "run_summary.json",
+                    summary_payload,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            except Exception as sum_exc:
+                logger.debug(f"Could not write extraction run_summary.json: {sum_exc}")
 
             if aborted:
                 return BatchExtractionResponse(
@@ -218,11 +323,33 @@ class BatchExtractionUseCase:
                     total_documents=stats["total"],
                     failed_documents=stats["failed"],
                     output_dir=request.output_dir,
-                    error_message="Batch processing was aborted due to CircuitBreakerError.",
+                    error_message=abort_reason,
+                    cost_usd_total=round(cost_usd_total, 8),
+                    cost_usd_per_doc=cost_usd_per_doc,
+                    cost_by_doc=cost_by_doc,
+                )
+
+            all_failed = stats["total"] > 0 and stats["success"] == 0 and stats["failed"] > 0
+            if all_failed:
+                logger.error(
+                    f"Batch extraction failed: 0/{stats['total']} succeeded "
+                    f"({stats['failed']} failed, cost_usd_total=${cost_usd_total:.6f})"
+                )
+                return BatchExtractionResponse(
+                    success=False,
+                    extractions_saved=stats["success"],
+                    total_documents=stats["total"],
+                    failed_documents=stats["failed"],
+                    output_dir=request.output_dir,
+                    error_message="All documents failed during extraction.",
+                    cost_usd_total=round(cost_usd_total, 8),
+                    cost_usd_per_doc=cost_usd_per_doc,
+                    cost_by_doc=cost_by_doc,
                 )
 
             logger.info(
-                f"Batch extraction complete: {stats['success']}/{stats['total']} succeeded"
+                f"Batch extraction complete: {stats['success']}/{stats['total']} succeeded "
+                f"(cost_usd_total=${cost_usd_total:.6f}, cost_usd_per_doc=${cost_usd_per_doc:.6f})"
             )
 
             return BatchExtractionResponse(
@@ -231,6 +358,9 @@ class BatchExtractionUseCase:
                 total_documents=stats["total"],
                 failed_documents=stats["failed"],
                 output_dir=request.output_dir,
+                cost_usd_total=round(cost_usd_total, 8),
+                cost_usd_per_doc=cost_usd_per_doc,
+                cost_by_doc=cost_by_doc,
             )
 
         except Exception as e:

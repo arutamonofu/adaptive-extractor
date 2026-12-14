@@ -295,7 +295,9 @@ def test_local_record_repair_retries_transient_error_and_checks_repair_llm(tmp_p
                 repair_attempts += 1
                 if repair_attempts == 1:
                     raise TimeoutError("transient 503 during repair")
-                return schema(repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}])
+                return schema(
+                    repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}]
+                )
 
             class _StreamableRepair(RunnableLambda):
                 def stream(self, input, config=None, **kwargs):
@@ -374,7 +376,9 @@ def test_failed_domain_tool_not_appended_to_tool_results_while_partial_kept(tmp_
             ),
             AIMessage(
                 content="",
-                tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "c_fin"}],
+                tool_calls=[
+                    {"name": "finalize_evidence", "args": {"confirm": True}, "id": "c_fin"}
+                ],
             ),
         ]
         mock_llm.bind_tools.return_value = mock_bound
@@ -402,7 +406,9 @@ def test_failed_domain_tool_not_appended_to_tool_results_while_partial_kept(tmp_
 
 def test_resolve_iupac_cache_no_io_failure_caching_and_thread_safety(monkeypatch):
     chemistry._IUPAC_CACHE.clear()
-    monkeypatch.setattr("ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java")
+    monkeypatch.setattr(
+        "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+    )
 
     call_count = 0
     seen_tmp_paths: list[str] = []
@@ -439,7 +445,9 @@ def test_resolve_iupac_cache_no_io_failure_caching_and_thread_safety(monkeypatch
 
         # Concurrent calls on uncached name use unique NamedTemporaryFile paths cleanly
         with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda i: chemistry.resolve_iupac_batch([f"ethane_{i}"]), range(4)))
+            results = list(
+                pool.map(lambda i: chemistry.resolve_iupac_batch([f"ethane_{i}"]), range(4))
+            )
         assert all(len(r["resolved"]) == 1 for r in results)
         assert len(seen_tmp_paths) == len(set(seen_tmp_paths))
     finally:
@@ -451,8 +459,14 @@ def test_resolve_iupac_is_applicable_heuristic_bypasses_non_iupac_docs(tmp_path)
 
     assert provider.is_applicable("") is False
     assert provider.is_applicable("Plain text without chemical names.") is False
-    assert provider.is_applicable("Compound 1a had MIC = 8 ug/mL against S. aureus ATCC 29213.") is False
-    assert provider.is_applicable("2-fold serial dilution in 96-well plates; 1H-NMR confirmed purity.") is False
+    assert (
+        provider.is_applicable("Compound 1a had MIC = 8 ug/mL against S. aureus ATCC 29213.")
+        is False
+    )
+    assert (
+        provider.is_applicable("2-fold serial dilution in 96-well plates; 1H-NMR confirmed purity.")
+        is False
+    )
 
     assert provider.is_applicable("Synthesized 2-chloro-6-fluorophenyl derivative 3a.") is True
     assert provider.is_applicable("Contains 6-methylpyridin-3-yl moiety.") is True
@@ -470,7 +484,11 @@ def test_resolve_iupac_is_applicable_heuristic_bypasses_non_iupac_docs(tmp_path)
         tools=["resolve_iupac_to_smiles"],
     )
     graph.run(
-        document_text="<!-- document_id: doc_no_iupac -->\n\nCompound 1a MIC = 8 ug/mL (2-fold dilution).",
+        document_text=(
+            "<!-- document_id: doc_no_iupac -->\n"
+            "\n"
+            "Compound 1a MIC = 8 ug/mL (2-fold dilution)."
+        ),
         doc_id="doc_no_iupac",
     )
     mock_llm.bind_tools.assert_not_called()
@@ -482,7 +500,8 @@ def test_dedup_unit_superscripts_narrow_unit_key_and_batched_flag(tmp_path):
     for variant in ("µg mL-1", "µg·mL-1", "µg mL⁻¹", "ug mL-1", "ug·mL-1"):
         assert _record_dedup_key(base) == _record_dedup_key({**base, "target_units": variant})
 
-    # 2. Narrow unit key check: "subunit" / "community" must NOT be parsed as units (e.g. "m" vs "meter")
+    # 2. Narrow unit key check: "subunit" / "community" must NOT be parsed as units (e.g. "m" vs
+    # "meter")
     assert _record_dedup_key({"subunit": "ug/mL"}) != _record_dedup_key({"subunit": "mg/L"})
     assert _record_dedup_key({"unit": "ug/mL"}) == _record_dedup_key({"unit": "mg/L"})
     assert _record_dedup_key({"dose_unit": "ug/mL"}) == _record_dedup_key({"dose_unit": "mg/L"})
@@ -550,7 +569,9 @@ def test_route_after_tool_reenters_agent_on_doc_change_for_auto_remind_false_too
         mock_bound.invoke.side_effect = [
             AIMessage(
                 content="",
-                tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Scheme_1"]}, "id": "v1"}],
+                tool_calls=[
+                    {"name": "parse_visuals", "args": {"visual_ids": ["Scheme_1"]}, "id": "v1"}
+                ],
             ),
             AIMessage(
                 content="",
@@ -563,7 +584,9 @@ def test_route_after_tool_reenters_agent_on_doc_change_for_auto_remind_false_too
         ]
         mock_llm.bind_tools.return_value = mock_bound
         mock_structured = MagicMock()
-        mock_structured.invoke.return_value = _RecordOutput(records=[_Record(compound_id="1a", smiles="CCO")])
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1a", smiles="CCO")]
+        )
         mock_llm.with_structured_output.return_value = mock_structured
 
         graph = ExtractionGraph(
@@ -575,7 +598,14 @@ def test_route_after_tool_reenters_agent_on_doc_change_for_auto_remind_false_too
             tools=[passive_tool],
         )
         res = graph.run(
-            document_text='<!-- document_id: doc_passive_re -->\n\n<visual id="Scheme_1">\n> Scheme 1\n</visual>\n2-chloro derivative.',
+            document_text=(
+                "<!-- document_id: doc_passive_re -->\n"
+                "\n"
+                "<visual id=\"Scheme_1\">\n"
+                "> Scheme 1\n"
+                "</visual>\n"
+                "2-chloro derivative."
+            ),
             doc_id="doc_passive_re",
         )
         assert mock_bound.invoke.call_count == 3
@@ -595,7 +625,9 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
         nonlocal calls
         calls += 1
         if calls == 1:
-            return json.dumps({"resolved": [], "errors": [{"iupac_name": cid, "error": "transient"}]})
+            return json.dumps(
+                {"resolved": [], "errors": [{"iupac_name": cid, "error": "transient"}]}
+            )
         return json.dumps({"resolved": [{"iupac_name": cid, "smiles": "CCO"}], "errors": []})
 
     register_extraction_tool(
@@ -609,7 +641,8 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
         ),
     )
     try:
-        # 1. With max_tool_iterations=1, finalize_evidence reminder must NOT burn the single iteration
+        # 1. With max_tool_iterations=1, finalize_evidence reminder must NOT burn the single
+        # iteration
         mock_llm = MagicMock()
         mock_bound = MagicMock()
         mock_bound.invoke.side_effect = [
@@ -624,7 +657,9 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
         ]
         mock_llm.bind_tools.return_value = mock_bound
         mock_structured = MagicMock()
-        mock_structured.invoke.return_value = _RecordOutput(records=[_Record(compound_id="1a", smiles="CCO")])
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1a", smiles="CCO")]
+        )
         mock_llm.with_structured_output.return_value = mock_structured
 
         calls = 0
@@ -636,7 +671,9 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
             tools=[retry_tool],
         )
         # First call fails completely -> test exact same sig can be retried when budget allows
-        res1 = graph_budget1.run(document_text="<!-- document_id: doc_b1 -->\n\nTRIGGER.", doc_id="doc_b1")
+        res1 = graph_budget1.run(
+            document_text="<!-- document_id: doc_b1 -->\n\nTRIGGER.", doc_id="doc_b1"
+        )
         assert mock_bound.invoke.call_count == 2
         assert calls == 1
         assert res1["executed_tool_signatures"] == []
@@ -666,7 +703,9 @@ def test_failed_domain_tool_allows_exact_retry_and_reminder_preserves_iteration_
             max_tool_iterations=3,
             tools=[retry_tool],
         )
-        res2 = graph_retry.run(document_text="<!-- document_id: doc_b2 -->\n\nTRIGGER.", doc_id="doc_b2")
+        res2 = graph_retry.run(
+            document_text="<!-- document_id: doc_b2 -->\n\nTRIGGER.", doc_id="doc_b2"
+        )
         assert calls == 2
         assert len(res2["tool_results"]) == 1
         assert "CCO" in res2["tool_results"][0]["output"]
@@ -716,7 +755,9 @@ def test_structured_output_fast_path_requires_ai_message(tmp_path):
 
 def test_iupac_cache_lru_eviction_and_key_normalization(monkeypatch):
     chemistry._IUPAC_CACHE.clear()
-    monkeypatch.setattr("ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java")
+    monkeypatch.setattr(
+        "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+    )
     monkeypatch.setattr(chemistry, "_IUPAC_CACHE_MAX_SIZE", 2)
 
     seen_calls: list[list[str]] = []
@@ -736,7 +777,8 @@ def test_iupac_cache_lru_eviction_and_key_normalization(monkeypatch):
         assert len(seen_calls) == 1
         assert seen_calls[0] == ["2-chloro ethanol"]
 
-        # Add a second entry, touch the first, then add a third -> second (LRU) is evicted, first survives
+        # Add a second entry, touch the first, then add a third -> second (LRU) is evicted, first
+        # survives
         chemistry.resolve_iupac_batch(["propane"])
         chemistry.resolve_iupac_batch(["2-chloro ethanol"])  # refresh LRU order
         chemistry.resolve_iupac_batch(["butane"])
@@ -774,7 +816,10 @@ def test_is_iupac_applicable_excludes_solvents_and_markush_hint_is_clean(tmp_pat
 
 
 def test_multi_series_and_sequential_domain_tools_not_cut_off_early(tmp_path):
-    """After calling assemble_markush_smiles, _route_after_tool returns to agent for series 2 / resolve_iupac_to_smiles."""
+    (
+        "After calling assemble_markush_smiles, _route_after_tool returns to agent for series 2 / "
+        "resolve_iupac_to_smiles."
+    )
     tool_a = "test_seq_markush"
     tool_b = "test_seq_iupac"
     calls_log: list[str] = []
@@ -813,14 +858,25 @@ def test_multi_series_and_sequential_domain_tools_not_cut_off_early(tmp_path):
         mock_llm = MagicMock()
         mock_bound = MagicMock()
         mock_bound.invoke.side_effect = [
-            AIMessage(content="", tool_calls=[{"name": tool_a, "args": {"series": "1"}, "id": "m1"}]),
-            AIMessage(content="", tool_calls=[{"name": tool_a, "args": {"series": "2"}, "id": "m2"}]),
-            AIMessage(content="", tool_calls=[{"name": tool_b, "args": {"name": "2-chloro"}, "id": "i1"}]),
-            AIMessage(content="", tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe"}]),
+            AIMessage(
+                content="", tool_calls=[{"name": tool_a, "args": {"series": "1"}, "id": "m1"}]
+            ),
+            AIMessage(
+                content="", tool_calls=[{"name": tool_a, "args": {"series": "2"}, "id": "m2"}]
+            ),
+            AIMessage(
+                content="", tool_calls=[{"name": tool_b, "args": {"name": "2-chloro"}, "id": "i1"}]
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe"}],
+            ),
         ]
         mock_llm.bind_tools.return_value = mock_bound
         mock_structured = MagicMock()
-        mock_structured.invoke.return_value = _RecordOutput(records=[_Record(compound_id="1", smiles="CCO")])
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1", smiles="CCO")]
+        )
         mock_llm.with_structured_output.return_value = mock_structured
 
         graph = ExtractionGraph(
@@ -863,13 +919,23 @@ def test_domain_reminder_with_remaining_visuals_avoids_false_complete_claim(tmp_
         mock_llm = MagicMock()
         mock_bound = MagicMock()
         mock_bound.invoke.side_effect = [
-            AIMessage(content="", tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe1"}]),
-            AIMessage(content="", tool_calls=[{"name": tool_name, "args": {"cid": "1a"}, "id": "mk1"}]),
-            AIMessage(content="", tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe2"}]),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe1"}],
+            ),
+            AIMessage(
+                content="", tool_calls=[{"name": tool_name, "args": {"cid": "1a"}, "id": "mk1"}]
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe2"}],
+            ),
         ]
         mock_llm.bind_tools.return_value = mock_bound
         mock_structured = MagicMock()
-        mock_structured.invoke.return_value = _RecordOutput(records=[_Record(compound_id="1a", smiles="CCO")])
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1a", smiles="CCO")]
+        )
         mock_llm.with_structured_output.return_value = mock_structured
 
         graph = ExtractionGraph(
@@ -880,7 +946,14 @@ def test_domain_reminder_with_remaining_visuals_avoids_false_complete_claim(tmp_
             tools=[tool_name],
         )
         res = graph.run(
-            document_text='<!-- document_id: doc_rem_vis -->\n\nScaffold [*:1].\n<visual id="Fig_9" type="chart">\n> unused\n</visual>',
+            document_text=(
+                "<!-- document_id: doc_rem_vis -->\n"
+                "\n"
+                "Scaffold [*:1].\n"
+                "<visual id=\"Fig_9\" type=\"chart\">\n"
+                "> unused\n"
+                "</visual>"
+            ),
             doc_id="doc_rem_vis",
         )
         tool_msgs = [m.content for m in res["messages"] if m.type == "tool"]
@@ -940,7 +1013,8 @@ def test_partial_visual_failed_hint_is_retryable_while_succeeded_hint_is_blocked
 
 
 def test_dedup_identifiers_joint_value_units_ocr_and_bacteria_edge_cases():
-    # 1. Identifier fields must NOT apply float normalization ("1e2" != "100", "1.10" != "1.1", "01" != "1")
+    # 1. Identifier fields must NOT apply float normalization ("1e2" != "100", "1.10" != "1.1", "01"
+    # != "1")
     assert _record_dedup_key({"compound_id": "1e2", "target_value": "8"}) != _record_dedup_key(
         {"compound_id": "100", "target_value": "8"}
     )
@@ -948,10 +1022,16 @@ def test_dedup_identifiers_joint_value_units_ocr_and_bacteria_edge_cases():
         {"compound_id": "1.1", "target_value": "8"}
     )
     assert _record_dedup_key({"sample_code": "01"}) != _record_dedup_key({"sample_code": "1"})
-    assert _record_dedup_key({"compound_label": "1e2"}) != _record_dedup_key({"compound_label": "100"})
-    assert _record_dedup_key({"compound_name": "1.10"}) != _record_dedup_key({"compound_name": "1.1"})
+    assert _record_dedup_key({"compound_label": "1e2"}) != _record_dedup_key(
+        {"compound_label": "100"}
+    )
+    assert _record_dedup_key({"compound_name": "1.10"}) != _record_dedup_key(
+        {"compound_name": "1.1"}
+    )
     # Overflowing float strings must NOT collapse to "inf"
-    assert _record_dedup_key({"target_value": "1e500"}) != _record_dedup_key({"target_value": "2e500"})
+    assert _record_dedup_key({"target_value": "1e500"}) != _record_dedup_key(
+        {"target_value": "2e500"}
+    )
 
     # 2. Joint (value, unit) pair normalization
     assert _record_dedup_key(
@@ -971,10 +1051,15 @@ def test_dedup_identifiers_joint_value_units_ocr_and_bacteria_edge_cases():
     )
 
     # 3. Double-inversion OCR typo & +/- spacing
-    assert _record_dedup_key({"target_units": "µg/mL⁻¹"}) == _record_dedup_key({"target_units": "µg/mL"})
-    assert _record_dedup_key({"target_value": "12.5±0.5"}) == _record_dedup_key({"target_value": "12.5 ± 0.5"})
+    assert _record_dedup_key({"target_units": "µg/mL⁻¹"}) == _record_dedup_key(
+        {"target_units": "µg/mL"}
+    )
+    assert _record_dedup_key({"target_value": "12.5±0.5"}) == _record_dedup_key(
+        {"target_value": "12.5 ± 0.5"}
+    )
 
-    # 4. Bacteria: parentheses without collection ID, S.aureus -> S. aureus, and expanded collection IDs
+    # 4. Bacteria: parentheses without collection ID, S.aureus -> S. aureus, and expanded collection
+    # IDs
     assert _record_dedup_key({"bacteria": "S. aureus (MSSA)"}) == _record_dedup_key(
         {"bacteria": "S. aureus MSSA"}
     )
@@ -1015,7 +1100,9 @@ def test_prepare_input_and_state_caches_are_thread_safe(tmp_path):
 def test_iupac_compound_id_items_negative_cache_timeout_and_expanded_solvents(monkeypatch):
     chemistry._IUPAC_CACHE.clear()
     chemistry._IUPAC_NEGATIVE_CACHE.clear()
-    monkeypatch.setattr("ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java")
+    monkeypatch.setattr(
+        "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+    )
 
     calls: list[list[str]] = []
 
@@ -1074,7 +1161,10 @@ def test_iupac_compound_id_items_negative_cache_timeout_and_expanded_solvents(mo
             "triethylamine, and trifluoroacetic acid."
         )
         assert chemistry.is_iupac_applicable(reagents) is False
-        assert chemistry.is_iupac_applicable(f"{reagents} Product: 2-chloro-6-fluorophenyl analog.") is True
+        assert (
+            chemistry.is_iupac_applicable(f"{reagents} Product: 2-chloro-6-fluorophenyl analog.")
+            is True
+        )
     finally:
         chemistry._IUPAC_CACHE.clear()
         chemistry._IUPAC_NEGATIVE_CACHE.clear()

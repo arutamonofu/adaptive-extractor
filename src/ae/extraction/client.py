@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
@@ -81,20 +82,50 @@ class ExtractionClient:
         self._history_recorder: Optional[LLMHistoryRecorder] = (
             LLMHistoryRecorder() if self.save_llm_history else None
         )
+        self._billing_recorder: LLMHistoryRecorder = (
+            self._history_recorder
+            if self._history_recorder is not None
+            else LLMHistoryRecorder(max_in_memory_entries=1)
+        )
         self._callback_handler: Optional[ExtractionHistoryCallbackHandler] = None
+        self._billing_callback_handler: Optional[ExtractionHistoryCallbackHandler] = None
 
     @classmethod
-    def from_settings(cls, settings: Any) -> "ExtractionClient":
+    def from_settings(
+        cls,
+        settings: Any,
+        *,
+        dataset: Optional[str] = None,
+        dataset_root: Optional[Union[str, Path]] = None,
+        pdf_dir: Optional[Union[str, Path]] = None,
+        ingestion_dir: Optional[Union[str, Path]] = None,
+    ) -> "ExtractionClient":
         """Instantiate ExtractionClient directly from application Settings."""
         paths = getattr(settings, "paths", None)
         return cls(
             config=settings.extraction,
             circuit_breaker_config=settings.circuit_breaker,
             config_path=getattr(settings, "config_path", None),
-            dataset=getattr(paths, "dataset", None) if paths is not None else None,
-            dataset_root=getattr(paths, "dataset_root", None) if paths is not None else None,
-            pdf_dir=getattr(paths, "pdf_dir", None) if paths is not None else None,
-            ingestion_dir=getattr(paths, "ingestion_dir", None) if paths is not None else None,
+            dataset=(
+                dataset
+                if dataset is not None
+                else (getattr(paths, "dataset", None) if paths is not None else None)
+            ),
+            dataset_root=(
+                dataset_root
+                if dataset_root is not None
+                else (getattr(paths, "dataset_root", None) if paths is not None else None)
+            ),
+            pdf_dir=(
+                pdf_dir
+                if pdf_dir is not None
+                else (getattr(paths, "pdf_dir", None) if paths is not None else None)
+            ),
+            ingestion_dir=(
+                ingestion_dir
+                if ingestion_dir is not None
+                else (getattr(paths, "ingestion_dir", None) if paths is not None else None)
+            ),
         )
 
     @property
@@ -120,16 +151,33 @@ class ExtractionClient:
             self._callback_handler = ExtractionHistoryCallbackHandler(self._history_recorder)
         return self._callback_handler
 
+    def _get_effective_callback_handler(self) -> ExtractionHistoryCallbackHandler:
+        """Return active callback handler for disk logging or lightweight billing tracking."""
+        if self.save_llm_history and self._history_recorder is not None:
+            if self._callback_handler is None:
+                self._callback_handler = ExtractionHistoryCallbackHandler(self._history_recorder)
+            return self._callback_handler
+        if self._billing_callback_handler is None:
+            self._billing_callback_handler = ExtractionHistoryCallbackHandler(
+                self._billing_recorder
+            )
+        return self._billing_callback_handler
+
     def _record_lm_provider_entry(self, entry: Dict[str, Any]) -> None:
-        if self._history_recorder is not None:
-            self._history_recorder.record(entry)
+        self._billing_recorder.record(entry)
 
     def _attach_lm_provider_hook(self, provider: Any) -> None:
-        if not self.save_llm_history or self._history_recorder is None:
-            return
         if hasattr(provider, "set_history_hook") and callable(provider.set_history_hook):
             provider.set_history_hook(self._record_lm_provider_entry)
             self._lm_provider_hooked = True
+
+    def get_cost_summary(self) -> Dict[str, Any]:
+        """Return accumulated USD cost and token usage across all client calls."""
+        return self._billing_recorder.get_cost_summary()
+
+    def get_doc_cost(self, doc_id: str) -> float:
+        """Return accumulated USD cost recorded for ``doc_id``."""
+        return self._billing_recorder.get_doc_cost(doc_id)
 
     def start_history_session(
         self,
@@ -156,13 +204,10 @@ class ExtractionClient:
                 f"Initializing Extraction ChatModel: {self.llm_config.model} "
                 f"(provider={self.llm_config.provider})"
             )
-            handler = self.get_callback_handler()
-            if handler is not None:
-                self._chat_model = create_chat_model(
-                    self.llm_config, callbacks=[handler], max_retries=1
-                )
-            else:
-                self._chat_model = create_chat_model(self.llm_config, max_retries=1)
+            handler = self._get_effective_callback_handler()
+            self._chat_model = create_chat_model(
+                self.llm_config, callbacks=[handler], max_retries=1
+            )
         return self._chat_model
 
     def _build_optional_chat_model(self, spec: Optional[Any]) -> Optional[BaseChatModel]:
@@ -173,29 +218,102 @@ class ExtractionClient:
             api_client = getattr(self.extraction_config, "api_client", None)
             enable_cache = bool(getattr(self.extraction_config, "enable_cache", False))
             resolved_spec = spec
+            from pydantic import SecretStr
+
+            from ae.core.config.llm_settings import (
+                ApiConfig,
+                GeminiInstanceConfig,
+                resolve_env_api_key,
+            )
+
             base_api = getattr(self.llm_config, "api", None)
             base_api_key = getattr(base_api, "api_key", None) if base_api is not None else None
-            spec_api = getattr(spec, "api", None)
-            if (
-                base_api_key
-                and spec_api is not None
-                and getattr(spec_api, "api_key", None) is None
-                and hasattr(spec, "model_copy")
-                and hasattr(spec_api, "model_copy")
-            ):
-                resolved_spec = spec.model_copy(
-                    update={"api": spec_api.model_copy(update={"api_key": base_api_key})}
-                )
+            base_url = getattr(base_api, "base_url", None) if base_api is not None else None
+            base_gemini = getattr(self.llm_config, "gemini", None)
+            base_gemini_key = (
+                getattr(base_gemini, "api_key", None) if base_gemini is not None else None
+            )
+            base_provider = str(getattr(self.llm_config, "provider", "") or "").strip().lower()
+            spec_provider = str(getattr(spec, "provider", "") or "").strip().lower()
+
+            if spec_provider in ("api", "openrouter") and hasattr(spec, "model_copy"):
+                spec_api = getattr(spec, "api", None)
+                if spec_api is None:
+                    default_max_tokens = (
+                        getattr(base_api, "max_tokens", None)
+                        or getattr(base_gemini, "max_output_tokens", None)
+                        or 8192
+                    )
+                    inherited_base_url = base_url if spec_provider == base_provider else None
+                    spec_api = ApiConfig(
+                        max_tokens=int(default_max_tokens),
+                        base_url=inherited_base_url,
+                    )
+                elif (
+                    getattr(spec_api, "base_url", None) is None
+                    and spec_provider == base_provider
+                    and base_url
+                    and hasattr(spec_api, "model_copy")
+                ):
+                    spec_api = spec_api.model_copy(update={"base_url": base_url})
+
+                spec_base_url = getattr(spec_api, "base_url", None)
+                if getattr(spec_api, "api_key", None) is None and hasattr(spec_api, "model_copy"):
+                    if (
+                        base_api_key is not None
+                        and spec_provider == base_provider
+                        and (base_url or "") == (spec_base_url or "")
+                    ):
+                        spec_api = spec_api.model_copy(update={"api_key": base_api_key})
+                    else:
+                        env_key = resolve_env_api_key(
+                            spec_provider,
+                            model=getattr(spec, "model", None),
+                            base_url=spec_base_url,
+                        )
+                        if env_key:
+                            spec_api = spec_api.model_copy(
+                                update={"api_key": SecretStr(env_key)}
+                            )
+                resolved_spec = spec.model_copy(update={"api": spec_api})
+            elif spec_provider == "gemini" and hasattr(spec, "gemini"):
+                spec_gem = getattr(spec, "gemini", None)
+                if (spec_gem is None or getattr(spec_gem, "api_key", None) is None) and hasattr(
+                    spec, "model_copy"
+                ):
+                    resolved_gem_key = (
+                        base_gemini_key
+                        if base_provider == "gemini" and base_gemini_key is not None
+                        else None
+                    )
+                    if resolved_gem_key is None:
+                        env_key = resolve_env_api_key(
+                            spec_provider,
+                            model=getattr(spec, "model", None),
+                        ) or os.getenv("GOOGLE_API_KEY")
+                        if env_key:
+                            resolved_gem_key = SecretStr(env_key)
+                    if resolved_gem_key is not None:
+                        if spec_gem is None:
+                            resolved_spec = spec.model_copy(
+                                update={"gemini": GeminiInstanceConfig(api_key=resolved_gem_key)}
+                            )
+                        elif hasattr(spec_gem, "model_copy"):
+                            resolved_spec = spec.model_copy(
+                                update={
+                                    "gemini": spec_gem.model_copy(
+                                        update={"api_key": resolved_gem_key}
+                                    )
+                                }
+                            )
             inst_cfg = resolved_spec.to_instance_config(
                 api_client=api_client,
                 enable_cache=enable_cache,
             )
         else:
             inst_cfg = spec
-        handler = self.get_callback_handler()
-        if handler is not None:
-            return create_chat_model(inst_cfg, callbacks=[handler], max_retries=1)
-        return create_chat_model(inst_cfg, max_retries=1)
+        handler = self._get_effective_callback_handler()
+        return create_chat_model(inst_cfg, callbacks=[handler], max_retries=1)
 
     def get_agent_chat_model(self) -> Optional[BaseChatModel]:
         """Get or lazily initialize optional ChatModel for agent tool-routing node."""

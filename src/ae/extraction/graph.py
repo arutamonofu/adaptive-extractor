@@ -9,13 +9,12 @@ import json
 import logging
 import math
 import operator
-import os
 import random
 import re
 import ssl
-import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import (
     Annotated,
@@ -42,7 +41,15 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    create_model,
+    model_validator,
+)
 
 from ae.core.config.settings import Settings
 from ae.core.llm.circuit_breaker import CircuitBreakerError
@@ -66,9 +73,16 @@ from ae.core.schema.tools import (
     normalize_tool_spec,
 )
 from ae.core.storage.documents import DocumentRepository
+from ae.core.utils import (
+    atomic_write_text as _atomic_write_text,
+)
+from ae.core.utils import (
+    get_doc_file_lock as _get_doc_file_lock,
+)
 from ae.extraction.sanity import (
     SanityCheckConfig,
     StructuredOutputSanityError,
+    check_source_grounding,
     validate_output_field_validators,
     validate_structured_output_sanity,
 )
@@ -118,7 +132,9 @@ def _is_parse_or_truncation_error(exc: Exception) -> bool:
     if isinstance(exc, (OutputParserException, ValidationError, json.JSONDecodeError)):
         return True
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("unterminated", "eof while parsing", "truncat", "jsondecodeerror"))
+    return any(
+        tok in msg for tok in ("unterminated", "eof while parsing", "truncat", "jsondecodeerror")
+    )
 
 
 _TRUNCATION_FINISH_REASONS = frozenset(
@@ -201,12 +217,28 @@ def _is_truncation_error(exc: BaseException) -> bool:
 class _FinishReasonCallbackHandler(BaseCallbackHandler):
     """Lightweight callback handler capturing LLM finish_reason into log context."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._attempt_state = threading.local()
+
+    def reset_attempt_state(self) -> None:
+        self._attempt_state.last_finish_reason = None
+
+    def get_attempt_state(self) -> Dict[str, Any]:
+        return {
+            "callback_invoked": False,
+            "last_run_id": None,
+            "llm_error_recorded_run_id": None,
+            "last_finish_reason": getattr(self._attempt_state, "last_finish_reason", None),
+        }
+
     def on_llm_start(
         self,
         serialized: Dict[str, Any],
         prompts: list[str],
         **kwargs: Any,
     ) -> None:
+        self._attempt_state.last_finish_reason = None
         update_extraction_log_context(last_finish_reason=None)
 
     def on_chat_model_start(
@@ -215,6 +247,7 @@ class _FinishReasonCallbackHandler(BaseCallbackHandler):
         messages: list[list[BaseMessage]],
         **kwargs: Any,
     ) -> None:
+        self._attempt_state.last_finish_reason = None
         update_extraction_log_context(last_finish_reason=None)
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
@@ -253,6 +286,7 @@ class _FinishReasonCallbackHandler(BaseCallbackHandler):
                 if finish_reason is not None:
                     break
         if finish_reason is not None:
+            self._attempt_state.last_finish_reason = finish_reason
             update_extraction_log_context(last_finish_reason=finish_reason)
 
 
@@ -329,6 +363,28 @@ def _extract_record_model(output_model: Type[BaseModel]) -> Optional[Type[BaseMo
     return None
 
 
+def _extract_records_from_result(raw_res: Any) -> list[Any]:
+    """Extract a list of records from BaseModel, dict, or bare list outputs."""
+    if raw_res is None:
+        return []
+    if isinstance(raw_res, dict):
+        recs = raw_res.get("records")
+        if recs is None:
+            recs = raw_res.get("experiments")
+        return list(recs or [])
+    if isinstance(raw_res, list):
+        if len(raw_res) == 1 and isinstance(raw_res[0], dict):
+            if "records" in raw_res[0]:
+                return list(raw_res[0].get("records") or [])
+            if "experiments" in raw_res[0]:
+                return list(raw_res[0].get("experiments") or [])
+        return list(raw_res)
+    recs = getattr(raw_res, "records", None)
+    if recs is None:
+        recs = getattr(raw_res, "experiments", None)
+    return list(recs or [])
+
+
 def _tool_output_has_error(output: str) -> bool:
     """Return True if a domain tool output string represents an error or non-empty errors list."""
     stripped = output.strip()
@@ -372,47 +428,6 @@ _COLLECTION_ID_RE = re.compile(
     r"\b(CGMCC|CCTCC|NCIMB|ATCC|MTCC|NCTC|CMCC|NBRC|NCIM|KCTC|BCRC|KCCM|CECT|PTCC|DSM|JCM|CIP|LMG|CCM)\s*[-#]?\s*([A-Za-z0-9]+)\b",
     re.IGNORECASE,
 )
-
-_DOC_FILE_LOCKS: dict[Path, threading.Lock] = {}
-_DOC_FILE_LOCKS_GUARD = threading.Lock()
-
-
-def _get_doc_file_lock(path: Path) -> threading.Lock:
-    """Return a per-file threading.Lock for coordinating disk reads/writes."""
-    resolved = path.resolve()
-    with _DOC_FILE_LOCKS_GUARD:
-        lock = _DOC_FILE_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.Lock()
-            _DOC_FILE_LOCKS[resolved] = lock
-        return lock
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via a sibling temporary file and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_file.write(content)
-            tmp_file.flush()
-            tmp_path = Path(tmp_file.name)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-
 
 @functools.lru_cache(maxsize=1)
 def _get_unit_registry() -> Any:
@@ -617,6 +632,7 @@ def _normalize_value_unit_pairs(
 
     for unit_key, raw_unit in raw_dict.items():
         uk_l = str(unit_key).lower()
+        candidate_val_lowers: tuple[str, ...]
         if uk_l in ("unit", "units"):
             candidate_val_lowers = ("value",)
         elif uk_l.endswith("_unit"):
@@ -677,6 +693,8 @@ def _record_dedup_key(
     else:
         return repr(record)
     norm_data = _normalize_for_dedup(data, unit_pairs=unit_pairs)
+    if isinstance(norm_data, dict):
+        norm_data.pop("source_evidence", None)
     if dedup_key_fields and isinstance(norm_data, dict):
         projected = {f: norm_data.get(f) for f in dedup_key_fields}
         has_non_empty_key = any(
@@ -778,7 +796,9 @@ def _classify_visual_outcome(
     if ref_block is None or "*[Parsing failed]*" in ref_block:
         return "failed", False
 
-    unparsed_in_block = {m.group("id").strip() for m in _UNPARSED_ELEMENT_TAG_RE.finditer(ref_block)}
+    unparsed_in_block = {
+        m.group("id").strip() for m in _UNPARSED_ELEMENT_TAG_RE.finditer(ref_block)
+    }
     has_partial_note = f"[Partial parse for {root_id}" in out
 
     if is_sub:
@@ -809,6 +829,16 @@ def _merge_tool_visuals_into_document(
     return updated
 
 
+class EntityManifest(BaseModel):
+    """Lightweight manifest of unique target entities before bounded extraction batches."""
+
+    entities: list[str] = Field(
+        default_factory=list,
+        description="Ordered unique target entity identifiers/names present in the document.",
+    )
+    notes: Optional[str] = Field(default=None, description="Optional brief scope note.")
+
+
 class ExtractionState(TypedDict):
     """State for multi-turn extraction agent with tool calling."""
 
@@ -824,6 +854,7 @@ class ExtractionState(TypedDict):
     visual_attempt_counts: NotRequired[dict[str, int]]
     tool_results: NotRequired[Annotated[list[dict[str, Any]], operator.add]]
     executed_tool_signatures: NotRequired[list[str]]
+    failed_tool_sig_counts: NotRequired[dict[str, int]]
     non_visual_tools_called_since_doc_change: NotRequired[list[str]]
     last_turn_had_non_visual: NotRequired[bool]
     last_turn_had_tool_error: NotRequired[bool]
@@ -836,18 +867,22 @@ class ExtractionState(TypedDict):
 
 
 class ExtractionGraph:
-    """LangGraph ReAct extraction workflow.
-
-    Workflow:
-      START -> prepare_input -> (conditional: agent_node vs structured_output_node)
-                                      |
-                                      +--> agent_node -> (conditional: tool_node vs structured_output_node)
-                                                               |
-                                            tool_node <--------+
-                                                |
-                                                +--> (conditional: agent_node vs structured_output_node)
-      structured_output_node -> END
-    """
+    (
+        "LangGraph ReAct extraction workflow.\n"
+        "\n"
+        "    Workflow:\n"
+        "      START -> prepare_input -> (conditional: agent_node vs structured_output_node)\n"
+        "                                      |\n"
+        "                                      +--> agent_node -> (conditional: tool_node vs "
+        "structured_output_node)\n"
+        "                                                               |\n"
+        "                                            tool_node <--------+\n"
+        "                                                |\n"
+        "                                                +--> (conditional: agent_node vs "
+        "structured_output_node)\n"
+        "      structured_output_node -> END\n"
+        "    "
+    )
 
     def __init__(
         self,
@@ -859,6 +894,7 @@ class ExtractionGraph:
         ingestion_dir: Optional[Path] = None,
         max_retries: int = 5,
         retry_delay: float = 2.0,
+        inter_batch_delay: float = 0.0,
         structured_output_batch_size: int = 0,
         max_structured_output_batches: int = 50,
         use_streaming: bool = True,
@@ -877,6 +913,14 @@ class ExtractionGraph:
         schema_config: Optional[Any] = None,
         dedup_key_fields: Optional[Sequence[str]] = None,
         unit_pairs: Optional[Sequence[tuple[str, str]]] = None,
+        enable_source_tracking: bool = False,
+        source_tracking_policy: str = "warn",
+        tool_routing_demos: Optional[Sequence[Dict[str, Any]]] = None,
+        extraction_demos: Optional[Sequence[Dict[str, Any]]] = None,
+        manifest_first_batching: bool = False,
+        manifest_batch_size: int = 8,
+        distilled_field_descriptions: Optional[Dict[str, str]] = None,
+        include_schema_descriptions: bool = False,
     ) -> None:
         self.llm = llm
         self.agent_llm = agent_llm
@@ -926,6 +970,7 @@ class ExtractionGraph:
         self.document_repo = DocumentRepository(self.ingestion_dir)
         self.max_retries = max(0, int(max_retries))
         self.retry_delay = max(0.0, float(retry_delay))
+        self.inter_batch_delay = max(0.0, float(inter_batch_delay))
         self.structured_output_batch_size = max(0, int(structured_output_batch_size))
         self.max_structured_output_batches = max(1, int(max_structured_output_batches))
         self.use_streaming = use_streaming
@@ -933,6 +978,28 @@ class ExtractionGraph:
         self.enable_field_validators = bool(enable_field_validators)
         self.agent_thinking_level = agent_thinking_level
         self.enable_record_dedup = bool(enable_record_dedup)
+        self.enable_source_tracking = bool(enable_source_tracking)
+        self.source_tracking_policy = (
+            str(source_tracking_policy or "warn").strip().lower()
+            if str(source_tracking_policy or "warn").strip().lower() in ("warn", "repair")
+            else "warn"
+        )
+        self.tool_routing_demos: list[dict[str, Any]] = [
+            dict(d) for d in (tool_routing_demos or []) if isinstance(d, dict)
+        ]
+        self.extraction_demos: list[dict[str, Any]] = [
+            dict(d) for d in (extraction_demos or []) if isinstance(d, dict)
+        ]
+        self.manifest_first_batching = bool(manifest_first_batching)
+        self.manifest_batch_size = max(1, int(manifest_batch_size or 8))
+        self.include_schema_descriptions = bool(include_schema_descriptions)
+        self.distilled_field_descriptions: dict[str, str] = {
+            str(k): str(v)
+            for k, v in (distilled_field_descriptions or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        self._last_source_tracking: dict[str, dict[str, Any]] = {}
+        self._source_tracked_model_cache: dict[Type[BaseModel], Type[BaseModel]] = {}
         self._sanity_config = SanityCheckConfig(
             enabled=self.enable_sanity_checks,
             check_field_validators=self.enable_field_validators,
@@ -1077,7 +1144,10 @@ class ExtractionGraph:
 
     @staticmethod
     def _format_tool_results_section(state: ExtractionState) -> str:
-        """Format computed non-visual tool outputs as an authoritative section for structured extraction."""
+        (
+            "Format computed non-visual tool outputs as an authoritative section for structured "
+            "extraction."
+        )
         results = state.get("tool_results") or []
         if not results:
             return ""
@@ -1126,7 +1196,9 @@ class ExtractionGraph:
                 kept_items: list[Any] = []
                 for item in parsed[key]:
                     if isinstance(item, dict):
-                        norm_cid = ExtractionGraph._normalize_tool_compound_id(item.get("compound_id"))
+                        norm_cid = ExtractionGraph._normalize_tool_compound_id(
+                            item.get("compound_id")
+                        )
                         norm_role = ExtractionGraph._normalize_tool_component_role(
                             item.get("component_role")
                         )
@@ -1183,6 +1255,18 @@ class ExtractionGraph:
         """Return the latest in-memory document text recorded for doc_id, if any."""
         with self._state_cache_lock:
             return self._last_document_texts.get(doc_id)
+
+    def get_last_source_tracking(self, doc_id: str) -> Optional[dict[str, Any]]:
+        """Return the latest deterministic source grounding report for doc_id, if any."""
+        with self._state_cache_lock:
+            rep = self._last_source_tracking.get(doc_id)
+            return dict(rep) if isinstance(rep, dict) else None
+
+    def clear_last_source_tracking(self, doc_id: Optional[str]) -> None:
+        """Clear any cached source tracking report for doc_id."""
+        key = (doc_id or "").strip() or "unknown_document"
+        with self._state_cache_lock:
+            self._last_source_tracking.pop(key, None)
 
     def _record_history_event(
         self,
@@ -1313,7 +1397,15 @@ class ExtractionGraph:
 
             has_default = "default" in info and info["default"] is not None
             is_required = bool(info.get("required"))
-            desc = info.get("description") if include_descriptions else None
+            raw_desc = (
+                (self.distilled_field_descriptions.get(name) or info.get("description"))
+                if include_descriptions
+                else None
+            )
+            desc: Optional[str] = None
+            if isinstance(raw_desc, str) and raw_desc.strip():
+                clean_desc = re.sub(r"\s+", " ", raw_desc.strip())
+                desc = clean_desc if len(clean_desc) <= 500 else clean_desc[:497] + "..."
 
             if not is_required and not has_default and not constraint_parts and not desc:
                 plain_optional_names.append(f"`{name}`")
@@ -1347,7 +1439,10 @@ class ExtractionGraph:
     ) -> str:
         """Build a stable system prompt prefix aligned across agent and structured output calls."""
         cleaned_inst = (sys_inst or "").strip()
-        schema_summary = self._format_schema_summary(include_descriptions=False)
+        include_descs = bool(
+            self.include_schema_descriptions or self.distilled_field_descriptions
+        )
+        schema_summary = self._format_schema_summary(include_descriptions=include_descs)
         domain_tools_policy = (
             self._format_domain_tools_policy(self._domain_tool_providers)
             if include_tool_policies
@@ -1425,21 +1520,28 @@ class ExtractionGraph:
             else:
                 doc_id = "unknown_document"
 
-        # Read latest document markdown from disk (resetting from Stage 02 manifest stubs if available
-        # so inference/validation starts clean while reusing cached 04_parse_visuals/ for 0 VLM tokens)
+        # Read latest document markdown from disk (resetting from Stage 02 manifest stubs if
+        # available
+        # so inference/validation starts clean while reusing cached 04_parse_visuals/ for 0 VLM
+        # tokens)
         doc_file = self.document_repo._find_document_path(doc_id, self.ingestion_dir)
 
         if doc_file and doc_file.exists():
             try:
-                manifest_md_file = doc_file.parent / "02_manifest_visuals" / "manifest_enriched_text.md"
+                manifest_md_file = (
+                    doc_file.parent / "02_manifest_visuals" / "manifest_enriched_text.md"
+                )
                 with _get_doc_file_lock(doc_file):
                     if manifest_md_file.is_file() and manifest_md_file.stat().st_size > 0:
                         raw_text = manifest_md_file.read_text(encoding="utf-8")
-                        existing_doc = doc_file.read_text(encoding="utf-8") if doc_file.exists() else None
+                        existing_doc = (
+                            doc_file.read_text(encoding="utf-8") if doc_file.exists() else None
+                        )
                         if existing_doc != raw_text:
                             _atomic_write_text(doc_file, raw_text)
                         logger.debug(
-                            f"Reset document '{doc_id}' from clean manifest stubs {manifest_md_file}"
+                            f"Reset document '{doc_id}' from clean manifest stubs "
+                            f"{manifest_md_file}"
                         )
                     else:
                         raw_text = doc_file.read_text(encoding="utf-8")
@@ -1475,6 +1577,7 @@ class ExtractionGraph:
             "visual_attempt_counts": dict(state.get("visual_attempt_counts", {})),
             "visual_attempts": int(state.get("visual_attempts", 0)),
             "executed_tool_signatures": list(state.get("executed_tool_signatures", [])),
+            "failed_tool_sig_counts": dict(state.get("failed_tool_sig_counts", {})),
             "non_visual_tools_called_since_doc_change": list(
                 state.get("non_visual_tools_called_since_doc_change", [])
             ),
@@ -1502,6 +1605,28 @@ class ExtractionGraph:
             return "agent"
         return "structured_output"
 
+    def _active_callback_handler(self) -> Any:
+        return (
+            self._callback_handler
+            if self._callback_handler is not None
+            else self._finish_reason_handler
+        )
+
+    def _get_attempt_telemetry(self) -> dict[str, Any]:
+        ctx = get_extraction_log_context()
+        cb_state = self._active_callback_handler().get_attempt_state()
+        return {
+            "callback_invoked": bool(
+                ctx.get("callback_invoked") or cb_state.get("callback_invoked")
+            ),
+            "last_run_id": ctx.get("last_run_id") or cb_state.get("last_run_id"),
+            "llm_error_recorded_run_id": (
+                ctx.get("llm_error_recorded_run_id") or cb_state.get("llm_error_recorded_run_id")
+            ),
+            "last_finish_reason": ctx.get("last_finish_reason")
+            or cb_state.get("last_finish_reason"),
+        }
+
     def _invoke_with_retry(
         self,
         operation_name: str,
@@ -1516,6 +1641,7 @@ class ExtractionGraph:
         last_exc: Optional[Exception] = None
 
         for attempt in range(1, total_attempts + 1):
+            self._active_callback_handler().reset_attempt_state()
             update_extraction_log_context(
                 attempt=attempt,
                 callback_invoked=False,
@@ -1528,23 +1654,30 @@ class ExtractionGraph:
                 return fn()
             except Exception as exc:
                 last_exc = exc
-                ctx = get_extraction_log_context()
-                last_run_id = ctx.get("last_run_id")
-                err_run_id = ctx.get("llm_error_recorded_run_id")
-                callback_invoked = bool(ctx.get("callback_invoked"))
+                telemetry = self._get_attempt_telemetry()
+                last_run_id = telemetry.get("last_run_id")
+                err_run_id = telemetry.get("llm_error_recorded_run_id")
+                callback_invoked = bool(telemetry.get("callback_invoked"))
                 if self.history_recorder is not None and (
                     err_run_id is None or err_run_id != last_run_id
                 ):
-                    is_post_validation = isinstance(exc, StructuredOutputSanityError) or callback_invoked
+                    is_post_validation = (
+                        isinstance(exc, StructuredOutputSanityError) or callback_invoked
+                    )
                     self._record_history_event(
                         status="error",
                         stage="post_validation_error" if is_post_validation else None,
                         error=exc,
-                        latency_s=0.0 if is_post_validation else round(time.perf_counter() - call_start, 4),
+                        latency_s=0.0
+                        if is_post_validation
+                        else round(time.perf_counter() - call_start, 4),
                         attempt=attempt,
                         llm_run_id=last_run_id,
                     )
-                if stop_on_truncation and _is_truncation_error(exc):
+                is_trunc = _is_truncation_error(exc) or _is_truncation_finish_reason(
+                    telemetry.get("last_finish_reason")
+                )
+                if stop_on_truncation and is_trunc:
                     raise
                 if attempt >= total_attempts or not _is_retryable_error(exc):
                     raise
@@ -1563,7 +1696,8 @@ class ExtractionGraph:
                     time.sleep(delay)
                 else:
                     logger.warning(
-                        f"{operation_name} failed (attempt {attempt}/{total_attempts}): {exc}. Retrying..."
+                        f"{operation_name} failed (attempt {attempt}/{total_attempts}): {exc}. "
+                        "Retrying..."
                     )
 
         assert last_exc is not None
@@ -1575,7 +1709,10 @@ class ExtractionGraph:
         is_retry: bool,
         base_llm: Optional[Any] = None,
     ) -> Any:
-        """Raise temperature to at least 0.7 on retry/repair for real chat models that support it."""
+        (
+            "Raise temperature to at least 0.7 on retry/repair for real chat models that support "
+            "it."
+        )
         target_llm = base_llm if base_llm is not None else self.llm
         model_id = getattr(target_llm, "model", None) or getattr(target_llm, "model_name", None)
         base_temp = getattr(target_llm, "temperature", None)
@@ -1594,17 +1731,54 @@ class ExtractionGraph:
                 return runnable
         return runnable
 
-    def _deduplicate_output(self, result: Any) -> Any:
+    @staticmethod
+    def _build_aggregated_source_tracking(details: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """Build summary source-tracking metrics from index-aligned record details."""
+        normalized_details: list[dict[str, Any]] = []
+        grounded_count = 0
+        ungrounded_indices: list[int] = []
+        missing_count = 0
+        for new_idx, entry in enumerate(details):
+            copy_entry = dict(entry)
+            copy_entry["index"] = new_idx
+            normalized_details.append(copy_entry)
+            status = copy_entry.get("status")
+            if status == "grounded":
+                grounded_count += 1
+            else:
+                ungrounded_indices.append(new_idx)
+                if status == "missing_evidence":
+                    missing_count += 1
+        total_recs = len(normalized_details)
+        return {
+            "total_records": total_recs,
+            "grounded_count": grounded_count,
+            "ungrounded_count": len(ungrounded_indices),
+            "grounded_ratio": round(grounded_count / total_recs, 6) if total_recs > 0 else 1.0,
+            "ungrounded_indices": ungrounded_indices,
+            "missing_evidence_count": missing_count,
+            "details": normalized_details,
+        }
+
+    def _deduplicate_output(self, result: Any, *, doc_id: Optional[str] = None) -> Any:
         """Apply canonical record deduplication across all structured_output_node modes."""
         if not self.enable_record_dedup or result is None:
             return result
-        records = getattr(result, "records", None)
+        if isinstance(result, dict):
+            records = (
+                result.get("records")
+                if "records" in result
+                else result.get("experiments")
+            )
+        else:
+            records = getattr(result, "records", None)
         if not isinstance(records, list) or len(records) <= 1:
             return result
 
-        deduped: list[Any] = []
+        kept_records: list[Any] = []
+        kept_indices: list[int] = []
         seen_keys: set[str] = set()
-        for rec in records:
+        for orig_idx, rec in enumerate(records):
             key = _record_dedup_key(
                 rec,
                 dedup_key_fields=self.dedup_key_fields,
@@ -1612,18 +1786,29 @@ class ExtractionGraph:
             )
             if key not in seen_keys:
                 seen_keys.add(key)
-                deduped.append(rec)
+                kept_records.append(rec)
+                kept_indices.append(orig_idx)
 
-        if len(deduped) == len(records):
+        if len(kept_records) == len(records):
             return result
 
         logger.info(
-            f"Canonical post-deduplication removed {len(records) - len(deduped)} "
-            f"duplicate record(s) ({len(records)} -> {len(deduped)})"
+            f"Canonical post-deduplication removed {len(records) - len(kept_records)} "
+            f"duplicate record(s) ({len(records)} -> {len(kept_records)})"
         )
+        if doc_id:
+            with self._state_cache_lock:
+                prev_rep = self._last_source_tracking.get(doc_id)
+                if isinstance(prev_rep, dict):
+                    old_details = list(prev_rep.get("details") or [])
+                    if len(old_details) == len(records):
+                        filtered_details = [old_details[i] for i in kept_indices]
+                        self._last_source_tracking[doc_id] = self._build_aggregated_source_tracking(
+                            filtered_details
+                        )
         if isinstance(result, BaseModel):
-            return result.model_copy(update={"records": deduped})
-        return self.output_model(records=deduped)
+            return result.model_copy(update={"records": kept_records})
+        return self.output_model(records=kept_records)
 
     def _agent_node(self, state: ExtractionState) -> dict[str, Any]:
         """Invoke LLM with statically bound visual, domain, and terminal tools."""
@@ -1672,10 +1857,24 @@ class ExtractionGraph:
         model_with_tools = target_agent_llm.bind_tools(tools_to_bind, **bind_kwargs)
 
         is_retry = False
+        agent_messages = list(state["messages"])
+        routing_demos_block = self._format_tool_routing_demos()
+        if routing_demos_block:
+            if agent_messages and isinstance(agent_messages[0], SystemMessage):
+                base_sys = str(agent_messages[0].content or "")
+                agent_messages[0] = SystemMessage(
+                    content=f"{base_sys}\n\n{routing_demos_block}"
+                    if base_sys
+                    else routing_demos_block
+                )
+            else:
+                agent_messages = [SystemMessage(content=routing_demos_block), *agent_messages]
 
         def _call_agent() -> Any:
-            target = self._apply_retry_temperature(model_with_tools, is_retry, base_llm=target_agent_llm)
-            return target.invoke(state["messages"])
+            target = self._apply_retry_temperature(
+                model_with_tools, is_retry, base_llm=target_agent_llm
+            )
+            return target.invoke(agent_messages)
 
         def _on_agent_retry(_attempt: int, exc: Exception) -> None:
             nonlocal is_retry
@@ -1688,13 +1887,15 @@ class ExtractionGraph:
             _call_agent,
             on_retry=_on_agent_retry,
         )
-        if self.history_recorder is not None and not get_extraction_log_context().get("callback_invoked"):
+        if self.history_recorder is not None and not self._get_attempt_telemetry().get(
+            "callback_invoked"
+        ):
             self._record_history_event(
                 status="success",
                 node="agent_node",
                 stage="agent_node",
                 doc_id=state["doc_id"],
-                messages=state["messages"],
+                messages=agent_messages,
                 outputs=[getattr(response, "content", response)],
                 tool_calls=getattr(response, "tool_calls", None),
                 latency_s=round(time.perf_counter() - call_start, 4),
@@ -1746,7 +1947,10 @@ class ExtractionGraph:
 
         if norm_hint is not None:
             if norm_hint in attempted_hints.get(cleaned, set()):
-                return attempt_counts.get(f"{cleaned}::hint::{norm_hint}", 0) < self.max_visual_attempts
+                return (
+                    attempt_counts.get(f"{cleaned}::hint::{norm_hint}", 0)
+                    < self.max_visual_attempts
+                )
         return True
 
     def _eligible_unparsed_visuals(
@@ -1763,13 +1967,25 @@ class ExtractionGraph:
         seen: set[str] = set()
         for v in extract_unparsed_visual_ids(doc_text):
             if v not in seen and self._is_visual_call_eligible(
-                v, None, attempted_visuals, completed_visuals, partial_visuals, attempted_hints, attempt_counts
+                v,
+                None,
+                attempted_visuals,
+                completed_visuals,
+                partial_visuals,
+                attempted_hints,
+                attempt_counts,
             ):
                 eligible.append(v)
                 seen.add(v)
         for pv in partial_visuals:
             if pv not in seen and self._is_visual_call_eligible(
-                pv, None, attempted_visuals, completed_visuals, partial_visuals, attempted_hints, attempt_counts
+                pv,
+                None,
+                attempted_visuals,
+                completed_visuals,
+                partial_visuals,
+                attempted_hints,
+                attempt_counts,
             ):
                 eligible.append(pv)
                 seen.add(pv)
@@ -1778,7 +1994,7 @@ class ExtractionGraph:
     @staticmethod
     def _tracking_sets_from_state(
         state: ExtractionState,
-    ) -> tuple[set[str], set[str], dict[str, set[str]], dict[str, int], set[str]]:
+    ) -> tuple[set[str], set[str], set[str], dict[str, set[str]], dict[str, int]]:
         """Extract normalized tracking collections from ExtractionState."""
         attempted = set(state.get("attempted_visuals", []))
         completed = set(state.get("completed_visuals", []))
@@ -1845,7 +2061,9 @@ class ExtractionGraph:
         if not state.get("domain_reminder_sent", False):
             doc_text = state.get("document_text", "")
             active_names = {
-                p.name for p in self._active_domain_tools(doc_text) if getattr(p, "auto_remind", True)
+                p.name
+                for p in self._active_domain_tools(doc_text)
+                if getattr(p, "auto_remind", True)
             }
             called_names = set(state.get("non_visual_tools_called_since_doc_change", []))
             if active_names - called_names:
@@ -1889,6 +2107,7 @@ class ExtractionGraph:
         curr_visual_attempts = int(state.get("visual_attempts", 0))
         executed_sigs = list(state.get("executed_tool_signatures", []))
         executed_sigs_set = set(executed_sigs)
+        failed_tool_sig_counts: dict[str, int] = dict(state.get("failed_tool_sig_counts", {}))
         non_visual_called = list(state.get("non_visual_tools_called_since_doc_change", []))
         new_tool_results: list[dict[str, Any]] = []
         ran_non_visual = False
@@ -1907,7 +2126,11 @@ class ExtractionGraph:
                 else:
                     service = self._resolve_service()
                     tool = make_visual_parsing_tool(doc_id, service)
-                raw_ids = [str(v).strip() for v in (tool_args.get("visual_ids", []) or []) if str(v).strip()]
+                raw_ids = [
+                    str(v).strip()
+                    for v in (tool_args.get("visual_ids", []) or [])
+                    if str(v).strip()
+                ]
                 raw_hint = tool_args.get("target_hint")
                 norm_hint = _normalize_hint(raw_hint)
 
@@ -1941,7 +2164,8 @@ class ExtractionGraph:
                 if not eligible_ids:
                     if raw_ids:
                         res = (
-                            f"Visuals {raw_ids} have already been fully parsed, attempted with the same hint, "
+                            f"Visuals {raw_ids} have already been fully parsed, attempted with the "
+                            "same hint, "
                             f"or reached the retry limit."
                         )
                     else:
@@ -1954,13 +2178,19 @@ class ExtractionGraph:
                     curr_visual_attempts += 1
                     executed_batches.append((eligible_ids, norm_hint, res))
                     if skipped_ids:
-                        res = f"[Skipped already-completed/exhausted visuals: {skipped_ids}]\n\n{res}"
+                        res = (
+                            f"[Skipped already-completed/exhausted visuals: {skipped_ids}]\n\n{res}"
+                        )
             elif tool_name == "finalize_evidence":
                 res = "Evidence gathering finalized."
             elif tool_name in domain_tools_by_name:
                 sig = self._tool_call_signature(tool_name, tool_args)
+                fail_limit = max(1, int(self.max_visual_attempts))
                 if sig in executed_sigs_set:
-                    res = f"Tool `{tool_name}` with identical arguments was already executed."
+                    if failed_tool_sig_counts.get(sig, 0) >= fail_limit:
+                        res = f"Tool `{tool_name}` reached retry limit with identical arguments."
+                    else:
+                        res = f"Tool `{tool_name}` with identical arguments was already executed."
                 else:
                     tool_failed_completely = False
                     try:
@@ -1969,7 +2199,9 @@ class ExtractionGraph:
                             ran_non_visual_error = True
                         tool_failed_completely = _tool_output_completely_failed(res)
                     except Exception as exc:
-                        logger.warning(f"Domain tool '{tool_name}' failed for doc '{doc_id}': {exc}")
+                        logger.warning(
+                            f"Domain tool '{tool_name}' failed for doc '{doc_id}': {exc}"
+                        )
                         res = json.dumps({"error": f"Tool execution failed: {exc}"})
                         ran_non_visual_error = True
                         tool_failed_completely = True
@@ -1981,6 +2213,23 @@ class ExtractionGraph:
                         new_tool_results.append(
                             {"tool": tool_name, "args": tool_args, "output": res}
                         )
+                    else:
+                        fail_count = failed_tool_sig_counts.get(sig, 0) + 1
+                        failed_tool_sig_counts[sig] = fail_count
+                        if fail_count >= fail_limit:
+                            logger.warning(
+                                f"Domain tool '{tool_name}' failed {fail_count} times with "
+                                "identical "
+                                f"arguments for doc '{doc_id}'; stopping retries. Last output: "
+                                f"{res}"
+                            )
+                            executed_sigs.append(sig)
+                            executed_sigs_set.add(sig)
+                            if tool_name not in non_visual_called:
+                                non_visual_called.append(tool_name)
+                            res = (
+                                f"Tool `{tool_name}` reached retry limit with identical arguments."
+                            )
                     ran_non_visual = True
             else:
                 res = f"Tool {tool_name} not recognized."
@@ -2004,8 +2253,11 @@ class ExtractionGraph:
         with self._state_cache_lock:
             prev_disk = self._last_disk_texts.get(doc_id)
             if enriched_content and enriched_content != prev_disk:
-                updated_doc_text = enriched_content
                 self._last_disk_texts[doc_id] = enriched_content
+                if doc_id and not enriched_content.startswith(f"<!-- document_id: {doc_id} -->"):
+                    updated_doc_text = f"<!-- document_id: {doc_id} -->\n\n" + enriched_content
+                else:
+                    updated_doc_text = enriched_content
             else:
                 updated_doc_text = state["document_text"]
                 if tool_messages:
@@ -2013,7 +2265,8 @@ class ExtractionGraph:
                         updated_doc_text, tool_messages
                     )
 
-        # Classify each executed visual outcome after merging so partial/failed visuals remain retryable
+        # Classify each executed visual outcome after merging so partial/failed visuals remain
+        # retryable
         for eligible_ids, norm_hint, batch_res in executed_batches:
             for vid in eligible_ids:
                 root_id, is_sub = _split_visual_id(vid)
@@ -2089,7 +2342,9 @@ class ExtractionGraph:
                     newly_active_hint = f"\n\n{policy_txt}"
         elif not ran_non_visual and not executed_batches and not sent_reminder:
             curr_active = [
-                p for p in self._active_domain_tools(updated_doc_text) if getattr(p, "auto_remind", True)
+                p
+                for p in self._active_domain_tools(updated_doc_text)
+                if getattr(p, "auto_remind", True)
             ]
             pending_providers = [p for p in curr_active if p.name not in set(non_visual_called)]
             if pending_providers:
@@ -2102,7 +2357,8 @@ class ExtractionGraph:
                 )
                 newly_active_hint = (
                     f"[ACTION REQUIRED: {status_prefix}"
-                    f"({pending_names}) have not been called yet. Call `{pending_names}` before finalizing.]"
+                    f"({pending_names}) have not been called yet. Call `{pending_names}` before "
+                    "finalizing.]"
                 )
                 if policy_txt:
                     newly_active_hint += f"\n{policy_txt}"
@@ -2131,15 +2387,21 @@ class ExtractionGraph:
 
         if tool_messages:
             last_tool_msg = tool_messages[-1]
-            if is_domain_reminder_intercept and last_tool_msg.content == "Evidence gathering finalized.":
+            if (
+                is_domain_reminder_intercept
+                and last_tool_msg.content == "Evidence gathering finalized."
+            ):
                 combined_content = f"{newly_active_hint}{budget_note}"
             else:
                 hint_suffix = f"\n\n{newly_active_hint}" if newly_active_hint else ""
                 combined_content = f"{last_tool_msg.content}{hint_suffix}{budget_note}"
-            tool_messages[-1] = ToolMessage(
-                content=combined_content,
-                tool_call_id=last_tool_msg.tool_call_id,
-            )
+            if isinstance(last_tool_msg, ToolMessage):
+                tool_messages[-1] = ToolMessage(
+                    content=combined_content,
+                    tool_call_id=last_tool_msg.tool_call_id,
+                )
+            else:
+                tool_messages[-1] = HumanMessage(content=combined_content)
         elif is_domain_reminder_intercept and newly_active_hint:
             tool_messages.append(HumanMessage(content=f"{newly_active_hint}{budget_note}"))
 
@@ -2154,6 +2416,7 @@ class ExtractionGraph:
             "visual_attempt_counts": attempt_counts,
             "visual_attempts": curr_visual_attempts,
             "executed_tool_signatures": executed_sigs,
+            "failed_tool_sig_counts": failed_tool_sig_counts,
             "non_visual_tools_called_since_doc_change": non_visual_called,
             "last_turn_had_non_visual": ran_non_visual,
             "last_turn_had_tool_error": ran_non_visual_error,
@@ -2217,6 +2480,7 @@ class ExtractionGraph:
 
         tool_results_section = self._format_tool_results_section(state)
         tool_results_part = f"\n\n{tool_results_section}" if tool_results_section else ""
+        extraction_demos_block = self._format_extraction_demos()
 
         if doc_text and doc_text.strip():
             messages: list[BaseMessage] = []
@@ -2228,6 +2492,8 @@ class ExtractionGraph:
                     content=f"Document `{doc_id}`:\n\n{doc_text}{tool_results_part}"
                 )
             )
+            if extraction_demos_block:
+                messages.append(HumanMessage(content=extraction_demos_block))
             messages.append(HumanMessage(content=user_instruction))
             return messages
 
@@ -2243,6 +2509,8 @@ class ExtractionGraph:
             structured_messages.pop()
         if tool_results_section:
             structured_messages.append(HumanMessage(content=tool_results_section))
+        if extraction_demos_block:
+            structured_messages.append(HumanMessage(content=extraction_demos_block))
         if not structured_messages or not isinstance(structured_messages[-1], HumanMessage):
             structured_messages.append(HumanMessage(content=user_instruction))
         return structured_messages
@@ -2275,7 +2543,10 @@ class ExtractionGraph:
         return structured_model.invoke(messages)
 
     def _validate_structured_result(self, result: Any, state: ExtractionState) -> Any:
-        """Run domain-independent sanity checks and declarative field validators on parsed output."""
+        (
+            "Run domain-independent sanity checks and declarative field validators on parsed "
+            "output."
+        )
         if not self.enable_sanity_checks:
             if self.enable_field_validators:
                 return validate_output_field_validators(
@@ -2299,9 +2570,14 @@ class ExtractionGraph:
     def _format_sanity_retry_feedback(exc: Exception) -> str:
         """Build a concise, domain-independent corrective prompt suffix after a sanity failure."""
         return (
-            f"\n\n[CORRECTIVE INSTRUCTION: Your previous structured output failed a sanity check ({exc}). "
-            "Re-extract carefully from the document, ensuring all field values strictly match the schema "
-            "constraints and are grounded in the document text and language without extraneous or repeated "
+            "\n"
+            "\n"
+            f"[CORRECTIVE INSTRUCTION: Your previous structured output failed a sanity check ({exc}"
+            "). "
+            "Re-extract carefully from the document, ensuring all field values strictly match the "
+            "schema "
+            "constraints and are grounded in the document text and language without extraneous or "
+            "repeated "
             "hallucinated tokens.]"
         )
 
@@ -2397,6 +2673,7 @@ class ExtractionGraph:
             failed_items: list[str] = []
             for idx in batch_indices:
                 rec = records[idx]
+                dumped: Any
                 if isinstance(rec, BaseModel):
                     dumped = rec.model_dump(mode="json")
                 elif isinstance(rec, dict):
@@ -2447,9 +2724,14 @@ class ExtractionGraph:
 
             batch_set = set(batch_indices)
             for item in getattr(repair_res, "repairs", None) or []:
-                idx = getattr(item, "index", None)
+                repair_idx = getattr(item, "index", None)
                 patches_obj = getattr(item, "patches", None)
-                if idx not in batch_set or patches_obj is None:
+                if (
+                    not isinstance(repair_idx, int)
+                    or isinstance(repair_idx, bool)
+                    or repair_idx not in batch_set
+                    or patches_obj is None
+                ):
                     continue
                 if isinstance(patches_obj, BaseModel):
                     raw_patch = patches_obj.model_dump(mode="python")
@@ -2469,23 +2751,23 @@ class ExtractionGraph:
 
                 if not patch_updates:
                     continue
-                existing = patched_records[idx]
+                existing = patched_records[repair_idx]
                 if isinstance(existing, BaseModel):
                     merged_data = existing.model_dump(mode="python")
                     merged_data.update(patch_updates)
                     try:
-                        patched_records[idx] = type(existing).model_validate(merged_data)
+                        patched_records[repair_idx] = type(existing).model_validate(merged_data)
                         applied += 1
                     except ValidationError as val_exc:
                         logger.warning(
                             f"Rejected invalid local repair patch for doc "
-                            f"'{state.get('doc_id', '')}' record {idx}: {val_exc}"
+                            f"'{state.get('doc_id', '')}' record {repair_idx}: {val_exc}"
                         )
                         continue
                 elif isinstance(existing, dict):
                     merged_dict = dict(existing)
                     merged_dict.update(patch_updates)
-                    patched_records[idx] = merged_dict
+                    patched_records[repair_idx] = merged_dict
                     applied += 1
 
         if applied == 0:
@@ -2524,10 +2806,11 @@ class ExtractionGraph:
                     raise
                 except Exception as repair_err:
                     logger.warning(
-                        f"Local record repair failed for doc '{state.get('doc_id', '')}': {repair_err}"
+                        f"Local record repair failed for doc '{state.get('doc_id', '')}': "
+                        f"{repair_err}"
                     )
                     break
-            raise exc
+            raise
 
     def _format_batch_cursor_index(
         self,
@@ -2599,12 +2882,517 @@ class ExtractionGraph:
         )
         return header + "\n" + "\n".join(cursor_entries)
 
+    def _format_tool_routing_demos(self) -> str:
+        """Format compact routing-isolated tool demos for _agent_node only."""
+        if not self.tool_routing_demos:
+            return ""
+        lines = [
+            "TOOL ROUTING EXAMPLES (tool/visual selection guidance; do NOT alter finalize_evidence "
+            "rules):"
+        ]
+        for idx, demo in enumerate(self.tool_routing_demos[:5], 1):
+            cue = str(demo.get("cue") or demo.get("context") or "").strip()[:160]
+            action = str(demo.get("action") or demo.get("tool") or "").strip()[:160]
+            why = str(demo.get("rationale") or "").strip()[:140]
+            part = f"{idx}. Cue: {cue} -> Call: {action}"
+            if why:
+                part += f" ({why})"
+            lines.append(part)
+        return "\n".join(lines)
+
+    def _format_extraction_demos(self) -> str:
+        """Format compact extraction demos for structured_output_node only."""
+        if not self.extraction_demos:
+            return ""
+        lines = ["EXTRACTION EXAMPLES (compact; match target schema format):"]
+        for idx, demo in enumerate(self.extraction_demos[:5], 1):
+            snippet = str(demo.get("input_snippet") or demo.get("context") or "").strip()[:220]
+            output = demo.get("record") or demo.get("output") or {}
+            out_json = (
+                json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+                if isinstance(output, (dict, list))
+                else str(output)
+            )[:280]
+            lines.append(f"{idx}. Text: {snippet}\n   Record: {out_json}")
+        return "\n".join(lines)
+
+    def _get_source_tracked_output_model(self) -> tuple[Type[BaseModel], bool]:
+        """Return wrapper container model adding optional `source_evidence` if enabled."""
+        if not self.enable_source_tracking:
+            return self.output_model, False
+        record_model = _extract_record_model(self.output_model)
+        if record_model is None:
+            return self.output_model, False
+        with self._state_cache_lock:
+            cached = self._source_tracked_model_cache.get(self.output_model)
+            if cached is not None:
+                return cached, True
+            tracked_rec = create_model(
+                f"{record_model.__name__}WithSource",
+                __base__=record_model,
+                source_evidence=(
+                    Optional[str],
+                    Field(
+                        default=None,
+                        description=(
+                            "Short verbatim anchor quote (<=12 words) or visual/table ID "
+                            "(e.g. Table_1, Scheme_2) grounding this record in the document."
+                        ),
+                    ),
+                ),
+            )
+            orig_records_field = self.output_model.model_fields.get("records")
+            records_alias = (
+                orig_records_field.validation_alias
+                if orig_records_field is not None
+                and orig_records_field.validation_alias is not None
+                else AliasChoices("records", "experiments")
+            )
+            tracked_container = create_model(
+                f"{self.output_model.__name__}WithSource",
+                __base__=self.output_model,
+                records=(
+                    list[tracked_rec],  # type: ignore[valid-type]
+                    Field(
+                        default_factory=list,
+                        validation_alias=records_alias,
+                        description="Extracted records with source_evidence anchors.",
+                    ),
+                ),
+            )
+            self._source_tracked_model_cache[self.output_model] = tracked_container
+            return tracked_container, True
+
+    def _attempt_local_source_evidence_repair(
+        self,
+        state: ExtractionState,
+        clean_records: list[Any],
+        evidence_values: list[Optional[str]],
+        ungrounded_indices: list[int],
+    ) -> Optional[list[Optional[str]]]:
+        """Attempt batched local repair of `source_evidence` only for ungrounded records."""
+        total = len(clean_records)
+        if total <= 1 or not ungrounded_indices:
+            return None
+        failed = list(dict.fromkeys(idx for idx in ungrounded_indices if 0 <= idx < total))
+        if not failed:
+            return None
+        threshold = min(15, max(1, total // 3))
+        if len(failed) >= total or (total <= 6 and len(failed) > threshold):
+            return None
+
+        class _SourcePatchItem(BaseModel):
+            model_config = ConfigDict(extra="ignore")
+            index: int = Field(
+                ..., description="0-based index of the record needing source_evidence"
+            )
+            source_evidence: Optional[str] = Field(
+                default=None,
+                description=(
+                    "Short verbatim anchor quote (<=12 words) or visual/table ID "
+                    "(e.g. Table_1, Scheme_2) grounding this record in the document."
+                ),
+            )
+
+        class _SourcePatchOutput(BaseModel):
+            repairs: list[_SourcePatchItem] = Field(
+                default_factory=list,
+                description="List of repaired source_evidence anchors by 0-based index",
+            )
+
+        target_repair_llm = self.repair_llm if self.repair_llm is not None else self.llm
+        base_repair_model = target_repair_llm.with_structured_output(_SourcePatchOutput)
+        updated_evidence = list(evidence_values)
+        applied = 0
+        repair_batch_size = 15
+
+        for batch_start in range(0, len(failed), repair_batch_size):
+            batch_indices = failed[batch_start : batch_start + repair_batch_size]
+            failed_items: list[str] = []
+            for idx in batch_indices:
+                rec = clean_records[idx]
+                dumped_rec: Any
+                if isinstance(rec, BaseModel):
+                    dumped_rec = rec.model_dump(mode="json")
+                elif isinstance(rec, dict):
+                    dumped_rec = rec
+                else:
+                    dumped_rec = str(rec)
+                dumped_json = json.dumps(dumped_rec, ensure_ascii=False, separators=(",", ":"))
+                prev_ev = evidence_values[idx] if idx < len(evidence_values) else None
+                failed_items.append(
+                    f"- index {idx} (bad source_evidence={prev_ev!r}): {dumped_json}"
+                )
+
+            repair_instruction = (
+                "The following extracted record(s) have missing or ungrounded `source_evidence`:\n"
+                f"{chr(10).join(failed_items)}\n\n"
+                "Provide ONLY a valid, verifiable `source_evidence` anchor (verbatim quote <=12 "
+                "words "
+                "or exact visual/table ID such as Table_1, Scheme_2) from the document or tool "
+                "results "
+                f"for these {len(batch_indices)} record(s) at their exact 0-based index. "
+                "Return `{index, source_evidence}` entries in `repairs`."
+            )
+            repair_messages = self._build_structured_messages(state, repair_instruction)
+            is_repair_retry = False
+
+            def _call_repair() -> Any:
+                repair_model = self._apply_retry_temperature(
+                    base_repair_model,
+                    is_repair_retry,
+                    base_llm=target_repair_llm,
+                )
+                return self._call_structured_model(
+                    repair_model,
+                    repair_messages,
+                    base_llm=target_repair_llm,
+                )
+
+            def _on_repair_retry(_attempt: int, retry_exc: Exception) -> None:
+                nonlocal is_repair_retry
+                if isinstance(retry_exc, StructuredOutputSanityError) or (
+                    _is_parse_or_truncation_error(retry_exc)
+                ):
+                    is_repair_retry = True
+
+            repair_res = self._invoke_with_retry(
+                f"local_source_repair[{state.get('doc_id', '')}]",
+                _call_repair,
+                on_retry=_on_repair_retry,
+                max_retries=min(self.max_retries, 2),
+            )
+
+            batch_set = set(batch_indices)
+            for item in getattr(repair_res, "repairs", None) or []:
+                repair_idx = getattr(item, "index", None)
+                new_ev = getattr(item, "source_evidence", None)
+                if (
+                    not isinstance(repair_idx, int)
+                    or isinstance(repair_idx, bool)
+                    or repair_idx not in batch_set
+                    or not isinstance(new_ev, str)
+                    or not new_ev.strip()
+                ):
+                    continue
+                updated_evidence[repair_idx] = new_ev.strip()
+                applied += 1
+
+        return updated_evidence if applied > 0 else None
+
+    def _unwrap_source_tracked_result(
+        self,
+        raw_res: Any,
+        state: ExtractionState,
+        *,
+        is_source_tracked: bool,
+        allow_source_repair: bool = True,
+        record_tracking: bool = True,
+    ) -> tuple[Any, Optional[dict[str, Any]]]:
+        (
+            "Strip `source_evidence`, run deterministic grounding check, and rebuild clean "
+            "output_model."
+        )
+        if not is_source_tracked or raw_res is None:
+            return raw_res, None
+
+        record_model = _extract_record_model(self.output_model)
+        if record_model is None:
+            return raw_res, None
+
+        raw_records = _extract_records_from_result(raw_res)
+        clean_records: list[Any] = []
+        evidence_values: list[Optional[str]] = []
+        for rec in raw_records:
+            if isinstance(rec, BaseModel):
+                ev = getattr(rec, "source_evidence", None)
+                dumped = rec.model_dump(mode="python", exclude={"source_evidence"})
+                clean_rec = record_model.model_validate(dumped)
+            elif isinstance(rec, dict):
+                ev = rec.get("source_evidence")
+                dumped = {k: v for k, v in rec.items() if k != "source_evidence"}
+                clean_rec = record_model.model_validate(dumped)
+            else:
+                ev = None
+                clean_rec = rec
+            evidence_values.append(str(ev) if ev is not None else None)
+            clean_records.append(clean_rec)
+
+        clean_out = self.output_model(records=clean_records)
+        doc_id = state.get("doc_id") or "unknown_document"
+        doc_text = state.get("document_text", "")
+        tool_text = self._format_tool_results_section(state)
+        report = check_source_grounding(
+            clean_records,
+            evidence_values,
+            document_text=doc_text,
+            tool_results_text=tool_text,
+        )
+
+        if report["ungrounded_count"] > 0:
+            logger.warning(
+                f"Source tracking for doc '{doc_id}': {report['ungrounded_count']}/"
+                f"{report['total_records']} "
+                f"record(s) ungrounded (policy={self.source_tracking_policy})."
+            )
+            if allow_source_repair and self.source_tracking_policy == "repair":
+                try:
+                    repaired_ev = self._attempt_local_source_evidence_repair(
+                        state,
+                        clean_records,
+                        evidence_values,
+                        list(report["ungrounded_indices"]),
+                    )
+                    if repaired_ev is not None:
+                        report = check_source_grounding(
+                            clean_records,
+                            repaired_ev,
+                            document_text=doc_text,
+                            tool_results_text=tool_text,
+                        )
+                except CircuitBreakerError:
+                    raise
+                except Exception as repair_err:
+                    logger.warning(
+                        f"Local source_evidence repair failed for doc '{doc_id}': {repair_err}"
+                    )
+
+                if report["ungrounded_count"] > 0:
+                    if self.max_retries > 0:
+                        if record_tracking:
+                            with self._state_cache_lock:
+                                self._last_source_tracking[doc_id] = report
+                        raise StructuredOutputSanityError(
+                            f"Source grounding failed for {report['ungrounded_count']} record(s).",
+                            reasons=[
+                                f"record {idx} lacks verifiable source_evidence anchor in document/"
+                                "tool results"
+                                for idx in report["ungrounded_indices"][:5]
+                            ],
+                            failed_record_indices=report["ungrounded_indices"],
+                            partial_output=clean_out,
+                        )
+                    logger.warning(
+                        f"Source tracking policy 'repair' degraded to 'warn' for doc '{doc_id}' "
+                        f"because max_retries=0 ({report['ungrounded_count']}/"
+                        f"{report['total_records']} ungrounded)."
+                    )
+
+        if record_tracking:
+            with self._state_cache_lock:
+                self._last_source_tracking[doc_id] = report
+
+        return clean_out, report
+
+    def _extract_entity_manifest(self, state: ExtractionState) -> list[str]:
+        """Extract lightweight ordered list of unique target entities before bounded batching."""
+        doc_id = state.get("doc_id", "unknown_document")
+        update_extraction_log_context(
+            doc_id=doc_id,
+            node="structured_output_node",
+            stage="entity_manifest",
+            batch_idx=None,
+        )
+        prompt = (
+            "List ONLY the unique target entity/compound/"
+            "sample identifiers present in the document "
+            "and computed tool results (in document order). Do not extract full attributes yet."
+        )
+        messages = self._build_structured_messages(state, prompt)
+        try:
+            manifest_model = self.llm.with_structured_output(EntityManifest)
+            res = self._invoke_with_retry(
+                f"entity_manifest[{doc_id}]",
+                lambda: self._call_structured_model(manifest_model, messages),
+                stop_on_truncation=False,
+            )
+            raw_entities = list(getattr(res, "entities", None) or [])
+        except CircuitBreakerError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"EntityManifest extraction failed for doc '{state.get('doc_id', '')}': {exc}; "
+                "falling back to standard extraction."
+            )
+            return []
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for ent in raw_entities:
+            clean = str(ent or "").strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                deduped.append(clean)
+        return deduped
+
+    def _extract_records_manifest_batched(
+        self,
+        state: ExtractionState,
+        target_schema: Type[BaseModel],
+        *,
+        is_source_tracked: bool,
+    ) -> Any:
+        """Extract records via EntityManifest -> Bounded Batch (chunks of manifest_batch_size)."""
+        doc_id = state.get("doc_id", "unknown_document")
+        entities = self._extract_entity_manifest(state)
+        structured_model = self.llm.with_structured_output(target_schema)
+        if not entities:
+            if self.structured_output_batch_size > 0:
+                return self._extract_records_batched(
+                    state, structured_model, is_source_tracked=is_source_tracked
+                )
+            return None
+
+        batch_size = self.manifest_batch_size
+        pending_chunks: deque[list[str]] = deque(
+            entities[start : start + batch_size] for start in range(0, len(entities), batch_size)
+        )
+        accumulated: list[Any] = []
+        seen_keys: set[str] = set()
+        all_details: list[dict[str, Any]] = []
+        safety_ceiling = max(1, int(self.max_structured_output_batches))
+        chunk_idx = 0
+
+        while pending_chunks and chunk_idx < safety_ceiling:
+            chunk_idx += 1
+            chunk = pending_chunks.popleft()
+            chunk_str = ", ".join(chunk)
+            batch_stage = f"manifest_batch_{chunk_idx}"
+            update_extraction_log_context(
+                doc_id=doc_id,
+                node="structured_output_node",
+                stage=batch_stage,
+                batch_idx=chunk_idx,
+            )
+            retry_feedback: Optional[str] = None
+            is_batch_retry = False
+            source_repair_done = False
+            last_chunk_messages: list[BaseMessage] = []
+
+            def _run_chunk() -> Any:
+                nonlocal source_repair_done, last_chunk_messages
+                inst = (
+                    f"Extract complete structured records ONLY for the following target entities "
+                    f"(batch {chunk_idx}): [{chunk_str}]. "
+                    "Do not include entities outside this list."
+                )
+                if retry_feedback:
+                    inst = f"{inst}{retry_feedback}"
+                last_chunk_messages = self._build_structured_messages(state, inst)
+                target_model = self._apply_retry_temperature(structured_model, is_batch_retry)
+                raw_res = self._call_structured_model(target_model, last_chunk_messages)
+                allow_repair = not source_repair_done
+                clean_res, rep = self._unwrap_source_tracked_result(
+                    raw_res,
+                    state,
+                    is_source_tracked=is_source_tracked,
+                    allow_source_repair=allow_repair,
+                    record_tracking=False,
+                )
+                validated = self._validate_or_repair_structured_result(clean_res, state)
+                return validated, rep
+
+            def _on_chunk_retry(_attempt: int, exc: Exception) -> None:
+                nonlocal retry_feedback, is_batch_retry, source_repair_done
+                if isinstance(exc, StructuredOutputSanityError):
+                    if "Source grounding failed" in str(exc):
+                        source_repair_done = True
+                    is_batch_retry = True
+                    retry_feedback = self._format_sanity_retry_feedback(exc)
+                elif _is_parse_or_truncation_error(exc):
+                    is_batch_retry = True
+
+            chunk_start = time.perf_counter()
+            try:
+                chunk_res, chunk_rep = self._invoke_with_retry(
+                    f"manifest_batch[{doc_id}][batch={chunk_idx}]",
+                    _run_chunk,
+                    on_retry=_on_chunk_retry,
+                    stop_on_truncation=(len(chunk) > 1),
+                )
+            except CircuitBreakerError:
+                raise
+            except Exception as exc:
+                is_chunk_trunc = _is_truncation_error(exc) or _is_truncation_finish_reason(
+                    self._get_attempt_telemetry().get("last_finish_reason")
+                )
+                if is_chunk_trunc and len(chunk) > 1:
+                    mid = len(chunk) // 2
+                    left = chunk[:mid]
+                    right = chunk[mid:]
+                    logger.warning(
+                        f"Manifest batch {chunk_idx} for doc '{doc_id}' truncated at {len(chunk)} "
+                        "entities "
+                        f"({exc}); splitting into chunks of {len(left)} and {len(right)}."
+                    )
+                    pending_chunks.appendleft(right)
+                    pending_chunks.appendleft(left)
+                    continue
+                if chunk_idx > 1 and accumulated:
+                    logger.warning(
+                        f"Manifest batch {chunk_idx} failed for doc '{doc_id}' ({exc}); "
+                        f"preserving {len(accumulated)} already-extracted records."
+                    )
+                    break
+                raise
+
+            if (
+                self.history_recorder is not None
+                and not self._get_attempt_telemetry().get("callback_invoked")
+            ):
+                self._record_history_event(
+                    status="success",
+                    node="structured_output_node",
+                    stage=batch_stage,
+                    doc_id=doc_id,
+                    messages=last_chunk_messages,
+                    outputs=[chunk_res],
+                    batch_idx=chunk_idx,
+                    latency_s=round(time.perf_counter() - chunk_start, 4),
+                )
+
+            chunk_records = _extract_records_from_result(chunk_res)
+            chunk_details = list((chunk_rep or {}).get("details") or [])
+            for orig_idx, rec in enumerate(chunk_records):
+                if self.enable_record_dedup:
+                    key = _record_dedup_key(
+                        rec,
+                        dedup_key_fields=self.dedup_key_fields,
+                        unit_pairs=self.unit_pairs,
+                    )
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                if orig_idx < len(chunk_details):
+                    all_details.append(chunk_details[orig_idx])
+                accumulated.append(rec)
+
+            if pending_chunks and chunk_idx < safety_ceiling and self.inter_batch_delay > 0:
+                time.sleep(self.inter_batch_delay)
+
+        if pending_chunks and chunk_idx >= safety_ceiling:
+            logger.warning(
+                f"Reached safety batch ceiling {safety_ceiling} for doc '{doc_id}' in manifest "
+                "batching "
+                f"(max_structured_output_batches={self.max_structured_output_batches}, "
+                f"total={len(accumulated)} records, remaining_chunks={len(pending_chunks)})."
+            )
+
+        if is_source_tracked:
+            with self._state_cache_lock:
+                self._last_source_tracking[doc_id] = self._build_aggregated_source_tracking(
+                    all_details
+                )
+
+        return self.output_model(records=accumulated)
+
     def _extract_records_batched(
         self,
         state: ExtractionState,
         structured_model: Any,
         *,
         batch_size_override: Optional[int] = None,
+        is_source_tracked: bool = False,
     ) -> Any:
         """Extract records iteratively in bounded batches for dense documents."""
         doc_id = state.get("doc_id", "unknown_document")
@@ -2618,6 +3406,7 @@ class ExtractionGraph:
         prev_batch_sig: Optional[str] = None
         safety_ceiling = max(1, int(self.max_structured_output_batches))
         batch_idx = 0
+        all_details: list[dict[str, Any]] = []
 
         while batch_idx < safety_ceiling:
             batch_idx += 1
@@ -2631,12 +3420,14 @@ class ExtractionGraph:
             last_batch_messages: list[BaseMessage] = []
             retry_feedback: Optional[str] = None
             is_batch_retry = False
+            source_repair_done = False
 
             def _run_batch() -> Any:
                 nonlocal last_batch_messages
                 if batch_idx == 1:
                     instruction = (
-                        "Extract the structured records according to the schema based on the document "
+                        "Extract the structured records according to the schema based on the "
+                        "document "
                         "and extracted visual objects. "
                         f"If the document contains many records, return up to {current_batch_size} "
                         "complete records in document order (starting from the beginning) so the "
@@ -2647,9 +3438,11 @@ class ExtractionGraph:
                     instruction = (
                         f"{len(accumulated)} records have ALREADY been extracted from the document "
                         f"(compact key cursor; do NOT repeat them):\n{cursor_block}\n\n"
-                        f"Extract the NEXT up to {current_batch_size} remaining unique records from "
+                        f"Extract the NEXT up to {current_batch_size} remaining unique records "
+                        "from "
                         "the document in document order starting after the cursor above. "
-                        "If all records in the document have already been extracted, return an empty "
+                        "If all records in the document have already been extracted, return an "
+                        "empty "
                         "`records` list."
                     )
                 if retry_feedback:
@@ -2657,13 +3450,24 @@ class ExtractionGraph:
                 last_batch_messages = self._build_structured_messages(state, instruction)
                 target_model = self._apply_retry_temperature(structured_model, is_batch_retry)
                 raw_res = self._call_structured_model(target_model, last_batch_messages)
-                return self._validate_or_repair_structured_result(raw_res, state)
+                clean_res, rep = self._unwrap_source_tracked_result(
+                    raw_res,
+                    state,
+                    is_source_tracked=is_source_tracked,
+                    allow_source_repair=not source_repair_done,
+                    record_tracking=False,
+                )
+                return self._validate_or_repair_structured_result(clean_res, state), rep
 
             def _on_batch_retry(attempt: int, exc: Exception) -> None:
-                nonlocal current_batch_size, retry_feedback, is_batch_retry
-                if isinstance(exc, StructuredOutputSanityError) or _is_parse_or_truncation_error(exc):
+                nonlocal current_batch_size, retry_feedback, is_batch_retry, source_repair_done
+                if isinstance(exc, StructuredOutputSanityError) or _is_parse_or_truncation_error(
+                    exc
+                ):
                     is_batch_retry = True
                 if isinstance(exc, StructuredOutputSanityError):
+                    if "Source grounding failed" in str(exc):
+                        source_repair_done = True
                     retry_feedback = self._format_sanity_retry_feedback(exc)
                 if (
                     (_is_parse_or_truncation_error(exc) or _is_truncation_error(exc))
@@ -2672,13 +3476,14 @@ class ExtractionGraph:
                     new_size = max(5, current_batch_size // 2)
                     logger.warning(
                         f"Parse/truncation error on doc '{doc_id}' batch {batch_idx} "
-                        f"(attempt {attempt}): reducing batch size {current_batch_size} -> {new_size}"
+                        f"(attempt {attempt}): reducing batch size {current_batch_size} -> "
+                        f"{new_size}"
                     )
                     current_batch_size = new_size
 
             batch_start = time.perf_counter()
             try:
-                batch_res = self._invoke_with_retry(
+                batch_res, batch_rep = self._invoke_with_retry(
                     f"structured_output[{doc_id}][batch={batch_idx}]",
                     _run_batch,
                     on_retry=_on_batch_retry,
@@ -2694,7 +3499,9 @@ class ExtractionGraph:
                     break
                 raise
 
-            if self.history_recorder is not None and not get_extraction_log_context().get("callback_invoked"):
+            if self.history_recorder is not None and not self._get_attempt_telemetry().get(
+                "callback_invoked"
+            ):
                 self._record_history_event(
                     status="success",
                     node="structured_output_node",
@@ -2706,7 +3513,7 @@ class ExtractionGraph:
                     latency_s=round(time.perf_counter() - batch_start, 4),
                 )
 
-            batch_records = list(getattr(batch_res, "records", []) or [])
+            batch_records = _extract_records_from_result(batch_res)
             if not batch_records:
                 logger.info(
                     f"Batched extraction for doc '{doc_id}' completed in {batch_idx} batch(es) "
@@ -2733,19 +3540,21 @@ class ExtractionGraph:
                 break
             prev_batch_sig = batch_sig
 
+            batch_details = list((batch_rep or {}).get("details") or [])
             new_records: list[Any] = []
-            for rec in batch_records:
+            for orig_idx, rec in enumerate(batch_records):
                 if self.enable_record_dedup:
                     key = _record_dedup_key(
                         rec,
                         dedup_key_fields=self.dedup_key_fields,
                         unit_pairs=self.unit_pairs,
                     )
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        new_records.append(rec)
-                else:
-                    new_records.append(rec)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                new_records.append(rec)
+                if orig_idx < len(batch_details):
+                    all_details.append(batch_details[orig_idx])
 
             accumulated.extend(new_records)
 
@@ -2762,6 +3571,14 @@ class ExtractionGraph:
                     f"(max_structured_output_batches={self.max_structured_output_batches}, "
                     f"total={len(accumulated)} records)."
                 )
+            elif self.inter_batch_delay > 0:
+                time.sleep(self.inter_batch_delay)
+
+        if is_source_tracked:
+            with self._state_cache_lock:
+                self._last_source_tracking[doc_id] = self._build_aggregated_source_tracking(
+                    all_details
+                )
 
         return self.output_model(records=accumulated)
 
@@ -2775,75 +3592,125 @@ class ExtractionGraph:
         )
         logger.info(f"Producing structured output for doc '{state['doc_id']}'...")
         try:
-            structured_model = self.llm.with_structured_output(self.output_model)
-
-            if self.structured_output_batch_size > 0 and _supports_record_batching(
-                self.output_model
-            ):
-                res = self._extract_records_batched(state, structured_model)
-            else:
-                base_instruction = (
-                    "Extract the structured records according to the schema based on the document "
-                    "and extracted visual objects."
+            target_schema, is_source_tracked = self._get_source_tracked_output_model()
+            res: Any = None
+            if self.manifest_first_batching and _supports_record_batching(self.output_model):
+                res = self._extract_records_manifest_batched(
+                    state, target_schema, is_source_tracked=is_source_tracked
                 )
-                retry_feedback: Optional[str] = None
-                last_messages: list[BaseMessage] = []
-                is_single_retry = False
-                supports_batching = _supports_record_batching(self.output_model)
 
-                def _run_single() -> Any:
-                    nonlocal last_messages
-                    inst = f"{base_instruction}{retry_feedback}" if retry_feedback else base_instruction
-                    last_messages = self._build_structured_messages(state, inst)
-                    target_model = self._apply_retry_temperature(structured_model, is_single_retry)
-                    raw_res = self._call_structured_model(target_model, last_messages)
-                    return self._validate_or_repair_structured_result(raw_res, state)
+            if res is None:
+                structured_model = self.llm.with_structured_output(target_schema)
 
-                def _on_single_retry(_attempt: int, exc: Exception) -> None:
-                    nonlocal retry_feedback, is_single_retry
-                    if isinstance(exc, StructuredOutputSanityError) or _is_parse_or_truncation_error(exc):
-                        is_single_retry = True
-                    if isinstance(exc, StructuredOutputSanityError):
-                        retry_feedback = self._format_sanity_retry_feedback(exc)
-
-                call_start = time.perf_counter()
-                try:
-                    res = self._invoke_with_retry(
-                        f"structured_output[{state['doc_id']}]",
-                        _run_single,
-                        on_retry=_on_single_retry,
-                        stop_on_truncation=supports_batching,
+                if self.structured_output_batch_size > 0 and _supports_record_batching(
+                    self.output_model
+                ):
+                    res = self._extract_records_batched(
+                        state, structured_model, is_source_tracked=is_source_tracked
                     )
-                except Exception as exc:
-                    if supports_batching and _is_truncation_error(exc):
-                        logger.warning(
-                            f"Single-shot structured output truncated for doc '{state['doc_id']}' "
-                            f"({exc}); auto-switching to batched extraction (batch_size=20)."
+                else:
+                    base_instruction = (
+                        "Extract the structured records according to the schema based on the "
+                        "document "
+                        "and extracted visual objects."
+                    )
+                    retry_feedback: Optional[str] = None
+                    last_messages: list[BaseMessage] = []
+                    is_single_retry = False
+                    source_repair_done = False
+                    supports_batching = _supports_record_batching(self.output_model)
+
+                    def _run_single() -> Any:
+                        nonlocal last_messages
+                        inst = (
+                            f"{base_instruction}{retry_feedback}"
+                            if retry_feedback
+                            else base_instruction
                         )
-                        res = self._extract_records_batched(
+                        last_messages = self._build_structured_messages(state, inst)
+                        target_model = self._apply_retry_temperature(
+                            structured_model, is_single_retry
+                        )
+                        raw_res = self._call_structured_model(target_model, last_messages)
+                        clean_res, single_rep = self._unwrap_source_tracked_result(
+                            raw_res,
                             state,
-                            structured_model,
-                            batch_size_override=20,
+                            is_source_tracked=is_source_tracked,
+                            allow_source_repair=not source_repair_done,
+                            record_tracking=False,
                         )
-                    else:
-                        raise
-                if self.history_recorder is not None and not get_extraction_log_context().get("callback_invoked"):
-                    self._record_history_event(
-                        status="success",
-                        node="structured_output_node",
-                        stage="structured_output",
-                        doc_id=state["doc_id"],
-                        messages=last_messages,
-                        outputs=[res],
-                        latency_s=round(time.perf_counter() - call_start, 4),
-                    )
-                res = self._deduplicate_output(res)
+                        validated_res = self._validate_or_repair_structured_result(clean_res, state)
+                        return validated_res, single_rep
+
+                    def _on_single_retry(_attempt: int, exc: Exception) -> None:
+                        nonlocal retry_feedback, is_single_retry, source_repair_done
+                        if isinstance(
+                            exc, StructuredOutputSanityError
+                        ) or _is_parse_or_truncation_error(exc):
+                            is_single_retry = True
+                        if isinstance(exc, StructuredOutputSanityError):
+                            if "Source grounding failed" in str(exc):
+                                source_repair_done = True
+                            retry_feedback = self._format_sanity_retry_feedback(exc)
+
+                    call_start = time.perf_counter()
+                    single_rep: Optional[dict[str, Any]] = None
+                    used_batched_fallback = False
+                    try:
+                        res, single_rep = self._invoke_with_retry(
+                            f"structured_output[{state['doc_id']}]",
+                            _run_single,
+                            on_retry=_on_single_retry,
+                            stop_on_truncation=supports_batching,
+                        )
+                    except Exception as exc:
+                        is_single_trunc = _is_truncation_error(exc) or _is_truncation_finish_reason(
+                            self._get_attempt_telemetry().get("last_finish_reason")
+                        )
+                        if supports_batching and is_single_trunc:
+                            logger.warning(
+                                "Single-shot structured output truncated for doc '"
+                                f"{state['doc_id']}' "
+                                f"({exc}); auto-switching to batched extraction (batch_size=20)."
+                            )
+                            used_batched_fallback = True
+                            res = self._extract_records_batched(
+                                state,
+                                structured_model,
+                                batch_size_override=20,
+                                is_source_tracked=is_source_tracked,
+                            )
+                        else:
+                            raise
+                    if self.history_recorder is not None and not self._get_attempt_telemetry().get(
+                        "callback_invoked"
+                    ):
+                        self._record_history_event(
+                            status="success",
+                            node="structured_output_node",
+                            stage="structured_output",
+                            doc_id=state["doc_id"],
+                            messages=last_messages,
+                            outputs=[res],
+                            latency_s=round(time.perf_counter() - call_start, 4),
+                        )
+                    if (
+                        not used_batched_fallback
+                        and is_source_tracked
+                        and single_rep is not None
+                        and res is not None
+                    ):
+                        tracking_doc_id = state.get("doc_id") or "unknown_document"
+                        with self._state_cache_lock:
+                            self._last_source_tracking[tracking_doc_id] = single_rep
+                    res = self._deduplicate_output(res, doc_id=state["doc_id"])
 
             return {
                 "extracted_data": res,
                 "rationale": "",
             }
         except Exception as exc:
+            self.clear_last_source_tracking(state.get("doc_id"))
             logger.error(f"Failed to produce structured output: {exc}")
             raise
 
@@ -2859,6 +3726,7 @@ class ExtractionGraph:
             m = _DOC_ID_RE.search(document_text)
             if m:
                 resolved_doc_id = m.group(1).strip()
+        self.clear_last_source_tracking(resolved_doc_id)
 
         initial_state: ExtractionState = {
             "doc_id": doc_id or "",
@@ -2874,6 +3742,7 @@ class ExtractionGraph:
             "visual_attempts": 0,
             "tool_results": [],
             "executed_tool_signatures": [],
+            "failed_tool_sig_counts": {},
             "non_visual_tools_called_since_doc_change": [],
             "last_turn_had_non_visual": False,
             "last_turn_had_tool_error": False,
@@ -2897,16 +3766,20 @@ class ExtractionGraph:
                     initial_state,
                     config={"callbacks": [active_cb]},
                 )
+                if final_state.get("extracted_data") is None:
+                    self.clear_last_source_tracking(resolved_doc_id)
                 return final_state
             except Exception as exc:
+                self.clear_last_source_tracking(resolved_doc_id)
                 if self.history_recorder is not None:
                     ctx = get_extraction_log_context()
+                    telemetry = self._get_attempt_telemetry()
                     self._record_history_event(
                         status="error",
                         node="graph",
                         stage="graph_failure",
                         doc_id=ctx.get("doc_id") or resolved_doc_id or None,
                         error=exc,
-                        llm_run_id=ctx.get("last_run_id"),
+                        llm_run_id=telemetry.get("last_run_id"),
                     )
                 raise

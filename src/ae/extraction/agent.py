@@ -4,6 +4,7 @@ This module defines base agent interfaces, concrete extractor implementations,
 and protocols for serialization.
 """
 
+import json
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -14,10 +15,75 @@ import dspy
 
 from ae.core.llm.circuit_breaker import CircuitBreakerError
 from ae.core.llm.history_logger import extraction_log_context
+from ae.core.utils import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
 _DOC_ID_RE = re.compile(r"<!--\s*document_id:\s*([^\s>]+)\s*-->")
+
+
+def _extract_used_tools_from_graph_state(res: Dict[str, Any]) -> list[str]:
+    (
+        "Collect ordered, deduplicated tool/visual trace identifiers from ExtractionGraph output "
+        "state."
+    )
+    used: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        clean = str(entry or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            used.append(clean)
+
+    for msg in res.get("messages") or []:
+        tcs = getattr(msg, "tool_calls", None)
+        if tcs is None and isinstance(msg, dict):
+            tcs = msg.get("tool_calls")
+        for tc in tcs or []:
+            if not isinstance(tc, dict):
+                continue
+            name = str(tc.get("name") or "").strip()
+            if not name or name == "finalize_evidence":
+                continue
+            _add(name)
+            if name == "parse_visuals":
+                args = tc.get("args") or {}
+                if isinstance(args, dict):
+                    for vid in args.get("visual_ids") or []:
+                        vid_s = str(vid or "").strip()
+                        if vid_s:
+                            _add(f"parse_visuals:{vid_s}")
+
+    for vid in res.get("completed_visuals") or []:
+        vid_s = str(vid or "").strip()
+        if vid_s:
+            _add("parse_visuals")
+            _add(f"parse_visuals:{vid_s}")
+
+    for sig in res.get("executed_tool_signatures") or []:
+        tool_name = ""
+        if isinstance(sig, dict):
+            tool_name = str(sig.get("name") or "").strip()
+            if not tool_name:
+                continue
+        else:
+            raw_sig = str(sig or "").strip()
+            if raw_sig.startswith("{"):
+                try:
+                    parsed = json.loads(raw_sig)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    tool_name = str(parsed.get("name") or "").strip()
+                    if not tool_name:
+                        continue
+            if not tool_name:
+                tool_name = raw_sig.split(":", 1)[0].strip()
+        if tool_name and tool_name != "finalize_evidence":
+            _add(tool_name)
+
+    return used
 
 
 class BaseAgent(ABC):
@@ -88,6 +154,10 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
         self._dataset_root = Path(dataset_root) if dataset_root else None
         self._schema_config = schema_config
         self._graph: Optional[Any] = None
+        self.tool_routing_demos: list[Dict[str, Any]] = []
+        self.extraction_demos: list[Dict[str, Any]] = []
+        self.distilled_field_descriptions: Dict[str, str] = {}
+        self.distillation_metadata: Dict[str, Any] = {}
 
     def _resolve_config_path(self) -> Optional[Path]:
         """Return explicit config_path from self or attached client when available."""
@@ -126,7 +196,9 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
 
             output_field = self.signature_class.output_fields.get("extracted_data")
             output_model = getattr(output_field, "annotation", None)
-            if output_model is None or not (isinstance(output_model, type) and issubclass(output_model, object)):
+            if output_model is None or not (
+                isinstance(output_model, type) and issubclass(output_model, object)
+            ):
                 return None
 
             cfg_path = self._resolve_config_path()
@@ -182,8 +254,56 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 getattr(
                     ext_cfg,
                     "enable_record_dedup",
-                    getattr(exec_cfg, "enable_record_dedup", True) if exec_cfg is not None else True,
+                    getattr(exec_cfg, "enable_record_dedup", True)
+                    if exec_cfg is not None
+                    else True,
                 )
+            )
+            raw_src_track = getattr(
+                ext_cfg,
+                "enable_source_tracking",
+                getattr(exec_cfg, "enable_source_tracking", False)
+                if exec_cfg is not None
+                else False,
+            )
+            enable_source_tracking = raw_src_track if isinstance(raw_src_track, bool) else False
+            raw_src_policy = getattr(
+                ext_cfg,
+                "source_tracking_policy",
+                getattr(exec_cfg, "source_tracking_policy", "warn")
+                if exec_cfg is not None
+                else "warn",
+            )
+            source_tracking_policy = raw_src_policy if isinstance(raw_src_policy, str) else "warn"
+            raw_manifest_batch = getattr(
+                ext_cfg,
+                "manifest_first_batching",
+                getattr(exec_cfg, "manifest_first_batching", False)
+                if exec_cfg is not None
+                else False,
+            )
+            manifest_first_batching = (
+                raw_manifest_batch if isinstance(raw_manifest_batch, bool) else False
+            )
+            raw_manifest_size = getattr(
+                ext_cfg,
+                "manifest_batch_size",
+                getattr(exec_cfg, "manifest_batch_size", 8) if exec_cfg is not None else 8,
+            )
+            manifest_batch_size = (
+                int(raw_manifest_size)
+                if isinstance(raw_manifest_size, int) and not isinstance(raw_manifest_size, bool)
+                else 8
+            )
+            raw_inc_desc = getattr(
+                ext_cfg,
+                "include_schema_descriptions",
+                getattr(exec_cfg, "include_schema_descriptions", False)
+                if exec_cfg is not None
+                else False,
+            )
+            include_schema_descriptions = (
+                raw_inc_desc if isinstance(raw_inc_desc, bool) else False
             )
 
             agent_llm = None
@@ -197,9 +317,9 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 schema_file = getattr(settings.paths, "schema_file", None)
                 if isinstance(schema_file, (str, Path)) and Path(schema_file).is_file():
                     try:
-                        from ae.core.schema.config import SchemaConfig
+                        from ae.core.schema.loader import load_schema_from_yaml
 
-                        schema_cfg = SchemaConfig.from_yaml(Path(schema_file))
+                        schema_cfg = load_schema_from_yaml(Path(schema_file))
                     except Exception as e:
                         logger.debug(f"Could not load SchemaConfig from {schema_file}: {e}")
 
@@ -235,6 +355,7 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 ),
                 max_retries=max_retries,
                 retry_delay=retry_delay,
+                inter_batch_delay=retry_delay,
                 structured_output_batch_size=batch_size,
                 max_structured_output_batches=max_batches,
                 history_recorder=history_recorder,
@@ -244,6 +365,16 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                 agent_llm=agent_llm,
                 repair_llm=repair_llm,
                 config_path=cfg_path,
+                enable_source_tracking=enable_source_tracking,
+                source_tracking_policy=source_tracking_policy,
+                tool_routing_demos=self.tool_routing_demos or None,
+                extraction_demos=self.extraction_demos or None,
+                manifest_first_batching=manifest_first_batching,
+                manifest_batch_size=manifest_batch_size,
+                distilled_field_descriptions=self.distilled_field_descriptions or None,
+                include_schema_descriptions=bool(
+                    include_schema_descriptions or self.distilled_field_descriptions
+                ),
             )
             return self._graph
         except Exception as e:
@@ -306,7 +437,8 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
 
         from ae.ingestion.parsers.gemini.stages.render_markdown import extract_unparsed_visual_ids
 
-        # Pick candidate with fewest remaining unparsed visuals (ties prefer disk -> graph -> original)
+        # Pick candidate with fewest remaining unparsed visuals (ties prefer disk -> graph ->
+        # original)
         best_text = min(
             candidates,
             key=lambda txt: len(extract_unparsed_visual_ids(txt)),
@@ -346,7 +478,9 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                     and getattr(self.prog.predict.signature, "instructions", None)
                 ):
                     instruction = self.prog.predict.signature.instructions or ""
-                elif hasattr(self.prog, "extended_signature") and hasattr(self.prog.extended_signature, "instructions"):
+                elif hasattr(self.prog, "extended_signature") and hasattr(
+                    self.prog.extended_signature, "instructions"
+                ):
                     instruction = self.prog.extended_signature.instructions or ""
                 elif self.signature_class.__doc__:
                     instruction = self.signature_class.__doc__
@@ -359,15 +493,20 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
                     return dspy.Prediction(
                         extracted_data=res["extracted_data"],
                         rationale=res.get("rationale", ""),
+                        used_tools=_extract_used_tools_from_graph_state(res),
                     )
             except CircuitBreakerError:
                 raise
             except Exception as exc:
-                logger.warning(f"ExtractionGraph execution failed: {exc}. Falling back to DSPy prog.")
+                logger.warning(
+                    f"ExtractionGraph execution failed: {exc}. Falling back to DSPy prog."
+                )
 
         fallback_text = self._resolve_latest_document_text(document_text, graph)
         m = _DOC_ID_RE.search(fallback_text)
         fallback_doc_id = m.group(1).strip() if m else None
+        if graph is not None and fallback_doc_id and hasattr(graph, "clear_last_source_tracking"):
+            graph.clear_last_source_tracking(fallback_doc_id)
         with extraction_log_context(
             doc_id=fallback_doc_id,
             source="dspy_fallback",
@@ -399,7 +538,6 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
             return
 
         import hashlib
-        import json
         from datetime import datetime
 
         from ae.core.storage.agents import AgentMetadata
@@ -456,11 +594,51 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
             schema_hash=resolved_schema_hash,
         )
         meta_path = Path(path_str).with_suffix(".meta.json")
-        meta_path.parent.mkdir(parents=True, exist_ok=True)
-        meta_path.write_text(
-            json.dumps(meta.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        atomic_write_json(meta_path, meta.model_dump(mode="json"), indent=2, ensure_ascii=False)
+
+    def dump_state(self, json_mode: bool = True) -> Dict[str, Any]:
+        """Serialize DSPy parameters plus any persisted v2 distillation artifacts."""
+        state = dspy.Module.dump_state(self, json_mode=json_mode)
+        if (
+            self.tool_routing_demos
+            or self.extraction_demos
+            or self.distilled_field_descriptions
+            or self.distillation_metadata
+        ):
+            state["_ae_distillation"] = {
+                "tool_routing_demos": list(self.tool_routing_demos),
+                "extraction_demos": list(self.extraction_demos),
+                "distilled_field_descriptions": dict(self.distilled_field_descriptions),
+                "distillation_metadata": dict(self.distillation_metadata),
+            }
+        return state
+
+    def load_state(
+        self, state: Dict[str, Any], *, allow_unsafe_lm_state: bool = False
+    ) -> None:
+        """Restore DSPy parameters and optional v2 distillation artifacts."""
+        dspy.Module.load_state(self, state, allow_unsafe_lm_state=allow_unsafe_lm_state)
+        dist = state.get("_ae_distillation") if isinstance(state, dict) else None
+        if isinstance(dist, dict):
+            self.tool_routing_demos = [
+                dict(d) for d in (dist.get("tool_routing_demos") or []) if isinstance(d, dict)
+            ]
+            self.extraction_demos = [
+                dict(d) for d in (dist.get("extraction_demos") or []) if isinstance(d, dict)
+            ]
+            self.distilled_field_descriptions = {
+                str(k): str(v)
+                for k, v in (dist.get("distilled_field_descriptions") or {}).items()
+                if str(k).strip() and str(v).strip()
+            }
+            meta = dist.get("distillation_metadata")
+            self.distillation_metadata = dict(meta) if isinstance(meta, dict) else {}
+        else:
+            self.tool_routing_demos = []
+            self.extraction_demos = []
+            self.distilled_field_descriptions = {}
+            self.distillation_metadata = {}
+        self._graph = None
 
     def load(self, path: str, *args: Any, **kwargs: Any) -> None:
         """Load the agent from a file."""

@@ -121,7 +121,9 @@ class TestSanityValidation:
                 for c in ("a", "b", "c", "d")
             ]
         )
-        with pytest.raises(StructuredOutputSanityError, match="sticky ungrounded symbolic collapse"):
+        with pytest.raises(
+            StructuredOutputSanityError, match="sticky ungrounded symbolic collapse"
+        ):
             validate_structured_output_sanity(
                 out,
                 document_text=doc,
@@ -142,7 +144,9 @@ class TestSanityValidation:
                 for c in ("a", "b", "c", "d")
             ]
         )
-        with pytest.raises(StructuredOutputSanityError, match="sticky ungrounded symbolic collapse"):
+        with pytest.raises(
+            StructuredOutputSanityError, match="sticky ungrounded symbolic collapse"
+        ):
             validate_structured_output_sanity(
                 out,
                 document_text=doc,
@@ -233,7 +237,11 @@ class TestExtractionGraphSanityIntegration:
         )
 
         res = graph.run(
-            document_text="<!-- document_id: doc_batch_sanity -->\n\nCompounds 1a-1f tested (MIC = 25 ug/mL).",
+            document_text=(
+                "<!-- document_id: doc_batch_sanity -->\n"
+                "\n"
+                "Compounds 1a-1f tested (MIC = 25 ug/mL)."
+            ),
             doc_id="doc_batch_sanity",
             system_instruction='Extract records. Use "=" if no operator is stated.',
         )
@@ -241,7 +249,8 @@ class TestExtractionGraphSanityIntegration:
         records = res["extracted_data"].records
         assert len(records) == 6
         assert all(r.relation == "=" for r in records)
-        # Batch size was halved (10 -> 5) on sanity retry, and '文明' never leaked into batch 2 prompt
+        # Batch size was halved (10 -> 5) on sanity retry,
+        # and '文明' never leaked into batch 2 prompt
         batch2_prompt = mock_structured.invoke.call_args_list[2][0][0][-1].content
         assert "文明" not in batch2_prompt
         assert '"item_id":"1a"' in batch2_prompt
@@ -292,7 +301,9 @@ class TestDeclarativeFieldValidatorsInGraph:
             name="chem_test",
             fields={
                 "compound_id": FieldSpec(type=str, description="Compound ID"),
-                "smiles": FieldSpec(type=str, description="Molecule SMILES", required=False, format="smiles"),
+                "smiles": FieldSpec(
+                    type=str, description="Molecule SMILES", required=False, format="smiles"
+                ),
             },
             compare_fields=["compound_id"],
         )
@@ -371,7 +382,9 @@ class TestDeclarativeFieldValidatorsInGraph:
             enable_sanity_checks=False,
             enable_field_validators=False,
         )
-        res = graph_disabled.run(document_text="<!-- document_id: m1 -->\n\nMaterial A.", doc_id="m1")
+        res = graph_disabled.run(
+            document_text="<!-- document_id: m1 -->\n\nMaterial A.", doc_id="m1"
+        )
         assert res["extracted_data"].records[0].material_id == "TBD"
 
     def test_nullify_and_warn_error_policies(self, tmp_path):
@@ -391,7 +404,9 @@ class TestDeclarativeFieldValidatorsInGraph:
                     type=str,
                     description="Note",
                     required=False,
-                    validators=[{"name": "not_regex", "patterns": [r"WARN_ME"], "on_error": "warn"}],
+                    validators=[
+                        {"name": "not_regex", "patterns": [r"WARN_ME"], "on_error": "warn"}
+                    ],
                 ),
             },
             compare_fields=["code"],
@@ -430,7 +445,9 @@ class TestDeclarativeFieldValidatorsInGraph:
             name="chem_idx_test",
             fields={
                 "compound_id": FieldSpec(type=str, description="Compound ID"),
-                "smiles": FieldSpec(type=str, description="SMILES", required=False, format="smiles"),
+                "smiles": FieldSpec(
+                    type=str, description="SMILES", required=False, format="smiles"
+                ),
             },
             compare_fields=["compound_id"],
         )

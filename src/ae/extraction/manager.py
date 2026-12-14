@@ -49,7 +49,9 @@ class AgentManager:
                 if not isinstance(schema_config, dict):
                     if hasattr(schema_config, "get_schema_hash"):
                         schema_hash = schema_config.get_schema_hash()
-                    elif hasattr(schema_config, "config") and hasattr(schema_config.config, "get_schema_hash"):
+                    elif hasattr(schema_config, "config") and hasattr(
+                        schema_config.config, "get_schema_hash"
+                    ):
                         schema_hash = schema_config.config.get_schema_hash()
                 else:
                     config_val = schema_config.get("config")
@@ -176,6 +178,25 @@ class AgentManager:
             demos = (
                 predict_state.get("demos") if isinstance(predict_state, dict) else None
             ) or []
+            dist_state = state_to_load.get("_ae_distillation")
+            raw_dist_meta = (
+                dist_state.get("distillation_metadata")
+                if isinstance(dist_state, dict)
+                else None
+            )
+            dist_meta: Dict[str, Any] = (
+                raw_dist_meta if isinstance(raw_dist_meta, dict) else {}
+            )
+            has_distillation = bool(
+                isinstance(dist_state, dict)
+                and (
+                    dist_meta.get("optimizer") == "distill"
+                    or dist_state.get("tool_routing_demos")
+                    or dist_state.get("extraction_demos")
+                    or dist_state.get("distilled_field_descriptions")
+                    or dist_meta
+                )
+            )
 
             expected_instruction = getattr(signature_class, "__doc__", None) or ""
             if not expected_instruction.strip() and task_config is not None:
@@ -214,7 +235,46 @@ class AgentManager:
             instruction_mismatch = hash_mismatch or text_mismatch
 
             restore_zero_shot_instruction = False
-            if instruction_mismatch and not allow_instruction_mismatch:
+            if has_distillation:
+                base_instr_hash = dist_meta.get("base_instruction_hash")
+                if isinstance(base_instr_hash, str) and base_instr_hash:
+                    distilled_base_mismatch = bool(
+                        accepted_hashes and base_instr_hash not in accepted_hashes
+                    )
+                else:
+                    dist_marker = "\n\n---\n\nDISTILLED STUDENT CORRECTIONS:\n"
+                    saved_base = (
+                        saved_instr.split(dist_marker, 1)[0]
+                        if isinstance(saved_instr, str) and dist_marker in saved_instr
+                        else saved_instr
+                    )
+                    text_base_mismatch = bool(
+                        isinstance(saved_base, str)
+                        and expected_instruction.strip()
+                        and saved_base.strip() != expected_instruction.strip()
+                    )
+                    saved_instr_hashes: set[str] = set()
+                    if isinstance(saved_instr, str) and saved_instr.strip():
+                        saved_instr_hashes.add(
+                            hashlib.sha256(saved_instr.strip().encode("utf-8")).hexdigest()[:12]
+                        )
+                        saved_instr_hashes.add(
+                            hashlib.sha256(saved_instr.encode("utf-8")).hexdigest()[:12]
+                        )
+                    non_distilled_hash_mismatch = bool(
+                        hash_mismatch and metadata.instruction_hash not in saved_instr_hashes
+                    )
+                    distilled_base_mismatch = non_distilled_hash_mismatch or text_base_mismatch
+                if distilled_base_mismatch and not allow_instruction_mismatch:
+                    raise ValueError(
+                        f"Prompt/instruction mismatch for distilled agent loaded from {agent_path} "
+                        f"(saved_base_hash={base_instr_hash or metadata.instruction_hash}, "
+                        f"current_hash={current_hash}). Cannot silently load distilled state "
+                        "trained "
+                        "on a different base prompt; pass allow_instruction_mismatch=True to "
+                        "override."
+                    )
+            elif instruction_mismatch and not allow_instruction_mismatch:
                 if demos:
                     raise ValueError(
                         f"Prompt/instruction mismatch for few-shot agent loaded from {agent_path} "
@@ -306,7 +366,10 @@ class AgentManager:
                         "instructions": "Given the fields `input`, produce the fields `output`.",
                         "fields": [
                             {"prefix": "Input:", "description": "${input}"},
-                            {"prefix": "Reasoning: Let's think step by step in order to", "description": "${reasoning}"},
+                            {
+                                "prefix": "Reasoning: Let's think step by step in order to",
+                                "description": "${reasoning}",
+                            },
                             {"prefix": "Output:", "description": "${output}"},
                         ]
                     }
@@ -324,6 +387,8 @@ class AgentManager:
                 for key, value in prog_dict.items():
                     if key != "predict":
                         native_state[f"prog.{key}"] = value
+                if "_ae_distillation" in agent_dict:
+                    native_state["_ae_distillation"] = agent_dict["_ae_distillation"]
                 return native_state
 
         if "lm" in agent_dict or "traces" in agent_dict or "settings" in agent_dict:
@@ -340,7 +405,10 @@ class AgentManager:
                         "instructions": "Given the fields `input`, produce the fields `output`.",
                         "fields": [
                             {"prefix": "Input:", "description": "${input}"},
-                            {"prefix": "Reasoning: Let's think step by step in order to", "description": "${reasoning}"},
+                            {
+                                "prefix": "Reasoning: Let's think step by step in order to",
+                                "description": "${reasoning}",
+                            },
                             {"prefix": "Output:", "description": "${output}"},
                         ]
                     },
@@ -350,6 +418,8 @@ class AgentManager:
 
             if settings:
                 native_state["_settings"] = settings
+            if "_ae_distillation" in agent_dict:
+                native_state["_ae_distillation"] = agent_dict["_ae_distillation"]
 
             return native_state
 

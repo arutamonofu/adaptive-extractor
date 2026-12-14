@@ -18,13 +18,17 @@ from ae.extraction.use_case import BatchExtractionRequest, BatchExtractionUseCas
 class TestAgentManager:
     """Consolidated unit tests for AgentManager service and serialization."""
 
-    def test_load_agent_as_object_and_demos(self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]):
+    def test_load_agent_as_object_and_demos(
+        self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]
+    ):
         repo = AgentRepository(agents_dir=tmp_agents_dir)
         manager = AgentManager(agent_repo=repo)
 
         # 1. Setup: Create agent with demos
         agent = UniversalExtractor(nanozyme_task["signature"])
-        demo = dspy.Example(document_text="Test doc", extracted_data="Test res").with_inputs("document_text")
+        demo = dspy.Example(document_text="Test doc", extracted_data="Test res").with_inputs(
+            "document_text"
+        )
         agent.prog.predict.demos = [demo]
 
         metadata = AgentMetadata(
@@ -49,14 +53,20 @@ class TestAgentManager:
         repo = AgentRepository(agents_dir=tmp_agents_dir)
         manager = AgentManager(agent_repo=repo)
 
-        demo = dspy.Example(document_text="Demo doc", extracted_data="Demo res").with_inputs("document_text")
-        agent = manager.create_agent_with_demos(signature_class=nanozyme_task["signature"], demos=[demo])
+        demo = dspy.Example(document_text="Demo doc", extracted_data="Demo res").with_inputs(
+            "document_text"
+        )
+        agent = manager.create_agent_with_demos(
+            signature_class=nanozyme_task["signature"], demos=[demo]
+        )
 
         assert isinstance(agent, UniversalExtractor)
         assert len(agent.prog.predict.demos) == 1
         assert agent.prog.predict.demos[0].document_text == "Demo doc"
 
-    def test_load_agent_as_object_missing_signature(self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]):
+    def test_load_agent_as_object_missing_signature(
+        self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]
+    ):
         repo = AgentRepository(agents_dir=tmp_agents_dir)
         manager = AgentManager(agent_repo=repo)
 
@@ -115,12 +125,14 @@ class TestAgentManager:
         assert isinstance(loaded_object, UniversalExtractor)
         assert callable(loaded_object)
 
-    def test_schema_hash_mismatch_validation(self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]):
+    def test_schema_hash_mismatch_validation(
+        self, tmp_agents_dir: Path, nanozyme_task: Dict[str, Any]
+    ):
         repo = AgentRepository(agents_dir=tmp_agents_dir)
         manager = AgentManager(agent_repo=repo)
 
         original_agent = UniversalExtractor(nanozyme_task["signature"])
-        
+
         saved_path = manager.save_agent(
             agent=original_agent,
             schema_config=nanozyme_task["config"],
@@ -130,12 +142,13 @@ class TestAgentManager:
         )
 
         from copy import deepcopy
-        from ae.core.schema.config import SchemaConfig, FieldSpec
-        
+
+        from ae.core.schema.config import FieldSpec, SchemaConfig
+
         orig_config = nanozyme_task["config"]
         modified_fields = deepcopy(orig_config.experiment_fields)
         modified_fields["new_dummy_field"] = FieldSpec(type=str, description="dummy field")
-        
+
         modified_config = SchemaConfig(
             name=orig_config.name,
             experiment_fields=modified_fields,
@@ -145,7 +158,7 @@ class TestAgentManager:
             row_converter=orig_config.row_converter,
             base_class=orig_config.base_class,
         )
-        
+
         modified_task = {
             "config": modified_config,
             "signature": nanozyme_task["signature"]
@@ -153,7 +166,7 @@ class TestAgentManager:
 
         with pytest.raises(UseCaseExecutionError) as exc_info:
             manager.load_agent_as_object(saved_path, modified_task)
-            
+
         assert "Schema hash mismatch" in str(exc_info.value)
 
 
@@ -174,7 +187,11 @@ class TestUniversalExtractorFallback:
         )
         enriched_text = (
             f"<!-- document_id: {doc_id} -->\n\n"
-            '<visual id="Table_1" type="table">\nTable 1\n\n<table><tr><td>7d</td><td>0.006</td></tr></table>\n</visual>'
+            "<visual id=\"Table_1\" type=\"table\">\n"
+            "Table 1\n"
+            "\n"
+            "<table><tr><td>7d</td><td>0.006</td></tr></table>\n"
+            "</visual>"
         )
         doc_file.write_text(stale_text, encoding="utf-8")
 
@@ -213,7 +230,13 @@ class TestUniversalExtractorFallback:
         )
         enriched_mem = (
             f"<!-- document_id: {doc_id} -->\n\n"
-            '<visual id="Scheme_1" type="molecular_structure">\nScheme 1\n\n| Label | SMILES |\n| :--- | :--- |\n| **7d** | `CCO` |\n</visual>'
+            "<visual id=\"Scheme_1\" type=\"molecular_structure\">\n"
+            "Scheme 1\n"
+            "\n"
+            "| Label | SMILES |\n"
+            "| :--- | :--- |\n"
+            "| **7d** | `CCO` |\n"
+            "</visual>"
         )
 
         agent = UniversalExtractor(
@@ -304,6 +327,7 @@ class TestUniversalExtractorFallback:
         self, tmp_path: Path, nanozyme_task: Dict[str, Any]
     ):
         import json
+
         from ae.core.config.optimization_settings import ExtractionConfig
         from ae.extraction.client import ExtractionClient
 
@@ -371,7 +395,9 @@ class TestUniversalExtractorFallback:
         assert resp.aborted is True
         jsonl_files = list(history_dir.glob("extraction_*.jsonl"))
         assert len(jsonl_files) == 1
-        entries = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
+        entries = [
+            json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()
+        ]
         assert len(entries) == 1
         assert entries[0]["doc_id"] == "doc_cb"
         assert entries[0]["error"]["type"] == "CircuitBreakerError"
@@ -408,6 +434,7 @@ class TestUniversalExtractorFallback:
     def test_universal_extractor_forwards_agent_thinking_level(self, tmp_path: Path):
         from types import SimpleNamespace
         from unittest.mock import MagicMock, patch
+
         from pydantic import BaseModel
 
         class DummyOut(BaseModel):
@@ -442,6 +469,7 @@ class TestUniversalExtractorFallback:
     def test_universal_extractor_forwards_config_path_to_settings_load(self, tmp_path: Path):
         from types import SimpleNamespace
         from unittest.mock import MagicMock, patch
+
         from pydantic import BaseModel
 
         class DummyOut(BaseModel):
@@ -466,10 +494,13 @@ class TestUniversalExtractorFallback:
         sig = MagicMock()
         sig.output_fields = {"extracted_data": MagicMock(annotation=DummyOut)}
 
-        extractor = UniversalExtractor(signature_class=sig, client=mock_client, ingestion_dir=tmp_path)
-        with patch("ae.core.config.settings.Settings.load", return_value=MagicMock()) as mock_load, patch(
-            "ae.extraction.graph.ExtractionGraph"
-        ) as mock_graph_cls:
+        extractor = UniversalExtractor(
+            signature_class=sig, client=mock_client, ingestion_dir=tmp_path
+        )
+        with (
+            patch("ae.core.config.settings.Settings.load", return_value=MagicMock()) as mock_load,
+            patch("ae.extraction.graph.ExtractionGraph") as mock_graph_cls,
+        ):
             extractor._get_or_create_graph()
             mock_load.assert_called_once_with(config_path=custom_cfg, load_env_file=True)
             assert mock_graph_cls.call_args.kwargs["config_path"] == custom_cfg
@@ -482,9 +513,10 @@ class TestUniversalExtractorFallback:
             ingestion_dir=tmp_path,
             config_path=explicit_cfg,
         )
-        with patch("ae.core.config.settings.Settings.load", return_value=MagicMock()) as mock_load2, patch(
-            "ae.extraction.graph.ExtractionGraph"
-        ) as mock_graph_cls2:
+        with (
+            patch("ae.core.config.settings.Settings.load", return_value=MagicMock()) as mock_load2,
+            patch("ae.extraction.graph.ExtractionGraph") as mock_graph_cls2,
+        ):
             extractor2._get_or_create_graph()
             mock_load2.assert_called_once_with(config_path=explicit_cfg, load_env_file=True)
             assert mock_graph_cls2.call_args.kwargs["config_path"] == explicit_cfg
@@ -492,6 +524,7 @@ class TestUniversalExtractorFallback:
     def test_universal_extractor_forwards_enable_record_dedup(self, tmp_path: Path):
         from types import SimpleNamespace
         from unittest.mock import MagicMock, patch
+
         from pydantic import BaseModel
 
         class DummyOut(BaseModel):
@@ -512,10 +545,13 @@ class TestUniversalExtractorFallback:
             agent_thinking_level="low",
             enable_record_dedup=False,
         )
-        extractor = UniversalExtractor(signature_class=sig, client=mock_client, ingestion_dir=tmp_path)
-        with patch("ae.core.config.settings.Settings.load", return_value=MagicMock()), patch(
-            "ae.extraction.graph.ExtractionGraph"
-        ) as mock_graph_cls:
+        extractor = UniversalExtractor(
+            signature_class=sig, client=mock_client, ingestion_dir=tmp_path
+        )
+        with (
+            patch("ae.core.config.settings.Settings.load", return_value=MagicMock()),
+            patch("ae.extraction.graph.ExtractionGraph") as mock_graph_cls,
+        ):
             extractor._get_or_create_graph()
             assert mock_graph_cls.call_args.kwargs["enable_record_dedup"] is False
 
@@ -524,9 +560,12 @@ class TestUniversalExtractorFallback:
             max_tool_iterations=3,
             api_client=SimpleNamespace(max_retries=2, rate_limit_delay=0.0),
         )
-        extractor2 = UniversalExtractor(signature_class=sig, client=mock_client, ingestion_dir=tmp_path)
-        with patch("ae.core.config.settings.Settings.load", return_value=MagicMock()), patch(
-            "ae.extraction.graph.ExtractionGraph"
-        ) as mock_graph_cls2:
+        extractor2 = UniversalExtractor(
+            signature_class=sig, client=mock_client, ingestion_dir=tmp_path
+        )
+        with (
+            patch("ae.core.config.settings.Settings.load", return_value=MagicMock()),
+            patch("ae.extraction.graph.ExtractionGraph") as mock_graph_cls2,
+        ):
             extractor2._get_or_create_graph()
             assert mock_graph_cls2.call_args.kwargs["enable_record_dedup"] is True

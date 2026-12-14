@@ -72,7 +72,10 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate agent, configuration, and source documents directory without running extraction predictions",
+        help=(
+            "Validate agent, configuration, and source documents directory without running "
+            "extraction predictions"
+        ),
     )
 
     add_dataset_arguments(parser)
@@ -127,7 +130,11 @@ def extract_command(argv: Optional[list] = None) -> int:
         schema_path = settings.paths.schema_file
         base_hash = load_schema_from_yaml(schema_path).get_schema_hash()
         gen_schema_path = getattr(settings.paths, "generated_schema_file", None)
-        if gen_schema_path and gen_schema_path.exists() and gen_schema_path.read_text(encoding="utf-8").strip():
+        if (
+            gen_schema_path
+            and gen_schema_path.exists()
+            and gen_schema_path.read_text(encoding="utf-8").strip()
+        ):
             use_generated_schema = True
             try:
                 gen_hash = load_schema_from_yaml(gen_schema_path).get_schema_hash()
@@ -153,7 +160,8 @@ def extract_command(argv: Optional[list] = None) -> int:
                         ).get("schema_hash")
                         if saved_hash and saved_hash != gen_hash and saved_hash == base_hash:
                             logger.warning(
-                                f"Agent '{agent_p.name}' is bound to base schema hash ({saved_hash}); "
+                                f"Agent '{agent_p.name}' is bound to base schema hash ({saved_hash}"
+                                "); "
                                 f"using {schema_path} instead of {gen_schema_path}."
                             )
                             use_generated_schema = False
@@ -163,7 +171,11 @@ def extract_command(argv: Optional[list] = None) -> int:
                 schema_path = gen_schema_path
 
         instruction_path = settings.paths.generated_prompt_file
-        if not instruction_path or not instruction_path.exists() or not instruction_path.read_text(encoding="utf-8").strip():
+        if (
+            not instruction_path
+            or not instruction_path.exists()
+            or not instruction_path.read_text(encoding="utf-8").strip()
+        ):
             instruction_path = settings.paths.baseline_prompt_file
         task = load_schema_complete(
             yaml_path=schema_path,
@@ -198,11 +210,7 @@ def extract_command(argv: Optional[list] = None) -> int:
 
             latest_matching_agent = None
             if settings.paths.agents_dir.exists():
-                for json_file in sorted(
-                    settings.paths.agents_dir.glob("*.json"), reverse=True
-                ):
-                    if json_file.name.endswith(".meta.json"):
-                        continue
+                for json_file in agent_repo.list_agents(sort_by="created_at"):
                     meta_file = json_file.with_suffix(".meta.json")
                     schema_ok = False
                     instr_ok = False
@@ -289,7 +297,9 @@ def extract_command(argv: Optional[list] = None) -> int:
             logger.info(f"Filtered to {len(document_ids)} documents from split '{split_name}'")
 
         if getattr(args, "document_ids", None):
-            explicit_ids = {normalize_document_key(i.strip()) for i in args.document_ids.split(",") if i.strip()}
+            explicit_ids = {
+                normalize_document_key(i.strip()) for i in args.document_ids.split(",") if i.strip()
+            }
             document_ids = [
                 d for d in document_ids
                 if normalize_document_key(d) in explicit_ids or d in explicit_ids
@@ -326,6 +336,7 @@ def extract_command(argv: Optional[list] = None) -> int:
             pdf_dir=settings.paths.pdf_dir,
             dataset=settings.paths.dataset,
             dataset_root=settings.paths.dataset_root,
+            cancel_event=cancel_event,
         )
 
     def execute_use_case(request: BatchExtractionRequest) -> BatchExtractionResponse:
@@ -420,7 +431,9 @@ def extract_command(argv: Optional[list] = None) -> int:
                 f"Results: {response.output_dir}"
             )
             if response.failed_documents > 0:
-                logger.warning(f"Some documents failed: {response.failed_documents}/{response.total_documents}")
+                logger.warning(
+                    f"Some documents failed: {response.failed_documents}/{response.total_documents}"
+                )
             return 0 if response.failed_documents == 0 else 2
         else:
             logger.error("✗ EXTRACTION FAILED")

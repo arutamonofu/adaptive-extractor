@@ -117,7 +117,10 @@ def _find_corrupted_char(text: str) -> Optional[str]:
 
 
 def _strip_document_markup(text: str) -> str:
-    """Strip XML/HTML tags, markdown blockquotes, and reaction arrows so markup does not falsely ground symbols."""
+    (
+        "Strip XML/HTML tags, markdown blockquotes, and reaction arrows so markup does not falsely "
+        "ground symbols."
+    )
     cleaned = _XML_COMMENT_RE.sub(" ", text)
     cleaned = _XML_TAG_RE.sub(" ", cleaned)
     cleaned = _BLOCKQUOTE_RE.sub(" ", cleaned)
@@ -428,7 +431,7 @@ def validate_output_field_validators(
 
         if compute_validators:
             compute_results = validate_record_compute_validators(obj, compute_validators)
-            for spec, res in zip(compute_validators, compute_results):
+            for spec, res in zip(compute_validators, compute_results, strict=True):
                 if res.valid:
                     continue
                 err_detail = res.error or "compute validation failed"
@@ -532,7 +535,8 @@ def validate_structured_output_sanity(
                         flagged_fields.add(field_name)
                         failed_indices.add(rec_idx)
                         reasons.append(
-                            f"corrupted character ({bad_char}) in field '{field_name}' at record {rec_idx}"
+                            f"corrupted character ({bad_char}) in field '{field_name}' at record "
+                            f"{rec_idx}"
                         )
 
                 if cfg.check_ungrounded_scripts:
@@ -572,7 +576,8 @@ def validate_structured_output_sanity(
                         flagged_fields.add(field_name)
                         reasons.append(
                             f"sticky ungrounded symbolic collapse in field '{field_name}': "
-                            f"{top_val!r} repeated {top_count}/{len(vals)} times without grounding in document"
+                            f"{top_val!r} repeated {top_count}/{len(vals)} times without grounding "
+                            "in document"
                         )
 
     if reasons:
@@ -593,3 +598,136 @@ def validate_structured_output_sanity(
         validate_output_field_validators(output, output_model=output_model)
 
     return output
+
+
+_VISUAL_TAG_ID_RE = re.compile(
+    r"<(?:visual|element)\s+id=[\"']([^\"']+)[\"']"
+    r"|\[Visual\s+([^:\]]+)",
+    re.IGNORECASE,
+)
+_STRUCTURAL_REF_RE = re.compile(
+    r"\b(?i:(table|figure|fig\.?|scheme|chart|panel))\s*[-_#]?\s*"
+    r"((?i:(?:s[-_]?)?\d+[a-z]?)|(?:XL(?:IX|IV|V?I{0,3})?|L?X{1,3}(?:IX|IV|V?I{0,3})?|L(?:IX|IV|V?I{0,3})?|IX|IV|V?I{1,3}|V))\b"
+)
+_EVIDENCE_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def _normalize_grounding_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _normalize_grounding_separators(text: str) -> str:
+    return re.sub(r"[\s_\-]+", " ", (text or "").strip()).lower().strip()
+
+
+def _extract_structural_refs(text: str) -> set[str]:
+    (
+        "Normalize structural references like 'Table 1', 'Table_1', 'Table S1', 'Fig. 2a' -> "
+        "'table_1', 'table_s1', 'figure_2a'."
+    )
+    refs: set[str] = set()
+    for m in _STRUCTURAL_REF_RE.finditer(text or ""):
+        raw_kind = m.group(1).lower().rstrip(".")
+        kind = "figure" if raw_kind in ("fig", "figure") else raw_kind
+        num = re.sub(r"[-_]", "", m.group(2)).lower()
+        refs.add(f"{kind}_{num}")
+    return refs
+
+
+def check_source_grounding(
+    records: Sequence[Any],
+    evidence_values: Sequence[Optional[str]],
+    *,
+    document_text: str,
+    tool_results_text: str = "",
+) -> Dict[str, Any]:
+    """Deterministically verify compact ``source_evidence`` anchors against doc/tool corpus."""
+    corpus = f"{document_text or ''}\n{tool_results_text or ''}"
+    norm_corpus = _normalize_grounding_text(corpus)
+    space_norm_corpus = _normalize_grounding_separators(norm_corpus)
+    corpus_tokens = set(_EVIDENCE_WORD_RE.findall(norm_corpus))
+    corpus_tokens_all = set(re.findall(r"[a-z0-9]+", space_norm_corpus))
+    corpus_refs = _extract_structural_refs(corpus)
+
+    visual_ids: set[str] = set()
+    for match in _VISUAL_TAG_ID_RE.finditer(corpus):
+        vid = (match.group(1) or match.group(2) or "").strip()
+        if vid:
+            visual_ids.add(vid.lower())
+
+    total = len(records)
+    grounded_count = 0
+    ungrounded_indices: List[int] = []
+    missing_evidence_count = 0
+    details: List[Dict[str, Any]] = []
+
+    for idx in range(total):
+        raw_ev = evidence_values[idx] if idx < len(evidence_values) else None
+        ev = str(raw_ev).strip() if raw_ev is not None else ""
+        if not ev:
+            missing_evidence_count += 1
+            ungrounded_indices.append(idx)
+            details.append({"index": idx, "status": "missing_evidence", "evidence": None})
+            continue
+
+        norm_ev = _normalize_grounding_text(ev)
+        space_norm_ev = _normalize_grounding_separators(norm_ev)
+        grounded = False
+        match_kind = "unmatched"
+
+        # 1. Exact or normalized substring match (>= 4 chars, separator-tolerant for Table_1 / Table
+        # 1)
+        if (len(norm_ev) >= 4 and norm_ev in norm_corpus) or (
+            len(space_norm_ev) >= 4 and space_norm_ev in space_norm_corpus
+        ):
+            grounded = True
+            match_kind = "verbatim_substring"
+
+        # 2. Direct visual/element ID or normalized structural reference present in doc
+        if not grounded:
+            for tok in re.findall(r"[A-Za-z0-9_.\-/]+", norm_ev):
+                cleaned_tok = tok.strip(".,;:()[]{}")
+                if cleaned_tok in visual_ids:
+                    grounded = True
+                    match_kind = "visual_id"
+                    break
+        if not grounded and corpus_refs:
+            ev_refs = _extract_structural_refs(ev)
+            if ev_refs & corpus_refs:
+                grounded = True
+                match_kind = "visual_id"
+
+        # 3. Multi-token overlap >= 0.70 (separator-normalized; supports Table 1 / compound IDs)
+        if not grounded:
+            ev_tokens = re.findall(r"[a-z0-9]+", space_norm_ev)
+            if len(ev_tokens) >= 2 and any(len(t) >= 2 for t in ev_tokens):
+                hits = sum(
+                    1 for t in ev_tokens if t in corpus_tokens_all or t in corpus_tokens
+                )
+                if hits / len(ev_tokens) >= 0.70:
+                    grounded = True
+                    match_kind = "token_overlap"
+
+        if grounded:
+            grounded_count += 1
+        else:
+            ungrounded_indices.append(idx)
+        details.append(
+            {
+                "index": idx,
+                "status": "grounded" if grounded else match_kind,
+                "match_kind": match_kind,
+                "evidence": ev,
+            }
+        )
+
+    grounded_ratio = round(grounded_count / total, 6) if total > 0 else 1.0
+    return {
+        "total_records": total,
+        "grounded_count": grounded_count,
+        "ungrounded_count": len(ungrounded_indices),
+        "grounded_ratio": grounded_ratio,
+        "ungrounded_indices": ungrounded_indices,
+        "missing_evidence_count": missing_evidence_count,
+        "details": details,
+    }

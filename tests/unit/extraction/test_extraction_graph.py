@@ -1,21 +1,21 @@
 """Unit tests for ExtractionGraph (ReAct workflow)."""
 
-from unittest.mock import MagicMock
-from pathlib import Path
 import json
+from unittest.mock import MagicMock
+
 import httpx
 import pytest
-from pydantic import BaseModel, Field
-
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
+from pydantic import BaseModel, Field
+
 from ae.core.llm.circuit_breaker import CircuitBreakerError
 from ae.extraction.graph import ExtractionGraph, ExtractionState
-from ae.ingestion.service import VisualParsingService
 from ae.ingestion.parsers.gemini.schemas import VisualParseRecord
+from ae.ingestion.service import VisualParsingService
 
 
 class DummyOutput(BaseModel):
@@ -34,7 +34,9 @@ def test_extraction_graph_prepare_input(tmp_path):
     doc_id = "paper_01"
     doc_file = tmp_path / doc_id / f"{doc_id}.md"
     doc_file.parent.mkdir(parents=True, exist_ok=True)
-    doc_file.write_text("<!-- document_id: paper_01 -->\n\nFull article text here.", encoding="utf-8")
+    doc_file.write_text(
+        "<!-- document_id: paper_01 -->\n\nFull article text here.", encoding="utf-8"
+    )
 
     initial_state: ExtractionState = {
         "doc_id": "",
@@ -63,7 +65,9 @@ def test_extraction_graph_prepare_input_dotted_doc_id(tmp_path):
     doc_id = "acsomega.2c06142"
     doc_file = tmp_path / doc_id / f"{doc_id}.md"
     doc_file.parent.mkdir(parents=True, exist_ok=True)
-    doc_file.write_text("<!-- document_id: acsomega.2c06142 -->\n\nFull article text here.", encoding="utf-8")
+    doc_file.write_text(
+        "<!-- document_id: acsomega.2c06142 -->\n\nFull article text here.", encoding="utf-8"
+    )
 
     initial_state: ExtractionState = {
         "doc_id": doc_id,
@@ -131,10 +135,25 @@ def test_extraction_graph_workflow_with_tool_call(tmp_path):
     # Put initial doc
     doc_file = tmp_path / "doc_test" / "doc_test.md"
     doc_file.parent.mkdir(parents=True, exist_ok=True)
-    doc_file.write_text("<!-- document_id: doc_test -->\n\n<visual id=\"Figure_1\" type=\"chart\">\nFigure 1\n> Chart description\n</visual>", encoding="utf-8")
+    doc_file.write_text(
+        "<!-- document_id: doc_test -->\n"
+        "\n"
+        "<visual id=\"Figure_1\" type=\"chart\">\n"
+        "Figure 1\n"
+        "> Chart description\n"
+        "</visual>",
+        encoding="utf-8",
+    )
 
     result = graph.run(
-        document_text="<!-- document_id: doc_test -->\n\n<visual id=\"Figure_1\" type=\"chart\">\nFigure 1\n> Chart description\n</visual>",
+        document_text=(
+            "<!-- document_id: doc_test -->\n"
+            "\n"
+            "<visual id=\"Figure_1\" type=\"chart\">\n"
+            "Figure 1\n"
+            "> Chart description\n"
+            "</visual>"
+        ),
         doc_id="doc_test",
         system_instruction="Extract experiments",
     )
@@ -177,7 +196,13 @@ def test_extraction_graph_system_prompt_policies(tmp_path):
 
     state: ExtractionState = {
         "doc_id": "test_policy",
-        "document_text": "<!-- document_id: test_policy -->\n\n<visual id=\"T1\">\n> table\n</visual>",
+        "document_text": (
+            "<!-- document_id: test_policy -->\n"
+            "\n"
+            "<visual id=\"T1\">\n"
+            "> table\n"
+            "</visual>"
+        ),
         "system_instruction": "Base prompt",
         "messages": [],
         "tool_iterations": 0,
@@ -212,7 +237,14 @@ def test_extraction_graph_prevents_duplicate_visual_calls(tmp_path):
     # Call 1 asks for Fig_1, Call 2 tries to ask for Fig_1 again
     call1 = AIMessage(
         content="Parsing Fig_1",
-        tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Fig_1"]}, "id": "c1", "type": "tool_call"}],
+        tool_calls=[
+            {
+                "name": "parse_visuals",
+                "args": {"visual_ids": ["Fig_1"]},
+                "id": "c1",
+                "type": "tool_call",
+            }
+        ],
     )
     mock_bound.invoke.return_value = call1
 
@@ -280,7 +312,7 @@ def test_extraction_graph_tool_call_with_target_hint(tmp_path):
 
     state: ExtractionState = {
         "doc_id": "doc_hint",
-        "document_text": "<!-- document_id: doc_hint -->\n<visual id=\"Scheme_2\">> scheme</visual>",
+        "document_text": '<!-- document_id: doc_hint -->\n<visual id="Scheme_2">> scheme</visual>',
         "system_instruction": "",
         "messages": [tool_call_msg],
         "tool_iterations": 0,
@@ -438,7 +470,12 @@ def test_tool_node_merges_visuals_when_disk_unchanged(tmp_path):
     tool_msg = AIMessage(
         content="Call",
         tool_calls=[
-            {"name": "parse_visuals", "args": {"visual_ids": ["Table_1"]}, "id": "c1", "type": "tool_call"}
+            {
+                "name": "parse_visuals",
+                "args": {"visual_ids": ["Table_1"]},
+                "id": "c1",
+                "type": "tool_call",
+            }
         ],
     )
     state: ExtractionState = {
@@ -505,7 +542,13 @@ def test_agent_node_retries_on_transient_connection_error(tmp_path):
     )
 
     res = graph.run(
-        document_text="<!-- document_id: doc_agent_retry -->\n\n<visual id=\"T1\">\n> desc\n</visual>",
+        document_text=(
+            "<!-- document_id: doc_agent_retry -->\n"
+            "\n"
+            "<visual id=\"T1\">\n"
+            "> desc\n"
+            "</visual>"
+        ),
         doc_id="doc_agent_retry",
     )
     assert res["extracted_data"].summary == "OK"
@@ -686,11 +729,25 @@ def test_extraction_graph_retries_failed_visual_then_succeeds(tmp_path):
     mock_llm.bind_tools.return_value = mock_bound
     call_fig1 = AIMessage(
         content="Call Figure_1",
-        tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Figure_1"]}, "id": "c1", "type": "tool_call"}],
+        tool_calls=[
+            {
+                "name": "parse_visuals",
+                "args": {"visual_ids": ["Figure_1"]},
+                "id": "c1",
+                "type": "tool_call",
+            }
+        ],
     )
     call_fig1_retry = AIMessage(
         content="Retry Figure_1",
-        tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Figure_1"]}, "id": "c2", "type": "tool_call"}],
+        tool_calls=[
+            {
+                "name": "parse_visuals",
+                "args": {"visual_ids": ["Figure_1"]},
+                "id": "c2",
+                "type": "tool_call",
+            }
+        ],
     )
     mock_bound.invoke.side_effect = [call_fig1, call_fig1_retry]
 
@@ -708,7 +765,14 @@ def test_extraction_graph_retries_failed_visual_then_succeeds(tmp_path):
         retry_delay=0.0,
     )
 
-    doc_text = "<!-- document_id: doc_retry_vis -->\n\n<visual id=\"Figure_1\" type=\"table\">\nTable 1\n> Data\n</visual>"
+    doc_text = (
+        "<!-- document_id: doc_retry_vis -->\n"
+        "\n"
+        "<visual id=\"Figure_1\" type=\"table\">\n"
+        "Table 1\n"
+        "> Data\n"
+        "</visual>"
+    )
     res = graph.run(document_text=doc_text, doc_id="doc_retry_vis")
 
     assert mock_service.parse_visuals.call_count == 2
@@ -729,15 +793,36 @@ def test_extraction_graph_caps_repeated_visual_failures(tmp_path):
     mock_bound.invoke.side_effect = [
         AIMessage(
             content="Try 1",
-            tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Figure_1"]}, "id": "c1", "type": "tool_call"}],
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["Figure_1"]},
+                    "id": "c1",
+                    "type": "tool_call",
+                }
+            ],
         ),
         AIMessage(
             content="Try 2",
-            tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Figure_1"]}, "id": "c2", "type": "tool_call"}],
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["Figure_1"]},
+                    "id": "c2",
+                    "type": "tool_call",
+                }
+            ],
         ),
         AIMessage(
             content="Try 3 (should be blocked)",
-            tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["Figure_1"]}, "id": "c3", "type": "tool_call"}],
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["Figure_1"]},
+                    "id": "c3",
+                    "type": "tool_call",
+                }
+            ],
         ),
     ]
 
@@ -755,7 +840,14 @@ def test_extraction_graph_caps_repeated_visual_failures(tmp_path):
         retry_delay=0.0,
     )
 
-    doc_text = "<!-- document_id: doc_cap -->\n\n<visual id=\"Figure_1\" type=\"table\">\nTable 1\n> Data\n</visual>"
+    doc_text = (
+        "<!-- document_id: doc_cap -->\n"
+        "\n"
+        "<visual id=\"Figure_1\" type=\"table\">\n"
+        "Table 1\n"
+        "> Data\n"
+        "</visual>"
+    )
     res = graph.run(document_text=doc_text, doc_id="doc_cap")
 
     # Capped at max_visual_attempts=2 despite max_tool_iterations=5
@@ -764,7 +856,9 @@ def test_extraction_graph_caps_repeated_visual_failures(tmp_path):
     assert res["extracted_data"].summary == "Fallback"
 
 
-def test_extraction_graph_target_hint_allows_new_hint_and_full_reparse_blocks_duplicate_hint(tmp_path):
+def test_extraction_graph_target_hint_allows_new_hint_and_full_reparse_blocks_duplicate_hint(
+    tmp_path,
+):
     mock_service = MagicMock(spec=VisualParsingService)
     mock_service.parse_visuals.side_effect = [
         {
@@ -772,7 +866,12 @@ def test_extraction_graph_target_hint_allows_new_hint_and_full_reparse_blocks_du
                 visual_id="Figure_2",
                 status="partial",
                 mode="composite",
-                rendered_markdown="| item | val |\n|---|---|\n| A | 1 |\n<element id=\"Figure_2/panel_b\">[Unparsed: Panel B]</element>",
+                rendered_markdown=(
+                    "| item | val |\n"
+                    "|---|---|\n"
+                    "| A | 1 |\n"
+                    "<element id=\"Figure_2/panel_b\">[Unparsed: Panel B]</element>"
+                ),
                 parsed_element_ids=["panel_a"],
                 unparsed_element_ids=["panel_b"],
             )
@@ -830,7 +929,14 @@ def test_extraction_graph_target_hint_allows_new_hint_and_full_reparse_blocks_du
         retry_delay=0.0,
     )
 
-    doc_text = "<!-- document_id: doc_reparse -->\n\n<visual id=\"Figure_2\" type=\"chart\">\nFig 2\n> Panels A and B\n</visual>"
+    doc_text = (
+        "<!-- document_id: doc_reparse -->\n"
+        "\n"
+        "<visual id=\"Figure_2\" type=\"chart\">\n"
+        "Fig 2\n"
+        "> Panels A and B\n"
+        "</visual>"
+    )
     res = graph.run(document_text=doc_text, doc_id="doc_reparse")
 
     assert mock_service.parse_visuals.call_count == 2
@@ -938,7 +1044,12 @@ def test_extraction_graph_budget_feedback_and_domain_independence(tmp_path):
                 AIMessage(
                     content="call",
                     tool_calls=[
-                        {"name": "parse_visuals", "args": {"visual_ids": ["Table_1"]}, "id": "c1", "type": "tool_call"}
+                        {
+                            "name": "parse_visuals",
+                            "args": {"visual_ids": ["Table_1"]},
+                            "id": "c1",
+                            "type": "tool_call",
+                        }
                     ],
                 )
             ],
@@ -969,16 +1080,50 @@ def test_extraction_graph_multiturn_in_memory_merge_with_unchanged_disk_file(tmp
 
     mock_service = MagicMock(spec=VisualParsingService)
     mock_service.parse_visuals.side_effect = [
-        {"T1": VisualParseRecord(visual_id="T1", status="success", mode="single", rendered_markdown="| a |\n|---|\n| 1 |")},
-        {"T2": VisualParseRecord(visual_id="T2", status="success", mode="single", rendered_markdown="| b |\n|---|\n| 2 |")},
+        {
+            "T1": VisualParseRecord(
+                visual_id="T1",
+                status="success",
+                mode="single",
+                rendered_markdown="| a |\n|---|\n| 1 |",
+            )
+        },
+        {
+            "T2": VisualParseRecord(
+                visual_id="T2",
+                status="success",
+                mode="single",
+                rendered_markdown="| b |\n|---|\n| 2 |",
+            )
+        },
     ]
 
     mock_llm = MagicMock()
     mock_bound = MagicMock()
     mock_llm.bind_tools.return_value = mock_bound
     mock_bound.invoke.side_effect = [
-        AIMessage(content="t1", tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["T1"]}, "id": "c1", "type": "tool_call"}]),
-        AIMessage(content="t2", tool_calls=[{"name": "parse_visuals", "args": {"visual_ids": ["T2"]}, "id": "c2", "type": "tool_call"}]),
+        AIMessage(
+            content="t1",
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["T1"]},
+                    "id": "c1",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        AIMessage(
+            content="t2",
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["T2"]},
+                    "id": "c2",
+                    "type": "tool_call",
+                }
+            ],
+        ),
     ]
     mock_structured = MagicMock()
     mock_llm.with_structured_output.return_value = mock_structured
@@ -1004,9 +1149,11 @@ def test_extraction_graph_logs_tool_calls_and_structured_output(tmp_path):
     """Verify BaseChatModel tool calls and structured output are streamed to LLMHistoryRecorder."""
     import json
     from typing import Iterator, List, Optional
+
     from langchain_core.messages import AIMessageChunk, BaseMessage
     from langchain_core.output_parsers import PydanticOutputParser
     from langchain_core.outputs import ChatGenerationChunk
+
     from ae.core.llm.history_logger import LLMHistoryRecorder
 
     class FakeReActChatModel(BaseChatModel):
@@ -1045,7 +1192,11 @@ def test_extraction_graph_logs_tool_calls_and_structured_output(tmp_path):
                                         "type": "tool_call",
                                     }
                                 ],
-                                usage_metadata={"input_tokens": 20, "output_tokens": 8, "total_tokens": 28},
+                                usage_metadata={
+                                    "input_tokens": 20,
+                                    "output_tokens": 8,
+                                    "total_tokens": 28,
+                                },
                             )
                         )
                     ]
@@ -1055,7 +1206,11 @@ def test_extraction_graph_logs_tool_calls_and_structured_output(tmp_path):
                     ChatGeneration(
                         message=AIMessage(
                             content='{"summary": "Extracted ok", "count": 3}',
-                            usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+                            usage_metadata={
+                                "input_tokens": 30,
+                                "output_tokens": 10,
+                                "total_tokens": 40,
+                            },
                         )
                     )
                 ]
@@ -1129,9 +1284,11 @@ def test_extraction_graph_logs_parse_error_stream_cutoff_and_graph_failure(tmp_p
     """Verify truncated stream errors, parse errors, and graph_failure are logged."""
     import json
     from typing import Iterator, List, Optional
+
     from langchain_core.messages import AIMessageChunk, BaseMessage
     from langchain_core.output_parsers import PydanticOutputParser
     from langchain_core.outputs import ChatGenerationChunk
+
     from ae.core.llm.history_logger import LLMHistoryRecorder
 
     class FailingStructuredChatModel(BaseChatModel):
@@ -1190,7 +1347,8 @@ def test_extraction_graph_logs_parse_error_stream_cutoff_and_graph_failure(tmp_p
     with pytest.raises(ConnectionResetError):
         graph_stream_fail.run(document_text="<!-- document_id: doc_cutoff -->\n\nText")
 
-    # 2. Invoke parse/truncation error (use_streaming=False) -> on_llm_end raw output + OutputParserException + graph_failure
+    # 2. Invoke parse/truncation error (use_streaming=False) -> on_llm_end raw output +
+    # OutputParserException + graph_failure
     graph_parse_fail = ExtractionGraph(
         llm=FailingStructuredChatModel(),
         output_model=DummyOutput,
@@ -1283,7 +1441,10 @@ def test_prepare_input_resets_from_stage02_manifest_while_preserving_vlm_cache(t
     clean_manifest_md = (
         f"<!-- document_id: {doc_id} -->\n\n"
         '<visual id="Table_1" type="table">\nTable 1\n> MIC values\n</visual>\n\n'
-        '<visual id="Scheme_Distractor" type="molecular_structure">\nScheme 1\n> Precursors\n</visual>'
+        "<visual id=\"Scheme_Distractor\" type=\"molecular_structure\">\n"
+        "Scheme 1\n"
+        "> Precursors\n"
+        "</visual>"
     )
     (manifest_dir / "manifest_enriched_text.md").write_text(clean_manifest_md, encoding="utf-8")
 
@@ -1292,7 +1453,11 @@ def test_prepare_input_resets_from_stage02_manifest_while_preserving_vlm_cache(t
     doc_file.write_text(
         f"<!-- document_id: {doc_id} -->\n\n"
         '<visual id="Table_1" type="table">\n| Cpd | MIC |\n|---|---|\n| 1a | 2 |\n</visual>\n\n'
-        '<visual id="Scheme_Distractor" type="molecular_structure">\n| Precursor | SMILES |\n|---|---|\n| P1 | CC |\n</visual>',
+        "<visual id=\"Scheme_Distractor\" type=\"molecular_structure\">\n"
+        "| Precursor | SMILES |\n"
+        "|---|---|\n"
+        "| P1 | CC |\n"
+        "</visual>",
         encoding="utf-8",
     )
     cached_table_json = vlm_cache_dir / "Table_1.json"
@@ -1316,9 +1481,17 @@ def test_prepare_input_resets_from_stage02_manifest_while_preserving_vlm_cache(t
 
 
 def test_extraction_graph_runs_schema_domain_tool_without_unparsed_visuals(tmp_path):
-    """Domain tools declared on the output model run when applicable even if no visuals are unparsed."""
+    (
+        "Domain tools declared on the output model run when applicable even if no visuals are "
+        "unparsed."
+    )
     from langchain_core.tools import StructuredTool
-    from ae.core.schema.tools import ExtractionToolSpec, DEFAULT_TOOL_REGISTRY, RegisteredToolProvider
+
+    from ae.core.schema.tools import (
+        DEFAULT_TOOL_REGISTRY,
+        ExtractionToolSpec,
+        RegisteredToolProvider,
+    )
 
     def _compute_norm(code: str, val: str) -> str:
         return json.dumps({"code": code, "normalized": f"{code}:{val}"})
@@ -1365,7 +1538,8 @@ def test_extraction_graph_runs_schema_domain_tool_without_unparsed_visuals(tmp_p
             tools=[ExtractionToolSpec(name="dummy_domain_calculator")],
         )
 
-        # Document with CALC_NEEDED -> routes through agent -> calls tool -> READY -> structured output
+        # Document with CALC_NEEDED -> routes through agent -> calls tool -> READY -> structured
+        # output
         res = graph.run(
             document_text="<!-- document_id: doc_calc -->\n\nCALC_NEEDED for X1 = 99.",
             doc_id="doc_calc",
@@ -1391,9 +1565,17 @@ def test_extraction_graph_runs_schema_domain_tool_without_unparsed_visuals(tmp_p
 
 
 def test_extraction_graph_activates_domain_tool_after_visual_parsing(tmp_path):
-    """If parsing a visual introduces a domain-tool trigger, _route_after_tool routes back to agent."""
+    (
+        "If parsing a visual introduces a domain-tool trigger, _route_after_tool routes back to "
+        "agent."
+    )
     from langchain_core.tools import StructuredTool
-    from ae.core.schema.tools import ExtractionToolSpec, DEFAULT_TOOL_REGISTRY, RegisteredToolProvider
+
+    from ae.core.schema.tools import (
+        DEFAULT_TOOL_REGISTRY,
+        ExtractionToolSpec,
+        RegisteredToolProvider,
+    )
 
     provider = RegisteredToolProvider(
         name="post_visual_assembler",
@@ -1520,7 +1702,9 @@ def test_agent_node_passes_thinking_level_only_when_supported(tmp_path):
         ingestion_dir=tmp_path,
         agent_thinking_level="low",
     )
-    g1._agent_node({"doc_id": "d1", "document_text": "hello", "messages": [HumanMessage(content="hi")]})
+    g1._agent_node(
+        {"doc_id": "d1", "document_text": "hello", "messages": [HumanMessage(content="hi")]}
+    )
     assert thinking_llm.bind_calls == [{"thinking_level": "low"}]
 
     plain_llm = PlainChatModel()
@@ -1530,7 +1714,9 @@ def test_agent_node_passes_thinking_level_only_when_supported(tmp_path):
         ingestion_dir=tmp_path,
         agent_thinking_level="low",
     )
-    g2._agent_node({"doc_id": "d2", "document_text": "hello", "messages": [HumanMessage(content="hi")]})
+    g2._agent_node(
+        {"doc_id": "d2", "document_text": "hello", "messages": [HumanMessage(content="hi")]}
+    )
     assert plain_llm.bind_calls == [{}]
 
 
@@ -1541,7 +1727,8 @@ def test_route_after_tool_skips_idle_ready_and_retries_on_tool_error(tmp_path):
         ingestion_dir=tmp_path,
         max_tool_iterations=4,
     )
-    # After a non-visual tool call with remaining budget, re-enter agent so sequential/multi-series calls work
+    # After a non-visual tool call with remaining budget, re-enter agent so sequential/multi-series
+    # calls work
     non_visual_state = {
         "document_text": "plain text",
         "tool_iterations": 1,
@@ -1612,7 +1799,9 @@ def test_invoke_with_retry_does_not_double_count_latency_on_post_validation_erro
         update_extraction_log_context(callback_invoked=True, last_run_id="run-123")
         raise StructuredOutputSanityError("bad field", reasons=["bad field"])
 
-    with extraction_log_context(doc_id="doc_lat", node="structured_output_node", stage="structured_output"):
+    with extraction_log_context(
+        doc_id="doc_lat", node="structured_output_node", stage="structured_output"
+    ):
         with pytest.raises(StructuredOutputSanityError):
             graph._invoke_with_retry("structured_output[doc_lat]", _fn)
 
@@ -1722,7 +1911,9 @@ def test_finalize_evidence_static_binding_and_no_dynamic_counter(tmp_path):
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
 
         def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-            self.bind_calls.append({"tool_names": [t.name for t in tools], "tool_choice": tool_choice})
+            self.bind_calls.append(
+                {"tool_names": [t.name for t in tools], "tool_choice": tool_choice}
+            )
             bound = MagicMock()
             bound.invoke.return_value = AIMessage(
                 content="",
@@ -1744,7 +1935,9 @@ def test_finalize_evidence_static_binding_and_no_dynamic_counter(tmp_path):
     )
 
     doc_text = '<!-- document_id: doc_static -->\n\n<visual id="T1">\n> table\n</visual>'
-    prep = graph._prepare_input({"doc_id": "doc_static", "document_text": doc_text, "system_instruction": "Base"})
+    prep = graph._prepare_input(
+        {"doc_id": "doc_static", "document_text": doc_text, "system_instruction": "Base"}
+    )
     sys_msg = prep["messages"][0].content
     assert "unparsed visual stub(s)/element(s) present" not in sys_msg
     assert "finalize_evidence" in sys_msg
@@ -1786,6 +1979,7 @@ def test_crane_excludes_pattern_from_json_schema_but_keeps_in_summary(tmp_path):
 def test_retry_temperature_raised_only_on_retry_and_repair(tmp_path):
     from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.outputs import ChatGeneration, ChatResult
+
     from ae.core.schema import FieldSpec, SchemaConfig, create_all_models
 
     cfg = SchemaConfig(
@@ -1841,7 +2035,9 @@ def test_retry_temperature_raised_only_on_retry_and_repair(tmp_path):
 
                     def invoke(self, _msgs):
                         temps_seen.append(self.temp)
-                        return schema(repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}])
+                        return schema(
+                            repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}]
+                        )
 
                 return RepairRunnable()
             return FakeStructuredRunnable()
@@ -1861,7 +2057,8 @@ def test_retry_temperature_raised_only_on_retry_and_repair(tmp_path):
     assert temps_seen == [0.0, 0.0]
     assert [r.smiles for r in res["extracted_data"].records] == ["C", "CC", "CCC", "CCCC"]
 
-    # If the first repair attempt fails with a parse error, the repair retry raises temperature to 0.7
+    # If the first repair attempt fails with a parse error, the repair retry raises temperature to
+    # 0.7
     temps_retry: list[float] = []
 
     class RetryRepairChatModel(BaseChatModel):
@@ -1889,7 +2086,9 @@ def test_retry_temperature_raised_only_on_retry_and_repair(tmp_path):
                         temps_retry.append(self.temp)
                         if outer.repair_calls == 1:
                             raise OutputParserException("Truncated repair JSON")
-                        return schema(repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}])
+                        return schema(
+                            repairs=[{"index": 0, "record": {"compound_id": "1a", "smiles": "C"}}]
+                        )
 
                 return RepairRetryRunnable()
 
@@ -1983,7 +2182,11 @@ def test_canonical_dedup_in_single_shot_preserves_distinct_strains(tmp_path):
         enable_record_dedup=True,
     )
     res = graph.run(
-        document_text="<!-- document_id: doc_dedup -->\n\n8b Cc1ccccc1 8 µg/mL S. aureus ATCC 29213 ATCC 43300.",
+        document_text=(
+            "<!-- document_id: doc_dedup -->\n"
+            "\n"
+            "8b Cc1ccccc1 8 µg/mL S. aureus ATCC 29213 ATCC 43300."
+        ),
         doc_id="doc_dedup",
     )
     recs = res["extracted_data"].records
@@ -2003,7 +2206,9 @@ def test_resolve_iupac_to_smiles_tool_and_missing_java(monkeypatch):
     assert res_no_java["resolved"] == []
     assert "Java runtime" in res_no_java["errors"][0]["error"]
 
-    monkeypatch.setattr("ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java")
+    monkeypatch.setattr(
+        "ae.core.schema.domain_tools.chemistry.shutil.which", lambda _cmd: "/usr/bin/java"
+    )
     import sys
     import types
 
@@ -2014,7 +2219,11 @@ def test_resolve_iupac_to_smiles_tool_and_missing_java(monkeypatch):
 
 
 def test_finalize_evidence_respects_domain_reminder_guard_and_propagates_structured_hint(tmp_path):
-    from ae.core.schema.tools import RegisteredToolProvider, register_extraction_tool, unregister_extraction_tool
+    from ae.core.schema.tools import (
+        RegisteredToolProvider,
+        register_extraction_tool,
+        unregister_extraction_tool,
+    )
 
     tool_name = "test_hinted_markush_tool"
     passive_tool = "test_passive_hinted_tool"
@@ -2063,7 +2272,8 @@ def test_finalize_evidence_respects_domain_reminder_guard_and_propagates_structu
             doc_id="doc_fe",
         )
         assert res["extracted_data"].summary == "OK"
-        # One-time reminder guard: 1st finalize_evidence -> reminder -> 2nd finalize_evidence -> structured_output
+        # One-time reminder guard: 1st finalize_evidence -> reminder -> 2nd finalize_evidence ->
+        # structured_output
         assert mock_bound.invoke.call_count == 2
         structured_msgs = mock_structured.invoke.call_args[0][0]
         assert "STRUCTURED CROSS-CHECK HINT" in structured_msgs[0].content
@@ -2174,10 +2384,12 @@ def test_format_tool_results_section_hides_failed_and_deduplicates_last_write_wi
     assert "OPSIN failed" in formatted_failed
 
     # 2. Last-write-wins by (tool, compound_id):
-    #    - Retry fixes cid="28" from earlier partial/batch call (keeps independent cid="27", drops stale "28")
+    # - Retry fixes cid="28" from earlier partial/batch call (keeps independent cid="27", drops
+    # stale "28")
     #    - Earlier single-item call for cid="29" completely superseded -> omitted
     #    - Unsuperseded partial error cid="30" is preserved
-    #    - Different tool for same cid="28" (resolve_iupac_to_smiles) is NOT overwritten by assemble_markush_smiles
+    # - Different tool for same cid="28" (resolve_iupac_to_smiles) is NOT overwritten by
+    # assemble_markush_smiles
     #    - Tools without compound_id (resolve_iupac_to_smiles with iupac_names only) are preserved
     state_lww: ExtractionState = {
         "tool_results": [
@@ -2276,7 +2488,9 @@ def test_format_tool_results_section_hides_failed_and_deduplicates_last_write_wi
                 "tool": "resolve_iupac_to_smiles",
                 "output": json.dumps(
                     {
-                        "resolved": [{"compound_id": "5a", "iupac_name": "wrong", "smiles": "OLD_5A"}],
+                        "resolved": [
+                            {"compound_id": "5a", "iupac_name": "wrong", "smiles": "OLD_5A"}
+                        ],
                         "errors": [{"compound_id": "5b", "iupac_name": "bad", "error": "err_5b"}],
                     }
                 ),
