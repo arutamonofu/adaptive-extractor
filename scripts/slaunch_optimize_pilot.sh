@@ -2,7 +2,7 @@
 
 . ~/miniconda3/etc/profile.d/conda.sh
 conda activate ae
-cd /mnt/tank/scratch/aartamonov/Adaptive Extractor
+cd "/mnt/tank/scratch/aartamonov/adaptive-extractor"
 
 export PYTHONUNBUFFERED=1
 

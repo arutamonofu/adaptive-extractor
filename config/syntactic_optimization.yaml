@@ -2,6 +2,15 @@
 # Autonomous configuration for syntactic prompt optimization, student trial execution, and teacher bootstrapping.
 
 syntactic_optimization:
+  # Optimization backend: "distill" (lightweight ErrorDrivenDistiller) or "mipro" (legacy MIPROv2)
+  optimizer: "distill"
+  distill_max_iterations: 4
+  distill_min_improvement: 0.005
+  distill_max_tool_demos: 3
+  distill_max_extraction_demos: 3
+  distill_max_patch_rules: 6
+  distill_cache_teacher_traces: true
+
   # Total number of dataset examples to load for training/testing
   total_load: 15
   # Number of examples allocated to the training split

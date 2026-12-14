@@ -12,7 +12,9 @@ from ae.ingestion.cli import ingest_command
 from ae.syntactic_optimization.cli import optimize_command
 
 
-def write_minimal_config(config_dir: Path, parsed_dir: Path, instruction_file: Path, task_name="nanozymes", pdf_dir=None):
+def write_minimal_config(
+    config_dir: Path, parsed_dir: Path, instruction_file: Path, task_name="nanozymes", pdf_dir=None
+):
     schema_yaml = config_dir.parent / "schema.yaml"
     schema_yaml.write_text(
         "name: " + task_name + "\n"
@@ -148,11 +150,17 @@ class TestExtractCLI:
         write_minimal_config(config_dir, tmp_path / "parsed", instruction)
 
         with patch("ae.core.llm.provider.requests.post") as mock_post:
-            mock_post.return_value.json.return_value = {"choices": [{"message": {"content": "test"}}]}
-            result = extract_command([
-                "--config", str(config_dir),
-                "--agent", str(tmp_path / "nonexistent_agent.json"),
-            ])
+            mock_post.return_value.json.return_value = {
+                "choices": [{"message": {"content": "test"}}]
+            }
+            result = extract_command(
+                [
+                    "--config",
+                    str(config_dir),
+                    "--agent",
+                    str(tmp_path / "nonexistent_agent.json"),
+                ]
+            )
             # Fails with 1 because agent is not found
             assert result == 1
 
@@ -191,7 +199,8 @@ class TestExtractCLI:
         agent_file = tmp_path / "agent.json"
         agent_file.write_text('{"lm": "test"}')
         agent_file.with_suffix(".meta.json").write_text(
-            '{"created_at": "2026-01-01T00:00:00", "model_version": "test", "metrics": {}, "config_snapshot": {}}'
+            "{\"created_at\": \"2026-01-01T00:00:00\", \"model_version\": \"test\", \"metrics\": "
+            "{}, \"config_snapshot\": {}}"
         )
 
         result = extract_command(["--config", str(config_dir), "--agent", str(agent_file)])
@@ -275,7 +284,8 @@ class TestExtractCLI:
         agent_file = tmp_path / "agent.json"
         agent_file.write_text('{"lm": "test"}')
         agent_file.with_suffix(".meta.json").write_text(
-            '{"task_name": "nanozymes", "created_at": "2026-01-01T00:00:00", "model_version": "test", "metrics": {}, "config_snapshot": {}}'
+            "{\"task_name\": \"nanozymes\", \"created_at\": \"2026-01-01T00:00:00\", "
+            "\"model_version\": \"test\", \"metrics\": {}, \"config_snapshot\": {}}"
         )
 
         # Mocks
@@ -317,7 +327,8 @@ class TestExtractCLI:
         agent_file = tmp_path / "agent.json"
         agent_file.write_text('{"lm": "test"}')
         agent_file.with_suffix(".meta.json").write_text(
-            '{"task_name": "nanozymes", "created_at": "2026-01-01T00:00:00", "model_version": "test", "metrics": {}, "config_snapshot": {}}'
+            "{\"task_name\": \"nanozymes\", \"created_at\": \"2026-01-01T00:00:00\", "
+            "\"model_version\": \"test\", \"metrics\": {}, \"config_snapshot\": {}}"
         )
 
         # Mocks
@@ -474,6 +485,7 @@ class TestSemanticOptimizationCLI:
     def test_build_request_preserves_split_order(self, tmp_path: Path, monkeypatch):
         """build_request must preserve splits.json array order for doc_ids and val_doc_ids."""
         import json
+
         from ae.semantic_optimization.cli import main as re_main
 
         instruction = tmp_path / "instruction.txt"
@@ -513,7 +525,10 @@ class TestSemanticOptimizationCLI:
                 resp.anomalies = []
                 return resp
 
-        monkeypatch.setattr("ae.semantic_optimization.client.SemanticOptimizationClient.from_settings", lambda s: MagicMock())
+        monkeypatch.setattr(
+            "ae.semantic_optimization.client.SemanticOptimizationClient.from_settings",
+            lambda s: MagicMock(),
+        )
         monkeypatch.setattr("ae.semantic_optimization.cli.SemanticOptimizationUseCase", FakeUseCase)
 
         rc = re_main(["run", "--config", str(config_dir), "--non-interactive"])
@@ -523,7 +538,10 @@ class TestSemanticOptimizationCLI:
         assert captured_requests[0].val_doc_ids == ["v_last", "v_first"]
 
     def test_semantic_cli_wires_tier_4a_model_from_config(self, tmp_path: Path, monkeypatch):
-        """CLI wires optional semantic_optimization.tier_4a_model into SemanticOptimizationRequest.tier_4a_lm."""
+        (
+            "CLI wires optional semantic_optimization.tier_4a_model into "
+            "SemanticOptimizationRequest.tier_4a_lm."
+        )
         from ae.semantic_optimization.cli import main as re_main
 
         instruction = tmp_path / "instruction.txt"
@@ -559,7 +577,10 @@ class TestSemanticOptimizationCLI:
                 resp.anomalies = []
                 return resp
 
-        monkeypatch.setattr("ae.semantic_optimization.client.SemanticOptimizationClient.from_settings", lambda s: MagicMock())
+        monkeypatch.setattr(
+            "ae.semantic_optimization.client.SemanticOptimizationClient.from_settings",
+            lambda s: MagicMock(),
+        )
         monkeypatch.setattr("ae.semantic_optimization.cli.SemanticOptimizationUseCase", FakeUseCase)
         with patch("google.genai.Client", return_value=MagicMock()):
             rc = re_main(["run", "--config", str(config_dir), "--non-interactive"])

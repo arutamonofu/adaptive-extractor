@@ -16,13 +16,25 @@ import pandas as pd
 from pydantic import BaseModel
 from rdkit import Chem
 
-from ae.core.evaluation.matcher import RecordMatcher
+try:
+    from _bootstrap import add_src_to_path
+except ModuleNotFoundError:
+    from scripts._bootstrap import add_src_to_path
+
+add_src_to_path()
+
+from ae.core.evaluation.matcher import RecordMatcher  # noqa: E402
+from ae.core.schema.validators import FieldValidatorSpec  # noqa: E402
+from ae.core.utils import atomic_write_text, normalize_document_key  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
+_SERVICE_JSON_NAMES = frozenset({"run_summary.json", "_run_summary.json"})
+
 COMPARE_FIELDS = [
     "compound_id",
+    "smiles",
     "target_type",
     "target_relation",
     "target_value",
@@ -45,12 +57,20 @@ class Entity(BaseModel):
 
 
 def canonicalize_smiles(smiles: Optional[str]) -> str:
-    """Canonicalize SMILES string without chirality."""
+    """Canonicalize SMILES string while preserving stereochemistry."""
     if not smiles:
         return ""
+    clean = str(smiles).strip()
+    if not clean:
+        return ""
     try:
-        return Chem.CanonSmiles(str(smiles).strip(), useChiral=0)
-    except Exception:
+        mol = Chem.MolFromSmiles(clean)
+        if mol is None:
+            logger.warning(f"Invalid SMILES encountered during canonicalization: {clean!r}")
+            return ""
+        return Chem.MolToSmiles(mol, canonical=True)
+    except Exception as exc:
+        logger.warning(f"Failed to canonicalize SMILES {clean!r}: {exc}")
         return ""
 
 
@@ -66,7 +86,11 @@ def fill_predicted_csv(
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
     df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-    json_files = sorted(list(extracted_dir.glob("*.json")))
+    json_files = sorted(
+        p
+        for p in extracted_dir.glob("*.json")
+        if p.name not in _SERVICE_JSON_NAMES and not p.name.endswith(".meta.json")
+    )
 
     if not json_files:
         logger.warning(f"No JSON files found in {extracted_dir}")
@@ -78,6 +102,7 @@ def fill_predicted_csv(
         fields_to_compare=COMPARE_FIELDS,
         float_tolerance=0.05,
         enable_semantic_judge=False,
+        field_validators={"smiles": [FieldValidatorSpec(name="smiles")]},
     )
 
     unmatched_preds_to_append: list[Entity] = []
@@ -109,7 +134,8 @@ def fill_predicted_csv(
             for idx, r in enumerate(extracted_records)
         ]
 
-        gt_sub = df[df["pdf"] == doc_id]
+        norm_doc_id = normalize_document_key(str(doc_id))
+        gt_sub = df[df["pdf"].map(normalize_document_key) == norm_doc_id]
         gts = [
             Entity(
                 pdf=str(row["pdf"]) if row["pdf"] else None,
@@ -133,7 +159,7 @@ def fill_predicted_csv(
                 matches = sum(
                     1
                     for f in COMPARE_FIELDS
-                    if matcher._is_match(getattr(p, f, None), getattr(g, f, None))
+                    if matcher._is_field_match(f, getattr(p, f, None), getattr(g, f, None))
                 )
                 score = matches / len(COMPARE_FIELDS)
                 cid_match = (
@@ -189,7 +215,7 @@ def fill_predicted_csv(
         ]
         df = pd.concat([df, pd.DataFrame(fp_rows)], ignore_index=True)
 
-    df.to_csv(output_path, index=False)
+    atomic_write_text(output_path, df.to_csv(index=False))
     logger.info(f"Saved populated CSV to '{output_path}'. Total rows: {len(df)}")
 
 

@@ -15,6 +15,11 @@ extraction:
     agent_llm: null                    # Optional model spec override for agent tool-routing node
     repair_llm: null                   # Optional model spec override for local record repair
     enable_record_dedup: true          # Canonical post-extraction record deduplication
+    enable_source_tracking: true       # Attach compact source_evidence anchor and check deterministic grounding
+    source_tracking_policy: "warn"     # Policy on ungrounded source_evidence: warn | repair
+    manifest_first_batching: false     # Optional EntityManifest -> Bounded Batch extraction mode
+    manifest_batch_size: 8             # Entities per bounded batch when manifest_first_batching=true
+    include_schema_descriptions: true  # Include compiled field.description hints in ExtractionGraph prompt (CPSE)
 
   # ---------------------------------------------------------------------------
   # 2. API Client & Network Transport

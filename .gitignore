@@ -9,10 +9,15 @@ build/
 .eggs/
 
 # --- Test ---
-.coverage
+.coverage*
 coverage.xml
 htmlcov/
 pytestdebug.log
+
+# --- Temp ---
+*.tmp
+*.bak
+*.orig
 
 # --- Caches ---
 .cache/

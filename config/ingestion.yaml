@@ -47,8 +47,8 @@ ingestion:
     classify:
       render_page_max_size: 768   # Max dimension (px) for Stage 2 page preview rendering
       model:
-        provider: "gemini"
-        model: "gemini-3.8-flash"
+        provider: "api"
+        model: "z-ai/glm-5.3-flash"
         temperature: 1.0
         max_output_tokens: 16384
         media_resolution: "medium"
@@ -79,8 +79,8 @@ ingestion:
     # Stage 5 (T3): Decomposition of composite figures into elementary sub-panels
     decompose:
       model:
-        provider: "gemini"
-        model: "gemini-3.8-flash"
+        provider: "api"
+        model: "z-ai/glm-5.3-flash"
         temperature: 0.0
         max_output_tokens: 32768
         media_resolution: "high"
@@ -129,3 +129,6 @@ ingestion:
           chembl_severity_threshold: 5 # Minimum ChEMBL penalty severity treated as validation failure
           chembl_exempt_macrocycles: false # Exempt macrocyclic ring-closure / crossed-bond ChEMBL warnings
           chembl_exempt_carbenes: false # Exempt carbene / metallocarbene valence ChEMBL warnings
+          visual_roundtrip_mode: "unverified_risky" # Selective ViCoR visual round-trip check: off | unverified_risky | all_unverified
+          visual_roundtrip_min_chain_carbons: 6
+          visual_roundtrip_min_heavy_atoms: 35

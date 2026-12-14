@@ -12,8 +12,7 @@ Bugs fixed:
 Issue: https://github.com/stanfordnlp/dspy/issues/9039
 """
 
-import os
-import re
+import sys
 from pathlib import Path
 
 
@@ -157,14 +156,16 @@ def patch_mipro_optimizer():
     with open(mipro_path, "r", encoding="utf-8") as f:
         content = f.read()
 
+    marker_1 = "# PATCHED: Clear demos from predictors to ensure true zero-shot mode"
+    marker_2 = "# PATCHED: Pass actual parameter values instead of constants for zero-shot support"
+    if marker_1 in content and marker_2 in content:
+        print("✓ mipro_optimizer_v2.py already patched!")
+        return True
+
     patched_count = 0
+    modified = False
 
     # Patch 1: Clear demos from predictors for zero-shot mode
-    # Original code (lines ~220-222):
-    # # If zero-shot, discard demos
-    # if zeroshot_opt:
-    #     demo_candidates = None
-
     old_code_1 = """        # If zero-shot, discard demos
         if zeroshot_opt:
             demo_candidates = None"""
@@ -176,20 +177,18 @@ def patch_mipro_optimizer():
             for i, predictor in enumerate(program.predictors()):
                 predictor.demos = []"""
 
-    if old_code_1 not in content:
+    if marker_1 in content:
+        print("  - Clearing of predictor.demos already patched")
+        patched_count += 1
+    elif old_code_1 not in content:
         print("✗ Could not find code section to patch (clearing demos)!")
     else:
         content = content.replace(old_code_1, new_code_1)
         print("  - Added clearing of predictor.demos for zero-shot mode")
         patched_count += 1
+        modified = True
 
     # Patch 2: Pass actual parameter values instead of constants
-    # Original code (lines ~424-427):
-    # max_labeled_demos=(LABELED_FEWSHOT_EXAMPLES_IN_CONTEXT if zeroshot else max_labeled_demos),
-    # max_bootstrapped_demos=(
-    #     BOOTSTRAPPED_FEWSHOT_EXAMPLES_IN_CONTEXT if zeroshot else max_bootstrapped_demos
-    # ),
-
     old_code_2 = """            max_labeled_demos=(LABELED_FEWSHOT_EXAMPLES_IN_CONTEXT if zeroshot else max_labeled_demos),
             max_bootstrapped_demos=(
                 BOOTSTRAPPED_FEWSHOT_EXAMPLES_IN_CONTEXT if zeroshot else max_bootstrapped_demos
@@ -199,26 +198,30 @@ def patch_mipro_optimizer():
         max_labeled_demos=max_labeled_demos,
         max_bootstrapped_demos=max_bootstrapped_demos,"""
 
-    if old_code_2 not in content:
+    if marker_2 in content:
+        print("  - Actual parameter values already patched")
+        patched_count += 1
+    elif old_code_2 not in content:
         print("✗ Could not find code section to patch (constants override)!")
     else:
         content = content.replace(old_code_2, new_code_2)
         print("  - Pass actual max_bootstrapped_demos/max_labeled_demos values")
         patched_count += 1
+        modified = True
 
     if patched_count == 0:
         print("✗ No patches applied to mipro_optimizer_v2.py!")
         print("The DSPy version may have changed.")
         return False
 
-    # Write the patched file
-    with open(mipro_path, "w", encoding="utf-8") as f:
-        f.write(content)
+    if modified:
+        with open(mipro_path, "w", encoding="utf-8") as f:
+            f.write(content)
 
     print("✓ Successfully patched DSPy mipro_optimizer_v2.py!")
     print(f"\nChanges made: {patched_count}/2")
 
-    return True
+    return patched_count == 2
 
 
 def patch_grounded_proposer():
@@ -313,5 +316,5 @@ def main():
 
 if __name__ == "__main__":
     success = main()
-    exit(0 if success else 1)
+    sys.exit(0 if success else 1)
 

@@ -102,6 +102,12 @@ module = [
     "langchain_google_genai.*",
     "langchain_openai.*",
     "langgraph.*",
+    "py2opsin",
+    "simpleeval",
+    "ot",
+    "ot.*",
+    "chembl_structure_pipeline",
+    "chembl_structure_pipeline.*",
 ]
 ignore_missing_imports = true
 

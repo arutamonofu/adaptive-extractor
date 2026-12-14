@@ -348,17 +348,20 @@ def main() -> None:
     parser.add_argument(
         "--val-extracted",
         type=Path,
-        default=Path("/tmp/val_extracted.csv"),
+        required=True,
+        help="Path to validation extracted predictions CSV",
     )
     parser.add_argument(
         "--train-extracted",
         type=Path,
-        default=Path("/tmp/train_extracted.csv"),
+        required=True,
+        help="Path to training extracted predictions CSV",
     )
     parser.add_argument(
         "--gs-output",
         type=Path,
-        default=Path("/tmp/ground_truth_corrected_gs.csv"),
+        required=True,
+        help="Path to write Google Sheets formatted corrected CSV",
     )
     args = parser.parse_args()
 
@@ -385,7 +388,7 @@ def main() -> None:
 
     # Validate all SMILES and build Google Sheets rows
     gs_rows: List[Dict[str, str]] = []
-    for idx, row in enumerate(all_rows, 1):
+    for _idx, row in enumerate(all_rows, 1):
         canon = canonicalize_smiles(row["smiles"])
         gs_row = {
             "pdf": row["pdf"],
