@@ -1,4 +1,7 @@
-"""Unit tests for SemanticOptimizationGraph (Iterative LangGraph for Semantic Prompt Engineering)."""
+(
+    "Unit tests for SemanticOptimizationGraph (Iterative LangGraph for Semantic Prompt "
+    "Engineering)."
+)
 
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -15,7 +18,9 @@ def mock_context(tmp_path):
     ctx.artifacts_dir = tmp_path / "artifacts"
     ctx.artifacts_dir.mkdir(parents=True, exist_ok=True)
     ctx.artifacts = MagicMock()
-    ctx.artifacts.get_phase_dir.side_effect = lambda phase, *sub, **kwargs: tmp_path / "artifacts" / phase
+    ctx.artifacts.get_phase_dir.side_effect = lambda phase, *sub, **kwargs: (
+        tmp_path / "artifacts" / phase
+    )
     ctx.schema_path = tmp_path / "schema.yaml"
     ctx.schema_path.write_text("name: test\nfields:\n  - name: test\n", encoding="utf-8")
     ctx.baseline_prompt_path = tmp_path / "baseline.txt"
@@ -118,7 +123,10 @@ def test_re_graph_multi_iteration_exhaustion(mock_context, tmp_path):
 
 
 def test_re_graph_configurable_batching(mock_context, tmp_path):
-    """Verify initial_docs=2 and step_size=2 process docs in batches without re-running 1A/1B on old docs."""
+    (
+        "Verify initial_docs=2 and step_size=2 process docs in batches without re-running 1A/1B on "
+        "old docs."
+    )
     pos_batches = []
     neg_batches = []
     gen_active_sets = []
@@ -240,7 +248,9 @@ def test_evaluate_val_nan_handling_and_doc_id_matching(mock_context, tmp_path):
         return MagicMock()
     mock_task.output_model = fake_output_model
 
-    graph = SemanticOptimizationGraph(context=mock_context, train_doc_ids=["doc_1"], val_doc_ids=["val_2"])
+    graph = SemanticOptimizationGraph(
+        context=mock_context, train_doc_ids=["doc_1"], val_doc_ids=["val_2"]
+    )
     state = {
         "val_doc_ids": ["val_2"],
         "val_f1_history": [],
@@ -290,7 +300,9 @@ def test_evaluate_val_updates_best_prompt_on_equal_f1_tie(mock_context, tmp_path
     mock_task.config.judge_field_descriptions = {"yield": "reaction yield"}
     mock_task.config.float_tolerance = 0.05
 
-    graph = SemanticOptimizationGraph(context=mock_context, train_doc_ids=["doc_1", "doc_2"], val_doc_ids=["val_1"])
+    graph = SemanticOptimizationGraph(
+        context=mock_context, train_doc_ids=["doc_1", "doc_2"], val_doc_ids=["val_1"]
+    )
     state = {
         "val_doc_ids": ["val_1"],
         "val_f1_history": [0.75],
@@ -321,7 +333,9 @@ def test_re_graph_hybrid_anchor_to_residual_zero_delta_and_fallback(tmp_path):
     ctx.artifacts_dir.mkdir(parents=True, exist_ok=True)
     ctx.artifacts = ArtifactManager(ctx.artifacts_dir, resume=False)
     ctx.schema_path = tmp_path / "schema.yaml"
-    ctx.schema_path.write_text("name: test\nfields:\n  a:\n    type: str\ncompare_fields: [a]\n", encoding="utf-8")
+    ctx.schema_path.write_text(
+        "name: test\nfields:\n  a:\n    type: str\ncompare_fields: [a]\n", encoding="utf-8"
+    )
     ctx.generated_prompt_path = tmp_path / "generated_instruction.txt"
     ctx.generated_schema_path = tmp_path / "generated_schema.yaml"
     ctx.active_gt_path = tmp_path / "gt.csv"
@@ -389,7 +403,8 @@ def test_re_graph_hybrid_anchor_to_residual_zero_delta_and_fallback(tmp_path):
         final_state = graph.run()
 
     # Iter 1: Anchor (doc_1) -> pos, neg, gen, eval (0.70)
-    # Iter 2: Residual (doc_2) -> Zero-Delta -> skips pos/neg/gen AND skips extraction in eval (reuses 0.70)
+    # Iter 2: Residual (doc_2) -> Zero-Delta -> skips pos/neg/gen AND skips extraction in eval
+    # (reuses 0.70)
     # Iter 3: Residual (doc_3) -> Alignment Fallback -> pos, neg, gen, eval (0.95) -> early stop!
     assert pos_calls == [["doc_1"], ["doc_3"]]
     assert neg_calls == [["doc_1"], ["doc_3"]]
@@ -403,19 +418,38 @@ def test_re_graph_hybrid_anchor_to_residual_zero_delta_and_fallback(tmp_path):
 
 
 def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path):
-    """_evaluate_val must parse GT using base schema (unseen choices safety) and wire student_llm + judge."""
+    (
+        "_evaluate_val must parse GT using base schema (unseen choices safety) and wire student_"
+        "llm + judge."
+    )
     import pandas as pd
 
     from ae.semantic_optimization.context import ArtifactManager
 
     base_schema = tmp_path / "base_schema.yaml"
     base_schema.write_text(
-        "name: test\nfields:\n  target_type:\n    type: str\n    required: false\ncompare_fields:\n  - target_type\nfloat_tolerance: 0.05\n",
+        "name: test\n"
+        "fields:\n"
+        "  target_type:\n"
+        "    type: str\n"
+        "    required: false\n"
+        "compare_fields:\n"
+        "  - target_type\n"
+        "float_tolerance: 0.05\n",
         encoding="utf-8",
     )
     gen_schema = tmp_path / "generated_schema.yaml"
     gen_schema.write_text(
-        "name: test\nfields:\n  target_type:\n    type: str\n    required: false\n    choices:\n      - MIC\ncompare_fields:\n  - target_type\nfloat_tolerance: 0.05\n",
+        "name: test\n"
+        "fields:\n"
+        "  target_type:\n"
+        "    type: str\n"
+        "    required: false\n"
+        "    choices:\n"
+        "      - MIC\n"
+        "compare_fields:\n"
+        "  - target_type\n"
+        "float_tolerance: 0.05\n",
         encoding="utf-8",
     )
     gen_prompt = tmp_path / "generated_instruction.txt"
@@ -447,7 +481,9 @@ def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path)
     ctx.re_client = MagicMock()
     ctx.re_client.get_validation_client.return_value = mock_val_client
     mock_extractor = MagicMock()
-    mock_extractor.forward.return_value = MagicMock(extracted_data={"records": [{"target_type": "MIC"}]})
+    mock_extractor.forward.return_value = MagicMock(
+        extracted_data={"records": [{"target_type": "MIC"}]}
+    )
     ctx.re_client.create_validation_extractor.return_value = mock_extractor
 
     graph = SemanticOptimizationGraph(context=ctx, train_doc_ids=["doc_1"], val_doc_ids=["val_1"])
@@ -468,11 +504,21 @@ def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path)
             captured_metric_kwargs.update(kwargs)
 
         def __call__(self, example, pred):
-            # GT conversion via base_schema must preserve 'pMIC' without failing Literal['MIC'] validation
+            # GT conversion via base_schema must preserve 'pMIC' without failing Literal['MIC']
+            # validation
             assert example.extracted_data.records[0].target_type == "pMIC"
             return 0.88
 
-    with patch("ae.core.evaluation.TaskMetric", SpyTaskMetric):
+    fake_offline_settings = MagicMock()
+    fake_offline_settings.semantic_judge = None
+    fake_offline_settings.get_semantic_judge_llm_config.return_value = None
+    fake_offline_settings.llm = None
+    fake_offline_settings.syntactic_optimization.llm = None
+    fake_offline_settings.syntactic_optimization.float_tolerance = 0.05
+    fake_offline_settings.extraction = MagicMock()
+
+    with patch("ae.core.config.settings.Settings.load", return_value=fake_offline_settings), \
+         patch("ae.core.evaluation.TaskMetric", SpyTaskMetric):
         res = graph._evaluate_val(state)
 
     assert res["val_f1_history"] == [0.88]
@@ -484,7 +530,10 @@ def test_evaluate_val_uses_base_schema_for_gt_and_wires_semantic_judge(tmp_path)
 
 
 def test_evaluate_val_invokes_semantic_judge_end_to_end(tmp_path):
-    """_evaluate_val must invoke student_llm Semantic Judge end-to-end with real TaskMetric and task_name."""
+    (
+        "_evaluate_val must invoke student_llm Semantic Judge end-to-end with real TaskMetric and "
+        "task_name."
+    )
     import pandas as pd
 
     from ae.semantic_optimization.context import ArtifactManager
@@ -557,14 +606,26 @@ def test_evaluate_val_invokes_semantic_judge_end_to_end(tmp_path):
         "context": ctx,
     }
 
-    res = graph._evaluate_val(state)
+    fake_offline_settings = MagicMock()
+    fake_offline_settings.semantic_judge = None
+    fake_offline_settings.get_semantic_judge_llm_config.return_value = None
+    fake_offline_settings.llm = None
+    fake_offline_settings.syntactic_optimization.llm = None
+    fake_offline_settings.syntactic_optimization.float_tolerance = 0.05
+    fake_offline_settings.extraction = MagicMock()
+
+    with patch("ae.core.config.settings.Settings.load", return_value=fake_offline_settings):
+        res = graph._evaluate_val(state)
     assert len(judge_calls) == 1
     assert "Task Domain: benzimidazole_test" in judge_calls[0][0]["content"]
     assert res["val_f1_history"] == [1.0]
 
 
 def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
-    """Simulate resuming from completed Iter 1 artifacts (including resolved stale conflict IDs) into Iter 2 Residual."""
+    (
+        "Simulate resuming from completed Iter 1 artifacts (including resolved stale conflict IDs) "
+        "into Iter 2 Residual."
+    )
     import dspy
     import pandas as pd
 
@@ -598,7 +659,18 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
 
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfields:\n  compound_id:\n    type: str\n    required: false\n  target_relation:\n    type: str\n    required: false\ncompare_fields:\n  - compound_id\n  - target_relation\nfloat_tolerance: 0.05\n",
+        "name: test\n"
+        "fields:\n"
+        "  compound_id:\n"
+        "    type: str\n"
+        "    required: false\n"
+        "  target_relation:\n"
+        "    type: str\n"
+        "    required: false\n"
+        "compare_fields:\n"
+        "  - compound_id\n"
+        "  - target_relation\n"
+        "float_tolerance: 0.05\n",
         encoding="utf-8",
     )
     baseline_path = tmp_path / "baseline.txt"
@@ -718,19 +790,25 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
         _compute_col_cache_key(ctx, "target_relation", [], []), encoding="utf-8"
     )
     _write_rulings_hash(
-        iter1_gen / "columns" / "target_relation.json", _scope_rulings_hash(ctx, "column:target_relation")
+        iter1_gen / "columns" / "target_relation.json",
+        _scope_rulings_hash(ctx, "column:target_relation"),
     )
     # Disable harmonize_prompt in this resume test so candidate_prompt.txt is not re-harmonized.
     ctx.harmonize_prompt = False
 
-    # Extractor returns exact match for doc_2 (Zero-Delta in Iter 2!) and 0.5 F1 on val_1 so Iter 2 executes
+    # Extractor returns exact match for doc_2 (Zero-Delta in Iter 2!) and 0.5 F1 on val_1 so Iter 2
+    # executes
     def _fwd_val(document_text):
         if "doc_2" in document_text:
-            return dspy.Prediction(extracted_data={"records": [{"compound_id": "6a", "target_relation": "="}]})
-        return dspy.Prediction(extracted_data={"records": [{"compound_id": "7a", "target_relation": ">"}]})
+            return dspy.Prediction(
+                extracted_data={"records": [{"compound_id": "6a", "target_relation": "="}]}
+            )
+        return dspy.Prediction(
+            extracted_data={"records": [{"compound_id": "7a", "target_relation": ">"}]}
+        )
 
-    mock_re_client.create_validation_extractor.side_effect = (
-        lambda sig: MagicMock(forward=MagicMock(side_effect=_fwd_val))
+    mock_re_client.create_validation_extractor.side_effect = lambda sig: MagicMock(
+        forward=MagicMock(side_effect=_fwd_val)
     )
 
     called_predictors: list[str] = []
@@ -762,12 +840,23 @@ def test_re_graph_resume_from_iter1_into_iter2_residual(tmp_path):
         return _call
 
     # Also ensure interactive resolver fails if it ever tries to prompt user
-    ctx.resolver.input_fn = lambda _: (_ for _ in ()).throw(AssertionError("Must not prompt HITL on resume"))
+    ctx.resolver.input_fn = lambda _: (_ for _ in ()).throw(
+        AssertionError("Must not prompt HITL on resume")
+    )
 
-    with patch("ae.semantic_optimization.steps.generalization.dspy.Predict", side_effect=fake_predict), \
-         patch("ae.semantic_optimization.steps.schema_refinement.dspy.Predict", side_effect=fake_predict), \
-         patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
-
+    with (
+        patch(
+            "ae.semantic_optimization.steps.generalization.dspy.Predict", side_effect=fake_predict
+        ),
+        patch(
+            "ae.semantic_optimization.steps.schema_refinement.dspy.Predict",
+            side_effect=fake_predict,
+        ),
+        patch(
+            "ae.semantic_optimization.steps.residual_analysis.dspy.Predict",
+            side_effect=fake_predict,
+        ),
+    ):
         graph = SemanticOptimizationGraph(
             context=ctx,
             train_doc_ids=["doc_1", "doc_2"],
@@ -817,7 +906,10 @@ def test_route_after_generalization_in_residual_mode_routes_to_residual(mock_con
 
 
 def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_path):
-    """val_metrics.json cache on --resume uses canonical manifest text and ignores in-place {doc}.md edits."""
+    (
+        "val_metrics.json cache on --resume uses canonical manifest text and ignores in-place "
+        "{doc}.md edits."
+    )
     import dspy
 
     from ae.semantic_optimization.graph import SemanticOptimizationGraph
@@ -827,13 +919,21 @@ def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_pa
     manifest_dir = doc_dir / "02_manifest_visuals"
     manifest_dir.mkdir(parents=True)
     (doc_dir / "val_1.md").write_text("Initial val text", encoding="utf-8")
-    (manifest_dir / "manifest_enriched_text.md").write_text("Canonical val manifest", encoding="utf-8")
+    (manifest_dir / "manifest_enriched_text.md").write_text(
+        "Canonical val manifest", encoding="utf-8"
+    )
 
     gt_path = tmp_path / "gt.csv"
     gt_path.write_text("pdf,compound_id\nval_1,c1\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  compound_id:\n    type: str\ncompare_fields:\n  - compound_id\n",
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  compound_id:\n"
+        "    type: str\n"
+        "compare_fields:\n"
+        "  - compound_id\n",
         encoding="utf-8",
     )
     baseline_path = tmp_path / "baseline.txt"
@@ -842,7 +942,9 @@ def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_pa
     gen_prompt_path.write_text("Prompt v1", encoding="utf-8")
 
     fake_ext = MagicMock()
-    fake_ext.forward.return_value = dspy.Prediction(extracted_data={"records": [{"compound_id": "c1"}]})
+    fake_ext.forward.return_value = dspy.Prediction(
+        extracted_data={"records": [{"compound_id": "c1"}]}
+    )
     fake_re_client = MagicMock()
     fake_re_client.extraction_config = MagicMock(model="test-model")
     fake_re_client.task_config = {"float_tolerance": 0.01}
@@ -862,13 +964,24 @@ def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_pa
         resume=False,
     )
 
-    graph = SemanticOptimizationGraph(context=ctx, train_doc_ids=[], val_doc_ids=["val_1"], f1_threshold=0.9)
-    state = {"context": ctx, "val_doc_ids": ["val_1"], "current_iteration": 1, "val_f1_history": [], "best_f1": 0.0, "best_iteration": 0, "best_prompt": ""}
+    graph = SemanticOptimizationGraph(
+        context=ctx, train_doc_ids=[], val_doc_ids=["val_1"], f1_threshold=0.9
+    )
+    state = {
+        "context": ctx,
+        "val_doc_ids": ["val_1"],
+        "current_iteration": 1,
+        "val_f1_history": [],
+        "best_f1": 0.0,
+        "best_iteration": 0,
+        "best_prompt": "",
+    }
     res1 = graph._evaluate_val(state)
     assert fake_ext.forward.call_count == 1
     assert res1["val_f1_history"] == [1.0]
 
-    # Modify val_1.md in-place (simulating visual unpacking) while manifest_enriched_text.md is unchanged
+    # Modify val_1.md in-place (simulating visual unpacking) while manifest_enriched_text.md is
+    # unchanged
     (doc_dir / "val_1.md").write_text("Unpacked visual text", encoding="utf-8")
     ctx.resume = True
     ctx.artifacts.resume = True
@@ -878,7 +991,10 @@ def test_evaluate_val_cache_survives_inplace_md_edit_when_manifest_exists(tmp_pa
 
 
 def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path):
-    """Per-column Pareto Auto-Rollback restores regressed 'smiles' from iter_1 while keeping 'bacteria' gain in iter_2."""
+    (
+        "Per-column Pareto Auto-Rollback restores regressed 'smiles' from iter_1 while keeping "
+        "'bacteria' gain in iter_2."
+    )
     from ae.semantic_optimization.context import ArtifactManager
 
     ingest_dir = tmp_path / "ingestion"
@@ -889,7 +1005,13 @@ def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -913,8 +1035,12 @@ def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path
     iter2_cols = art_dir / "iterations" / "iter_2" / "04_generalization" / "columns"
     iter1_cols.mkdir(parents=True, exist_ok=True)
     iter2_cols.mkdir(parents=True, exist_ok=True)
-    (iter1_cols / "smiles.json").write_text('{"Semantic_Core_generalized": "iter1_smiles"}', encoding="utf-8")
-    (iter2_cols / "smiles.json").write_text('{"Semantic_Core_generalized": "iter2_broken"}', encoding="utf-8")
+    (iter1_cols / "smiles.json").write_text(
+        '{"Semantic_Core_generalized": "iter1_smiles"}', encoding="utf-8"
+    )
+    (iter2_cols / "smiles.json").write_text(
+        '{"Semantic_Core_generalized": "iter2_broken"}', encoding="utf-8"
+    )
 
     ctx = MagicMock(spec=RunContext)
     ctx.artifacts_dir = art_dir
@@ -933,7 +1059,10 @@ def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path
     ctx.re_client.extraction_config = MagicMock(model="test-model")
 
     graph = SemanticOptimizationGraph(
-        context=ctx, train_doc_ids=["d1", "d2"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
+        context=ctx,
+        train_doc_ids=["d1", "d2"],
+        val_doc_ids=["val_1"],
+        pareto_regression_threshold=0.01,
     )
 
     # Iter 1: smiles=1.0, bacteria=0.5 -> F1=0.75
@@ -971,7 +1100,8 @@ def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path
     assert s1["best_f1"] == 0.75
     assert s1["best_per_field_f1"] == {"smiles": 1.0, "bacteria": 0.5}
 
-    # Iter 2: bacteria improves to 1.0, smiles regresses to 0.8 (-0.20 < -0.01) -> triggers rollback of SMILES only!
+    # Iter 2: bacteria improves to 1.0, smiles regresses to 0.8 (-0.20 < -0.01) -> triggers rollback
+    # of SMILES only!
     gen_prompt_path.write_text(iter2_prompt_broken, encoding="utf-8")
     (art_dir / "iterations" / "iter_2" / "04_generalization" / "candidate_prompt.txt").write_text(
         iter2_prompt_broken, encoding="utf-8"
@@ -1028,7 +1158,10 @@ def test_per_column_pareto_auto_rollback_restores_regressed_column_only(tmp_path
 
 
 def test_evaluate_prompt_on_val_per_field_f1_uses_raw_counts_and_bounded_fallback(tmp_path):
-    """per_field_f1 uses raw field_correct/field_total when present and stays <= 1.0 even when n_p != n_g."""
+    (
+        "per_field_f1 uses raw field_correct/field_total when present and stays <= 1.0 even when "
+        "n_p != n_g."
+    )
     import dspy
 
     ingest_dir = tmp_path / "ingestion"
@@ -1037,10 +1170,18 @@ def test_evaluate_prompt_on_val_per_field_f1_uses_raw_counts_and_bounded_fallbac
     (ingest_dir / "val_2.md").write_text("Val 2", encoding="utf-8")
 
     gt_path = tmp_path / "gt.csv"
-    gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\nval_2,CCN,E. coli\n", encoding="utf-8")
+    gt_path.write_text(
+        "pdf,smiles,bacteria\nval_1,CCO,S. aureus\nval_2,CCN,E. coli\n", encoding="utf-8"
+    )
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1135,7 +1276,10 @@ def test_evaluate_prompt_on_val_per_field_f1_uses_raw_counts_and_bounded_fallbac
 
 
 def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
-    """Strict per-field regression triggers dual-gate rollback; rejected rollback syncs iter_k artifacts from best_k."""
+    (
+        "Strict per-field regression triggers dual-gate rollback; rejected rollback syncs iter_k "
+        "artifacts from best_k."
+    )
     from ae.semantic_optimization.context import ArtifactManager
 
     ingest_dir = tmp_path / "ingestion"
@@ -1146,7 +1290,13 @@ def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1176,14 +1326,24 @@ def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
     (iter1_gen / "candidate_prompt.txt").write_text(iter1_prompt, encoding="utf-8")
     (iter1_gen / "rows.json").write_text('{"rows": "best_rows"}', encoding="utf-8")
     (iter1_gen / "columns" / "smiles.json").write_text('{"col": "best_smiles"}', encoding="utf-8")
-    (iter1_gen / "columns" / "bacteria.json").write_text('{"col": "best_bacteria"}', encoding="utf-8")
-    (iter1_gen / "candidate_schema.yaml").write_text("name: best_schema\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n", encoding="utf-8")
+    (iter1_gen / "columns" / "bacteria.json").write_text(
+        '{"col": "best_bacteria"}', encoding="utf-8"
+    )
+    (iter1_gen / "candidate_schema.yaml").write_text(
+        "name: best_schema\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n",
+        encoding="utf-8",
+    )
 
     (iter2_gen / "candidate_prompt.txt").write_text(iter2_prompt, encoding="utf-8")
     (iter2_gen / "rows.json").write_text('{"rows": "bad_rows"}', encoding="utf-8")
     (iter2_gen / "columns" / "smiles.json").write_text('{"col": "bad_smiles"}', encoding="utf-8")
-    (iter2_gen / "columns" / "bacteria.json").write_text('{"col": "bad_bacteria"}', encoding="utf-8")
-    (iter2_gen / "candidate_schema.yaml").write_text("name: bad_schema\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n", encoding="utf-8")
+    (iter2_gen / "columns" / "bacteria.json").write_text(
+        '{"col": "bad_bacteria"}', encoding="utf-8"
+    )
+    (iter2_gen / "candidate_schema.yaml").write_text(
+        "name: bad_schema\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n",
+        encoding="utf-8",
+    )
 
     ctx = MagicMock(spec=RunContext)
     ctx.artifacts_dir = art_dir
@@ -1202,7 +1362,10 @@ def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
     ctx.re_client.extraction_config = MagicMock(model="test-model")
 
     graph = SemanticOptimizationGraph(
-        context=ctx, train_doc_ids=["d1", "d2"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
+        context=ctx,
+        train_doc_ids=["d1", "d2"],
+        val_doc_ids=["val_1"],
+        pareto_regression_threshold=0.01,
     )
 
     # Iter 1 sets best_strict_per_field_f1 = {"smiles": 1.0, "bacteria": 0.9}
@@ -1240,8 +1403,10 @@ def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
             }
         )
 
-    # Iter 2: semantic per_field_f1 stays 1.0/0.95 (masked by judge!), but strict_per_field_f1 for smiles drops 1.0 -> 0.50!
-    # Post-rollback repaired_f1=0.85 (> pre-rollback 0.70, but < best_f1=0.90) -> must be REJECTED and iter_2 synced from iter_1!
+    # Iter 2: semantic per_field_f1 stays 1.0/0.95 (masked by judge!), but strict_per_field_f1 for
+    # smiles drops 1.0 -> 0.50!
+    # Post-rollback repaired_f1=0.85 (> pre-rollback 0.70, but < best_f1=0.90) -> must be REJECTED
+    # and iter_2 synced from iter_1!
     gen_prompt_path.write_text(iter2_prompt, encoding="utf-8")
     eval_side_effects = [
         {
@@ -1295,14 +1460,21 @@ def test_dual_gate_pareto_rollback_and_sync_on_rejected_rollback(tmp_path):
     assert gen_prompt_path.read_text(encoding="utf-8") == iter1_prompt
     assert (iter2_gen / "candidate_prompt.txt").read_text(encoding="utf-8") == iter1_prompt
     assert (iter2_gen / "rows.json").read_text(encoding="utf-8") == '{"rows": "best_rows"}'
-    assert (iter2_gen / "columns" / "smiles.json").read_text(encoding="utf-8") == '{"col": "best_smiles"}'
-    assert (iter2_gen / "columns" / "bacteria.json").read_text(encoding="utf-8") == '{"col": "best_bacteria"}'
+    assert (iter2_gen / "columns" / "smiles.json").read_text(
+        encoding="utf-8"
+    ) == '{"col": "best_smiles"}'
+    assert (iter2_gen / "columns" / "bacteria.json").read_text(
+        encoding="utf-8"
+    ) == '{"col": "best_bacteria"}'
     assert "best_schema" in (iter2_gen / "candidate_schema.yaml").read_text(encoding="utf-8")
     assert "best_schema" in gen_schema_path.read_text(encoding="utf-8")
 
 
 def test_pareto_rollback_rolls_back_rows_json_when_all_columns_regress(tmp_path):
-    """When all columns regress, rollback_targets includes 'rows' and rows.json is restored from best_k."""
+    (
+        "When all columns regress, rollback_targets includes 'rows' and rows.json is restored from "
+        "best_k."
+    )
     from ae.semantic_optimization.context import ArtifactManager
 
     ingest_dir = tmp_path / "ingestion"
@@ -1312,7 +1484,13 @@ def test_pareto_rollback_rolls_back_rows_json_when_all_columns_regress(tmp_path)
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1356,7 +1534,10 @@ def test_pareto_rollback_rolls_back_rows_json_when_all_columns_regress(tmp_path)
     ctx.re_client.extraction_config = MagicMock(model="test-model")
 
     graph = SemanticOptimizationGraph(
-        context=ctx, train_doc_ids=["d1", "d2"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
+        context=ctx,
+        train_doc_ids=["d1", "d2"],
+        val_doc_ids=["val_1"],
+        pareto_regression_threshold=0.01,
     )
     gen_prompt_path.write_text(iter2_prompt, encoding="utf-8")
 
@@ -1411,7 +1592,10 @@ def test_pareto_rollback_rolls_back_rows_json_when_all_columns_regress(tmp_path)
 
 
 def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
-    """strict_f1_score gates post-rollback acceptance and acts as tie-breaker; full revert records best_f1 & recomputes cache key."""
+    (
+        "strict_f1_score gates post-rollback acceptance and acts as tie-breaker; full revert "
+        "records best_f1 & recomputes cache key."
+    )
     from ae.semantic_optimization.context import ArtifactManager
 
     ingest_dir = tmp_path / "ingestion"
@@ -1421,7 +1605,13 @@ def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1487,7 +1677,8 @@ def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
             "f1_score": 0.90,
             "macro_f1": 0.90,
             "micro_f1": 0.90,
-            "strict_f1_score": 0.80,  # Dropped by 0.08 from best_strict_f1=0.88 -> fail strict gate!
+            # Dropped by 0.08 from best_strict_f1=0.88 -> fail strict gate!
+            "strict_f1_score": 0.80,
             "strict_micro_f1": 0.80,
             "strict_macro_f1": 0.80,
             "per_field_f1": {"smiles": 0.90, "bacteria": 0.95},
@@ -1519,10 +1710,13 @@ def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
     assert s2["val_f1_history"] == [0.90, 0.90]
     assert gen_prompt_path.read_text(encoding="utf-8") == iter1_prompt
 
-    # Resuming on iter_2 must hit val_metrics.json cache (val_cache_key recomputed for iter1_prompt!)
+    # Resuming on iter_2 must hit val_metrics.json cache (val_cache_key recomputed for
+    # iter1_prompt!)
     ctx.resume = True
     ctx.artifacts.resume = True
-    with patch.object(graph, "_evaluate_prompt_on_val", side_effect=AssertionError("Should hit cache")):
+    with patch.object(
+        graph, "_evaluate_prompt_on_val", side_effect=AssertionError("Should hit cache")
+    ):
         s2_cached = graph._evaluate_val(
             {
                 "context": ctx,
@@ -1541,7 +1735,8 @@ def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
         )
     assert s2_cached["val_f1_history"] == [0.90, 0.90]
 
-    # 2. Tie-breaker on best_* update: f1_score == best_f1 (0.90), strict_f1_score < best_strict_f1 (0.85 < 0.88) -> keep best_iteration=1
+    # 2. Tie-breaker on best_* update: f1_score == best_f1 (0.90), strict_f1_score < best_strict_f1
+    # (0.85 < 0.88) -> keep best_iteration=1
     ctx.resume = False
     ctx.artifacts.resume = False
     iter3_prompt = iter1_prompt.replace("Best bacteria.", "Tied bacteria.")
@@ -1583,7 +1778,10 @@ def test_pareto_strict_f1_gate_tie_breaker_and_cache_recompute(tmp_path):
 
 
 def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
-    """Row-only regression targets ['rows'] rollback; small sub-threshold drop with empty regressed_fields syncs from best_k."""
+    (
+        "Row-only regression targets ['rows'] rollback; small sub-threshold drop with empty "
+        "regressed_fields syncs from best_k."
+    )
     from ae.semantic_optimization.context import ArtifactManager
 
     ingest_dir = tmp_path / "ingestion"
@@ -1593,7 +1791,13 @@ def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1638,10 +1842,14 @@ def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
     ctx.re_client.extraction_config = MagicMock(model="test-model")
 
     graph = SemanticOptimizationGraph(
-        context=ctx, train_doc_ids=["d1", "d2"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
+        context=ctx,
+        train_doc_ids=["d1", "d2"],
+        val_doc_ids=["val_1"],
+        pareto_regression_threshold=0.01,
     )
 
-    # Case 1: Row-only regression (per_field_f1 has 0 regressions, but f1_score dropped 0.90 -> 0.70 due to FPs)
+    # Case 1: Row-only regression (per_field_f1 has 0 regressions, but f1_score dropped 0.90 -> 0.70
+    # due to FPs)
     gen_prompt_path.write_text(iter2_row_broken, encoding="utf-8")
     with patch.object(
         graph,
@@ -1697,7 +1905,8 @@ def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
     assert "Strong bacteria." in s2["best_prompt"]
     assert (iter2_gen / "rows.json").read_text(encoding="utf-8") == '{"rows": "iter1_rows"}'
 
-    # Case 2: Small drop below best_f1 within threshold (0.895 vs 0.90) with regressed_fields == [] -> syncs from best_k to prevent base drift
+    # Case 2: Small drop below best_f1 within threshold (0.895 vs 0.90) with regressed_fields == []
+    # -> syncs from best_k to prevent base drift
     iter3_gen = art_dir / "iterations" / "iter_3" / "04_generalization"
     (iter3_gen / "columns").mkdir(parents=True, exist_ok=True)
     iter3_drifted = iter1_prompt.replace("Weak bacteria.", "Slightly worse bacteria.")
@@ -1742,7 +1951,10 @@ def test_pareto_row_only_regression_and_base_drift_sync(tmp_path):
 
 
 def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_guards(tmp_path):
-    """Covers consolidation rollback, adaptive field threshold, raw_val_f1_history, cache key fields, and error/strict base drift sync."""
+    (
+        "Covers consolidation rollback, adaptive field threshold, raw_val_f1_history, cache key "
+        "fields, and error/strict base drift sync."
+    )
     from pydantic import SecretStr
 
     from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
@@ -1756,7 +1968,13 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
     gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
     schema_path = tmp_path / "schema.yaml"
     schema_path.write_text(
-        "name: test\nfloat_tolerance: 0.01\nfields:\n  smiles:\n    type: str\n  bacteria:\n    type: str\n"
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
         "compare_fields:\n  - smiles\n  - bacteria\n",
         encoding="utf-8",
     )
@@ -1787,10 +2005,14 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
 
     (iter1_gen / "candidate_prompt.txt").write_text(iter1_prompt, encoding="utf-8")
     (iter1_gen / "columns" / "smiles.json").write_text('{"col": "best_smiles"}', encoding="utf-8")
-    (iter1_cons / "columns" / "smiles.json").write_text('{"cons": "best_smiles_cons"}', encoding="utf-8")
+    (iter1_cons / "columns" / "smiles.json").write_text(
+        '{"cons": "best_smiles_cons"}', encoding="utf-8"
+    )
     (iter2_gen / "candidate_prompt.txt").write_text(iter2_prompt, encoding="utf-8")
     (iter2_gen / "columns" / "smiles.json").write_text('{"col": "broken_smiles"}', encoding="utf-8")
-    (iter2_cons / "columns" / "smiles.json").write_text('{"cons": "broken_smiles_cons"}', encoding="utf-8")
+    (iter2_cons / "columns" / "smiles.json").write_text(
+        '{"cons": "broken_smiles_cons"}', encoding="utf-8"
+    )
 
     ctx = MagicMock(spec=RunContext)
     ctx.artifacts_dir = art_dir
@@ -1808,14 +2030,19 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
     ctx.re_client = MagicMock()
     ctx.re_client.extraction_config = ExtractionConfig(
         execution={"agent_thinking_level": "low", "structured_output_batch_size": 0},
-        model={"provider": "gemini", "model": "gemini-3.8-flash", "gemini": {"thinking_level": "medium"}},
+        model={
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "gemini": {"thinking_level": "medium"},
+        },
     )
 
     graph = SemanticOptimizationGraph(
         context=ctx, train_doc_ids=["d1"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
     )
 
-    # 1. Adaptive threshold in _find_regressed_fields: 1/5 = 0.20 drop is NOT regression when field_totals={'smiles': 5},
+    # 1. Adaptive threshold in _find_regressed_fields: 1/5 = 0.20 drop is NOT regression when
+    # field_totals={'smiles': 5},
     #    whereas 2/5 = 0.40 drop IS flagged! Without field_totals, 0.20 IS flagged.
     assert graph._find_regressed_fields({"smiles": 0.80}, {"smiles": 1.0}, {}, {}) == ["smiles"]
     assert graph._find_regressed_fields(
@@ -1824,7 +2051,8 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
     assert graph._find_regressed_fields(
         {"smiles": 0.59}, {"smiles": 1.0}, {}, {}, field_totals={"smiles": 5}
     ) == ["smiles"]
-    # Rounded 1-row flip (5/6 = 0.833333 vs 1.0) must not trigger false regression due to 6-decimal rounding
+    # Rounded 1-row flip (5/6 = 0.833333 vs 1.0) must not trigger false regression due to 6-decimal
+    # rounding
     assert graph._find_regressed_fields(
         {"smiles": round(5 / 6, 6)}, {"smiles": 1.0}, {}, {}, field_totals={"smiles": 6}
     ) == []
@@ -1849,7 +2077,8 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
                 "evaluated_count": 1,
             },
             {
-                "f1_score": 0.80,  # < best_f1 0.90 -> triggers full revert & preserves raw_f1_score=0.60
+                # < best_f1 0.90 -> triggers full revert & preserves raw_f1_score=0.60
+                "f1_score": 0.80,
                 "macro_f1": 0.80,
                 "micro_f1": 0.80,
                 "strict_f1_score": 0.80,
@@ -1880,7 +2109,9 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
                 "pareto_rollback_history": [],
             }
         )
-    assert "best_smiles_cons" in (iter2_cons / "columns" / "smiles.json").read_text(encoding="utf-8")
+    assert "best_smiles_cons" in (iter2_cons / "columns" / "smiles.json").read_text(
+        encoding="utf-8"
+    )
     assert (iter2_cons / "columns" / "smiles.pre_rollback.json").exists()
     assert s2["val_f1_history"] == [0.90, 0.90]
     assert s2["raw_val_f1_history"] == [0.90, 0.60]
@@ -1890,7 +2121,11 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
     ctx.artifacts.resume = True
     ctx.re_client.extraction_config = ExtractionConfig(
         execution={"agent_thinking_level": "high", "structured_output_batch_size": 2},
-        model={"provider": "gemini", "model": "gemini-3.8-flash", "gemini": {"thinking_level": "high"}},
+        model={
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "gemini": {"thinking_level": "high"},
+        },
     )
     with patch.object(
         graph,
@@ -1915,7 +2150,8 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
             }
         )
     assert spy_eval.call_count == 1
-    # On exception in iter >= 2, active prompt & iter_2 artifacts sync back to best_prompt (no base drift!)
+    # On exception in iter >= 2, active prompt & iter_2 artifacts sync back to best_prompt (no base
+    # drift!)
     assert gen_prompt_path.read_text(encoding="utf-8") == iter1_prompt
     assert s2_err["raw_val_f1_history"] == [0.90, 0.0]
     assert s2_err["val_f1_history"] == [0.90, 0.90]
@@ -1947,7 +2183,9 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
             return 1.0
 
     mock_ext = MagicMock()
-    mock_ext.forward.return_value = MagicMock(extracted_data={"records": [{"smiles": "CCO", "bacteria": "S. aureus"}]})
+    mock_ext.forward.return_value = MagicMock(
+        extracted_data={"records": [{"smiles": "CCO", "bacteria": "S. aureus"}]}
+    )
     ctx.re_client.create_validation_extractor.return_value = mock_ext
     with patch("ae.core.config.settings.Settings.load", return_value=fake_settings), \
          patch("google.genai.Client", return_value=MagicMock()), \
@@ -1961,6 +2199,309 @@ def test_pareto_consolidation_rollback_adaptive_threshold_raw_history_and_drift_
             enable_judge=True,
         )
     assert captured_metric["student_llm"].model == "gemini-3.7-flash"
+
+
+def test_pareto_accepted_rollback_clears_sha256_and_resume_restores_pareto_history(tmp_path):
+    (
+        "BUG-073: accepted rollback unlinks candidate_prompt.txt.sha256; cache hit restores "
+        "pareto_rollback_history."
+    )
+
+    from ae.semantic_optimization.context import ArtifactManager
+
+    ingest_dir = tmp_path / "ingestion"
+    ingest_dir.mkdir(parents=True, exist_ok=True)
+    (ingest_dir / "val_1.md").write_text("Val 1", encoding="utf-8")
+    gt_path = tmp_path / "gt.csv"
+    gt_path.write_text("pdf,smiles,bacteria\nval_1,CCO,S. aureus\n", encoding="utf-8")
+    schema_path = tmp_path / "schema.yaml"
+    schema_path.write_text(
+        "name: test\n"
+        "float_tolerance: 0.01\n"
+        "fields:\n"
+        "  smiles:\n"
+        "    type: str\n"
+        "  bacteria:\n"
+        "    type: str\n"
+        "compare_fields:\n  - smiles\n  - bacteria\n",
+        encoding="utf-8",
+    )
+    gen_prompt_path = tmp_path / "generated_instruction.txt"
+    iter1_prompt = (
+        "Preamble\n\n---\n\n"
+        "RECORD SELECTION\n\nInclude:\n- Best row.\n\n---\n\n"
+        "SMILES\n\nExtract:\n- Best SMILES.\n\n---\n\n"
+        "BACTERIA\n\nExtract:\n- Weak bacteria.\n"
+    )
+    iter2_prompt = (
+        "Preamble\n\n---\n\n"
+        "RECORD SELECTION\n\nInclude:\n- Best row.\n\n---\n\n"
+        "SMILES\n\nExtract:\n- Broken SMILES.\n\n---\n\n"
+        "BACTERIA\n\nExtract:\n- Strong bacteria.\n"
+    )
+
+    art_dir = tmp_path / "artifacts"
+    iter1_gen = art_dir / "iterations" / "iter_1" / "04_generalization"
+    iter2_gen = art_dir / "iterations" / "iter_2" / "04_generalization"
+    (iter1_gen / "columns").mkdir(parents=True, exist_ok=True)
+    (iter2_gen / "columns").mkdir(parents=True, exist_ok=True)
+    (iter1_gen / "candidate_prompt.txt").write_text(iter1_prompt, encoding="utf-8")
+    (iter1_gen / "columns" / "smiles.json").write_text('{"col": "best"}', encoding="utf-8")
+    (iter2_gen / "candidate_prompt.txt").write_text(iter2_prompt, encoding="utf-8")
+    sha_path = iter2_gen / "candidate_prompt.txt.sha256"
+    sha_path.write_text("pre_rollback_hash", encoding="utf-8")
+    (iter2_gen / "columns" / "smiles.json").write_text('{"col": "broken"}', encoding="utf-8")
+
+    ctx = MagicMock(spec=RunContext)
+    ctx.artifacts_dir = art_dir
+    ctx.artifacts = ArtifactManager(art_dir, resume=False)
+    ctx.schema_path = schema_path
+    ctx.generated_schema_path = None
+    ctx.generated_prompt_path = gen_prompt_path
+    ctx.active_gt_path = gt_path
+    ctx.ingestion_dir = ingest_dir
+    ctx.config_path = None
+    ctx.resume = False
+    ctx.enable_semantic_judge = False
+    ctx.selection_metric = "micro_f1"
+    ctx.pareto_regression_threshold = 0.01
+    ctx.re_client = MagicMock()
+    ctx.re_client.extraction_config = MagicMock(model="test-model")
+
+    graph = SemanticOptimizationGraph(
+        context=ctx, train_doc_ids=["d1"], val_doc_ids=["val_1"], pareto_regression_threshold=0.01
+    )
+    gen_prompt_path.write_text(iter2_prompt, encoding="utf-8")
+
+    with patch.object(
+        graph,
+        "_evaluate_prompt_on_val",
+        side_effect=[
+            {
+                "f1_score": 0.65,
+                "macro_f1": 0.65,
+                "micro_f1": 0.65,
+                "strict_f1_score": 0.65,
+                "strict_micro_f1": 0.65,
+                "strict_macro_f1": 0.65,
+                "per_field_f1": {"smiles": 0.50, "bacteria": 0.95},
+                "strict_per_field_f1": {"smiles": 0.50, "bacteria": 0.95},
+                "per_field_total": {"smiles": 10.0, "bacteria": 10.0},
+                "doc_scores": {"val_1": {"f1": 0.65, "gts": 1}},
+                "evaluated_count": 1,
+            },
+            {
+                "f1_score": 0.95,
+                "macro_f1": 0.95,
+                "micro_f1": 0.95,
+                "strict_f1_score": 0.95,
+                "strict_micro_f1": 0.95,
+                "strict_macro_f1": 0.95,
+                "per_field_f1": {"smiles": 0.90, "bacteria": 0.95},
+                "strict_per_field_f1": {"smiles": 0.90, "bacteria": 0.95},
+                "per_field_total": {"smiles": 10.0, "bacteria": 10.0},
+                "doc_scores": {"val_1": {"f1": 0.95, "gts": 1}},
+                "evaluated_count": 1,
+            },
+        ],
+    ):
+        s2 = graph._evaluate_val(
+            {
+                "context": ctx,
+                "val_doc_ids": ["val_1"],
+                "current_iteration": 2,
+                "val_f1_history": [0.90],
+                "raw_val_f1_history": [0.90],
+                "val_per_field_history": [{"smiles": 0.90, "bacteria": 0.90}],
+                "best_f1": 0.90,
+                "best_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_strict_f1": 0.90,
+                "best_strict_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_iteration": 1,
+                "best_prompt": iter1_prompt,
+                "pareto_rollback_history": [],
+            }
+        )
+
+    assert s2["pareto_rollback_history"][0]["accepted"] is True
+    # Stale pre-rollback .sha256 must be removed when candidate_prompt.txt is overwritten
+    assert not sha_path.exists()
+
+    # On resume, pareto_rollback_history must be restored on cache hit (both effective & candidate
+    # keys)
+    ctx.resume = True
+    ctx.artifacts.resume = True
+    with patch.object(
+        graph, "_evaluate_prompt_on_val", side_effect=AssertionError("Should hit cache")
+    ):
+        s2_cached = graph._evaluate_val(
+            {
+                "context": ctx,
+                "val_doc_ids": ["val_1"],
+                "current_iteration": 2,
+                "val_f1_history": [0.90],
+                "raw_val_f1_history": [0.90],
+                "val_per_field_history": [{"smiles": 0.90, "bacteria": 0.90}],
+                "best_f1": 0.90,
+                "best_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_strict_f1": 0.90,
+                "best_strict_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_iteration": 1,
+                "best_prompt": iter1_prompt,
+                "pareto_rollback_history": [],
+            }
+        )
+    assert len(s2_cached["pareto_rollback_history"]) == 1
+    assert s2_cached["pareto_rollback_history"][0]["accepted"] is True
+    assert "Best SMILES." in s2_cached["best_prompt"]
+    assert "Strong bacteria." in s2_cached["best_prompt"]
+
+    # Also hitting via candidate_cache_key (when generalization regenerated pre-rollback
+    # iter2_prompt)
+    gen_prompt_path.write_text(iter2_prompt, encoding="utf-8")
+    with patch.object(
+        graph,
+        "_evaluate_prompt_on_val",
+        side_effect=AssertionError("Should hit candidate_cache_key"),
+    ):
+        s2_cand_cached = graph._evaluate_val(
+            {
+                "context": ctx,
+                "val_doc_ids": ["val_1"],
+                "current_iteration": 2,
+                "val_f1_history": [0.90],
+                "raw_val_f1_history": [0.90],
+                "val_per_field_history": [{"smiles": 0.90, "bacteria": 0.90}],
+                "best_f1": 0.90,
+                "best_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_strict_f1": 0.90,
+                "best_strict_per_field_f1": {"smiles": 0.90, "bacteria": 0.90},
+                "best_iteration": 1,
+                "best_prompt": iter1_prompt,
+                "pareto_rollback_history": [],
+            }
+        )
+    assert len(s2_cand_cached["pareto_rollback_history"]) == 1
+    assert "Best SMILES." in s2_cand_cached["best_prompt"]
+    assert "Strong bacteria." in s2_cand_cached["best_prompt"]
+
+
+def test_val_cache_key_invalidates_on_v2_flags_and_judge_model(tmp_path):
+    (
+        "BUG-074: val_metrics.json cache invalidates when v2 ExtractionConfig flags or "
+        "semantic_judge.model change."
+    )
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
+    from ae.core.config.optimization_settings import ExtractionConfig
+    from ae.semantic_optimization.context import ArtifactManager
+
+    ingest_dir = tmp_path / "ingestion"
+    ingest_dir.mkdir(parents=True, exist_ok=True)
+    (ingest_dir / "val_1.md").write_text("Val 1", encoding="utf-8")
+    gt_path = tmp_path / "gt.csv"
+    gt_path.write_text("pdf,smiles\nval_1,CCO\n", encoding="utf-8")
+    schema_path = tmp_path / "schema.yaml"
+    schema_path.write_text(
+        "name: test\nfields:\n  smiles:\n    type: str\ncompare_fields: [smiles]\n",
+        encoding="utf-8",
+    )
+    gen_prompt_path = tmp_path / "generated_instruction.txt"
+    gen_prompt_path.write_text("Prompt v1", encoding="utf-8")
+
+    ctx = MagicMock(spec=RunContext)
+    ctx.artifacts_dir = tmp_path / "artifacts"
+    ctx.artifacts = ArtifactManager(ctx.artifacts_dir, resume=False)
+    ctx.schema_path = schema_path
+    ctx.generated_schema_path = None
+    ctx.generated_prompt_path = gen_prompt_path
+    ctx.active_gt_path = gt_path
+    ctx.ingestion_dir = ingest_dir
+    ctx.config_path = None
+    ctx.resume = False
+    ctx.enable_semantic_judge = True
+    ctx.selection_metric = "micro_f1"
+    ctx.re_client = MagicMock()
+    ctx.re_client.extraction_config = ExtractionConfig(
+        execution={"manifest_first_batching": False, "enable_source_tracking": False},
+        model={"provider": "gemini", "model": "gemini-3.8-flash"},
+    )
+
+    judge_v1 = LLMInstanceConfig(
+        provider="gemini",
+        model="gemini-3.7-flash",
+        max_retries=1,
+        temperature=0.0,
+        top_p=0.95,
+        enable_cache=False,
+        gemini=GeminiInstanceConfig(api_key=SecretStr("k"), thinking_level="low"),
+    )
+    student_cfg = judge_v1.model_copy(update={"model": "gemini-3.8-flash"})
+    settings_mock = MagicMock()
+    settings_mock.llm = SimpleNamespace(student=student_cfg, semantic_judge=judge_v1)
+    settings_mock.semantic_judge = judge_v1
+    settings_mock.get_semantic_judge_llm_config.return_value = judge_v1
+
+    graph = SemanticOptimizationGraph(context=ctx, train_doc_ids=["d1"], val_doc_ids=["val_1"])
+    base_state = {
+        "context": ctx,
+        "val_doc_ids": ["val_1"],
+        "current_iteration": 1,
+        "val_f1_history": [],
+        "raw_val_f1_history": [],
+        "val_per_field_history": [],
+        "best_f1": 0.0,
+        "best_per_field_f1": {},
+        "best_strict_f1": 0.0,
+        "best_strict_per_field_f1": {},
+        "best_iteration": 1,
+        "best_prompt": "",
+        "pareto_rollback_history": [],
+    }
+    eval_res = {
+        "f1_score": 0.9,
+        "macro_f1": 0.9,
+        "micro_f1": 0.9,
+        "strict_f1_score": 0.9,
+        "strict_micro_f1": 0.9,
+        "strict_macro_f1": 0.9,
+        "per_field_f1": {"smiles": 0.9},
+        "strict_per_field_f1": {"smiles": 0.9},
+        "per_field_total": {"smiles": 1.0},
+        "doc_scores": {"val_1": {"f1": 0.9, "gts": 1}},
+        "evaluated_count": 1,
+    }
+
+    with patch("ae.core.config.settings.Settings.load", return_value=settings_mock), \
+         patch.object(graph, "_evaluate_prompt_on_val", return_value=eval_res) as spy_eval:
+        graph._evaluate_val(dict(base_state))
+        assert spy_eval.call_count == 1
+
+        # Same settings on resume -> cache hit
+        ctx.resume = True
+        ctx.artifacts.resume = True
+        graph._evaluate_val(dict(base_state))
+        assert spy_eval.call_count == 1
+
+        # Flip v2 flag manifest_first_batching -> cache miss
+        ctx.re_client.extraction_config = ExtractionConfig(
+            execution={"manifest_first_batching": True, "enable_source_tracking": False},
+            model={"provider": "gemini", "model": "gemini-3.8-flash"},
+        )
+        graph._evaluate_val(dict(base_state))
+        assert spy_eval.call_count == 2
+
+        # Change judge model with same thinking_level="low" -> cache miss
+        judge_v2 = judge_v1.model_copy(update={"model": "gemini-3.8-pro"})
+        settings_mock.llm = SimpleNamespace(student=student_cfg, semantic_judge=judge_v2)
+        settings_mock.semantic_judge = judge_v2
+        settings_mock.get_semantic_judge_llm_config.return_value = judge_v2
+        graph._evaluate_val(dict(base_state))
+        assert spy_eval.call_count == 3
+
 
 
 

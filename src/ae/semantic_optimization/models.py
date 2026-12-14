@@ -86,7 +86,7 @@ class PositiveRowsOutput(BaseModel):
 
 
 class FieldAnalysis(BaseModel):
-    row_id: str = Field(default="row_1", description="Identifier of the target row (e.g., row_1)")
+    row_id: str = Field(default="", description="Identifier of the target row (e.g., row_1)")
     field_name: str
     raw_text: str
     ground_truth: str
@@ -104,7 +104,9 @@ class FieldAnalysis(BaseModel):
     Transformation_description: str
     Suspected_Ingestion_Or_GT_Issue: str = Field(
         default="None",
-        description="Factual mismatch between text and GT due to potential OCR/VLM hallucination or GT typo"
+        description=(
+            "Factual mismatch between text and GT due to potential OCR/VLM hallucination or GT typo"
+        )
     )
 
 
@@ -147,7 +149,7 @@ class NegativeRowsOutput(BaseModel):
 
 
 class CandidateAnalysis(BaseModel):
-    row_id: str = Field(default="row_1", description="Identifier of the target row (e.g., row_1)")
+    row_id: str = Field(default="", description="Identifier of the target row (e.g., row_1)")
     raw_text: str
     candidate_value: str
     ground_truth: str
@@ -165,7 +167,7 @@ class CandidateAnalysis(BaseModel):
 
 
 class NegativeFieldResult(BaseModel):
-    row_id: str = Field(default="row_1", description="Identifier of the target row (e.g., row_1)")
+    row_id: str = Field(default="", description="Identifier of the target row (e.g., row_1)")
     field_name: str
     candidates: list[CandidateAnalysis] = Field(default_factory=list)
 
@@ -203,7 +205,9 @@ class GeneralizedRowsOutput(BaseModel):
     )
     Entity_Role_and_Filtration_Policy: str = Field(
         default="",
-        description="Consolidated policy for target vs reference entities and filtration boundaries",
+        description=(
+            "Consolidated policy for target vs reference entities and filtration boundaries"
+        ),
     )
     Instructions: RowInstructions
     Rule_Attributions: list[RuleAttribution] = Field(default_factory=list)
@@ -271,13 +275,18 @@ class PromptHarmonizationOutput(BaseModel):
     )
     harmonization_notes: list[str] = Field(
         default_factory=list,
-        description="List of cross-column alignments, deduplications, and baseline integrations applied",
+        description=(
+            "List of cross-column alignments, deduplications, and baseline integrations applied"
+        ),
     )
 
 
 class PromptContradictionItem(BaseModel):
     section_a: str = Field(
-        description="Header key of the first conflicting section (e.g., EXPERT RULINGS, RECORD SELECTION, or FIELD_NAME)"
+        description=(
+            "Header key of the first conflicting section (e.g., EXPERT RULINGS, RECORD SELECTION, "
+            "or FIELD_NAME)"
+        )
     )
     section_b: str = Field(
         description="Header key of the second conflicting section (e.g., BACTERIA, TARGET_TYPE)"
@@ -286,7 +295,9 @@ class PromptContradictionItem(BaseModel):
         description="Concise explanation of the contradiction between the two sections"
     )
     resolution_guidance: str = Field(
-        description="Concrete harmonization guidance (e.g., scope separation or specificity precedence)"
+        description=(
+            "Concrete harmonization guidance (e.g., scope separation or specificity precedence)"
+        )
     )
 
 
@@ -304,7 +315,10 @@ class FieldConstraintProposal(BaseModel):
     )
     is_closed_enum: bool = Field(
         default=False,
-        description="True ONLY if the field has a finite closed vocabulary of discrete categories/operators/labels",
+        description=(
+            "True ONLY if the field has a finite closed vocabulary of discrete "
+            "categories/operators/labels"
+        ),
     )
     choices: list[str] = Field(
         default_factory=list,
@@ -312,11 +326,17 @@ class FieldConstraintProposal(BaseModel):
     )
     default_value: Optional[str] = Field(
         default=None,
-        description="Explicit default value ONLY when the prompt/rules define a deterministic default for absent values",
+        description=(
+            "Explicit default value ONLY when the prompt/rules define a deterministic default for "
+            "absent values"
+        ),
     )
     pattern: Optional[str] = Field(
         default=None,
-        description="Conservative regex pattern ONLY for strictly invariant syntactic formats; otherwise null",
+        description=(
+            "Conservative regex pattern ONLY for strictly invariant syntactic formats; otherwise "
+            "null"
+        ),
     )
     min_value: Optional[float] = Field(
         default=None,

@@ -5,7 +5,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
@@ -43,7 +43,20 @@ def create_argument_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--non-interactive",
         action="store_true",
-        help="Disable interactive terminal prompts and use auto-resolution"
+        help=(
+            "Disable interactive terminal prompts and use auto-resolution (alias for --hitl-mode "
+            "auto)"
+        ),
+    )
+    run_parser.add_argument(
+        "--hitl-mode",
+        type=str,
+        choices=["auto", "interactive"],
+        default=None,
+        help=(
+            "Conflict resolution mode: 'auto' (0 HITL, no GT/.md edits) or 'interactive' (terminal "
+            "HITL)"
+        ),
     )
     run_parser.add_argument(
         "--config",
@@ -59,7 +72,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
     add_dataset_arguments(run_parser)
 
     # Status parser
-    status_parser = subparsers.add_parser("status", help="Show status of semantic prompt optimization artifacts")
+    status_parser = subparsers.add_parser(
+        "status", help="Show status of semantic prompt optimization artifacts"
+    )
     status_parser.add_argument(
         "--config",
         type=Path,
@@ -93,7 +108,11 @@ def status_command(args) -> int:
     except Exception:
         pass
 
-    artifacts_dir = custom_settings.semantic_optimization.artifacts_dir if custom_settings.semantic_optimization else Path("data/interim/semantic_optimization")
+    artifacts_dir = (
+        custom_settings.semantic_optimization.artifacts_dir
+        if custom_settings.semantic_optimization
+        else Path("data/interim/semantic_optimization")
+    )
     task_art_dir = artifacts_dir
 
     print("=" * 60)
@@ -127,7 +146,9 @@ def status_command(args) -> int:
 
     final_prompt_path = custom_settings.paths.generated_prompt_file
     if final_prompt_path.exists():
-        print(f"  {'Final Generated Prompt':<40} : EXISTS ({final_prompt_path.stat().st_size} bytes)")
+        print(
+            f"  {'Final Generated Prompt':<40} : EXISTS ({final_prompt_path.stat().st_size} bytes)"
+        )
     else:
         print(f"  {'Final Generated Prompt':<40} : MISSING")
 
@@ -143,9 +164,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "status":
         return status_command(args)
     elif args.command == "run":
-        settings_container = {}
-        re_client_container = {}
-        args_container = {}
+        settings_container: Dict[str, Any] = {}
+        re_client_container: Dict[str, Any] = {}
+        args_container: Dict[str, Any] = {}
 
         def setup_llms(settings: Settings) -> None:
             settings_container["settings"] = settings
@@ -185,29 +206,49 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             gt_path = settings.paths.ground_truth_file
             split_path = settings.paths.splits_file
-            use_split = settings.semantic_optimization.use_split if settings.semantic_optimization else "train"
+            use_split = (
+                settings.semantic_optimization.use_split
+                if settings.semantic_optimization
+                else "train"
+            )
 
             from ae.core.storage.splits import load_split_ordered
             doc_ids = load_split_ordered(split_path, use_split)
             logger.info(f"Loaded {len(doc_ids)} document IDs from {split_path} split '{use_split}'")
 
-            val_split = getattr(settings.semantic_optimization, "val_split", "val") if settings.semantic_optimization else "val"
+            val_split = (
+                getattr(settings.semantic_optimization, "val_split", "val")
+                if settings.semantic_optimization
+                else "val"
+            )
             val_doc_ids: list[str] = []
             try:
                 val_doc_ids = load_split_ordered(split_path, val_split)
-                logger.info(f"Loaded {len(val_doc_ids)} validation doc IDs from {split_path} split '{val_split}'")
-            except Exception:
-                pass
+                logger.info(
+                    f"Loaded {len(val_doc_ids)} validation doc IDs from {split_path} split '"
+                    f"{val_split}'"
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load validation split '%s' from %s: %s; proceeding with empty "
+                    "validation set.",
+                    val_split,
+                    split_path,
+                    exc,
+                )
 
             sem_opt = settings.semantic_optimization
-            f1_threshold = getattr(sem_opt, "f1_threshold", 0.85) if sem_opt else 0.85
+            f1_threshold = getattr(sem_opt, "f1_threshold", 0.98) if sem_opt else 0.98
             min_train_docs = getattr(sem_opt, "min_train_docs", 6) if sem_opt else 6
             strict_f1_threshold = (
                 getattr(sem_opt, "strict_f1_threshold", 0.90) if sem_opt else 0.90
             )
+            selection_metric = (
+                getattr(sem_opt, "selection_metric", "micro_f1") if sem_opt else "micro_f1"
+            )
             max_tool_iterations = getattr(sem_opt, "max_tool_iterations", 5) if sem_opt else 5
             initial_docs = getattr(sem_opt, "initial_docs", 2) if sem_opt else 2
-            step_size = getattr(sem_opt, "step_size", 2) if sem_opt else 2
+            step_size = getattr(sem_opt, "step_size", 4) if sem_opt else 4
             row_batch_size = getattr(sem_opt, "row_batch_size", 5) if sem_opt else 5
             column_batch_size = getattr(sem_opt, "column_batch_size", 10) if sem_opt else 10
             max_rows_per_doc = getattr(sem_opt, "max_rows_per_doc", 20) if sem_opt else 20
@@ -238,7 +279,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             # Configure caching
             import dspy
-            enable_cache = settings.semantic_optimization.enable_cache if settings.semantic_optimization else True
+
+            enable_cache = (
+                settings.semantic_optimization.enable_cache
+                if settings.semantic_optimization
+                else True
+            )
             cache_dir = Path.cwd() / ".cache" / "dspy"
             cache_dir.mkdir(parents=True, exist_ok=True)
             dspy.configure_cache(
@@ -251,10 +297,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             if run_args.steps:
                 steps = [s.strip().lower() for s in run_args.steps.split(",")]
 
-            resume = run_args.resume or (settings.semantic_optimization.resume if settings.semantic_optimization else False)
-            interactive = not run_args.non_interactive if hasattr(run_args, "non_interactive") and run_args.non_interactive else (settings.semantic_optimization.interactive if settings.semantic_optimization else True)
-            corrected_gt_file = getattr(settings.semantic_optimization, "corrected_gt_file", None) if settings.semantic_optimization else None
-            artifacts_dir = settings.semantic_optimization.artifacts_dir if settings.semantic_optimization else Path("data/interim/semantic_optimization")
+            resume = run_args.resume or (
+                settings.semantic_optimization.resume if settings.semantic_optimization else False
+            )
+            cli_hitl_mode = getattr(run_args, "hitl_mode", None)
+            if getattr(run_args, "non_interactive", False):
+                hitl_mode = "auto"
+            elif cli_hitl_mode in ("auto", "interactive"):
+                hitl_mode = cli_hitl_mode
+            elif settings.semantic_optimization is not None:
+                hitl_mode = getattr(
+                    settings.semantic_optimization,
+                    "hitl_mode",
+                    "interactive" if settings.semantic_optimization.interactive else "auto",
+                )
+            else:
+                hitl_mode = "interactive"
+            interactive = hitl_mode == "interactive"
+            compile_to_desc = (
+                bool(getattr(sem_opt, "compile_column_rules_to_schema_descriptions", True))
+                if sem_opt
+                else True
+            )
+            max_desc_chars = (
+                int(getattr(sem_opt, "max_field_description_chars", 400) or 400) if sem_opt else 400
+            )
+            corrected_gt_file = (
+                getattr(settings.semantic_optimization, "corrected_gt_file", None)
+                if settings.semantic_optimization
+                else None
+            )
+            artifacts_dir = (
+                settings.semantic_optimization.artifacts_dir
+                if settings.semantic_optimization
+                else Path("data/interim/semantic_optimization")
+            )
             baseline_prompt_path = settings.paths.baseline_prompt_file
             schema_path = settings.paths.schema_file
 
@@ -298,9 +375,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 residual_max_examples_per_sig=residual_max_examples_per_sig,
                 residual_max_fn_rows=residual_max_fn_rows,
                 residual_max_fp_rows=residual_max_fp_rows,
+                selection_metric=selection_metric,
                 pdf_dir=settings.paths.pdf_dir,
                 config_path=run_args.config,
                 tier_4a_lm=tier_4a_lm,
+                compile_column_rules_to_schema_descriptions=compile_to_desc,
+                max_field_description_chars=max_desc_chars,
+                hitl_mode=hitl_mode,
+                cancel_event=cancel_event,
             )
 
         def execute_use_case(request: SemanticOptimizationRequest) -> SemanticOptimizationResponse:
@@ -310,23 +392,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.dry_run:
                 logger.info("Running dry-run validation checks...")
                 if not request.baseline_prompt_path.exists():
-                    raise FileNotFoundError(f"Baseline prompt not found: {request.baseline_prompt_path}")
+                    raise FileNotFoundError(
+                        f"Baseline prompt not found: {request.baseline_prompt_path}"
+                    )
                 if not request.schema_path.exists():
                     raise FileNotFoundError(f"Schema file not found: {request.schema_path}")
                 if not request.gt_path.exists():
                     raise FileNotFoundError(f"Ground Truth CSV not found: {request.gt_path}")
 
                 logger.info("=" * 60)
-                logger.info("DRY RUN SEMANTIC PROMPT OPTIMIZATION VALIDATION COMPLETED SUCCESSFULLY")
+                logger.info(
+                    "DRY RUN SEMANTIC PROMPT OPTIMIZATION VALIDATION COMPLETED SUCCESSFULLY"
+                )
                 logger.info(f"  Task name:       {request.task_name}")
                 logger.info(f"  Document IDs:    {len(request.doc_ids)} from split")
                 logger.info(f"  Baseline prompt: {request.baseline_prompt_path}")
                 logger.info(f"  Schema path:     {request.schema_path}")
                 logger.info(f"  Ground truth:    {request.gt_path}")
                 logger.info(f"  Artifacts dir:   {request.output_dir}")
-                logger.info("✓ Success! All configuration files and datasets are ready for semantic prompt optimization.")
+                logger.info(
+                    "✓ Success! All configuration files and datasets are ready for semantic prompt "
+                    "optimization."
+                )
                 logger.info("=" * 60)
-                print("✓ Success! All configuration files and datasets are ready for semantic prompt optimization.")
+                print(
+                    "✓ Success! All configuration files and datasets are ready for semantic prompt "
+                    "optimization."
+                )
                 return SemanticOptimizationResponse(
                     success=True,
                     generated_prompt_path=None,
@@ -375,7 +467,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ref_str = "; ".join(ref_parts)
                     else:
                         ref_str = str(ref)
-                    logger.warning(f"  Anomaly {idx+1} ({a.get('scope')}): {a.get('anomaly_description')} [Ref: {ref_str}]")
+                    logger.warning(
+                        f"  Anomaly {idx + 1} ({a.get('scope')}): {a.get('anomaly_description')} "
+                        f"[Ref: {ref_str}]"
+                    )
                 if len(response.anomalies) > 5:
                     logger.warning(f"  ... and {len(response.anomalies) - 5} more anomalies.")
                 logger.info("=" * 60)

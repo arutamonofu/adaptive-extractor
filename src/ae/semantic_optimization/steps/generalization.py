@@ -1,18 +1,25 @@
 # src/ae/reverse_engineering/steps/generalization.py
 """Unified Rule Synthesis, Batch HITL Triage, and Prompt Harmonization step."""
 
+import copy
 import hashlib
 import inspect
 import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import dspy
 import pandas as pd
+import yaml
 
-from ae.core.utils import normalize_document_key
+from ae.core.utils import (
+    atomic_write_json,
+    atomic_write_text,
+    atomic_write_text_with_sidecar,
+    normalize_document_key,
+)
 from ae.semantic_optimization.context import RunContext
 from ae.semantic_optimization.hitl import (
     _get_id_column,
@@ -20,6 +27,7 @@ from ae.semantic_optimization.hitl import (
     sort_conflicts_by_priority,
 )
 from ae.semantic_optimization.models import (
+    ColumnInstructions,
     ConsolidatedColumnsOutput,
     ConsolidatedRowsOutput,
     GeneralizedColumnsOutput,
@@ -41,9 +49,33 @@ from ae.semantic_optimization.steps.positive_analysis import filter_equivalent_c
 logger = logging.getLogger(__name__)
 
 
+_SECTION_SPLIT_RE = re.compile(r"(?m)^[ \t]*---[ \t]*\r?$")
+
+
 def _clean_header(text: str) -> str:
     first_line = text.splitlines()[0].strip() if text.splitlines() else ""
     return re.sub(r"^[#*\s]+|[:*\s]+$", "", first_line).upper()
+
+
+def _canonicalize_section_key(
+    raw_header: str,
+    known_upper_fields: Optional[set[str]] = None,
+) -> str:
+    """Canonicalize a section header (or full section text) to its standard key."""
+    header = _clean_header(raw_header)
+    if not header:
+        return ""
+    if "EXPERT RULINGS" in header:
+        return "EXPERT RULINGS"
+    if "RECORD SELECTION" in header or "EXPERIMENT SELECTION" in header:
+        return "RECORD SELECTION"
+    if "REASONING STYLE" in header:
+        return "REASONING STYLE"
+    if "GENERAL EXTRACTION GUIDELINES" in header:
+        return "GENERAL EXTRACTION GUIDELINES"
+    if known_upper_fields and header in known_upper_fields:
+        return header
+    return header
 
 
 def _ensure_section_header(
@@ -78,7 +110,10 @@ def _ensure_section_header(
 
 
 def _strip_cjk_noise(text: str) -> str:
-    """Remove accidental CJK/Han characters injected by multilingual reasoning models while preserving line structure."""
+    (
+        "Remove accidental CJK/Han characters injected by multilingual reasoning models while "
+        "preserving line structure."
+    )
     cleaned_lines = []
     for line in text.splitlines():
         no_cjk = re.sub(r"[\u4e00-\u9fff]+", "", line)
@@ -213,7 +248,10 @@ def _match_rule_attribution(
     attr_by_norm: dict[str, RuleAttribution],
     attr_tokens_list: list[tuple[set[str], RuleAttribution]],
 ) -> Optional[RuleAttribution]:
-    """Match an instruction to its RuleAttribution using exact, normalized, then token-Jaccard fallback."""
+    (
+        "Match an instruction to its RuleAttribution using exact, normalized, then token-Jaccard "
+        "fallback."
+    )
     exact = attr_by_text.get(inst.strip().lower())
     if exact is not None:
         return exact
@@ -446,27 +484,39 @@ def _sanitize_col_output_case_patches(
 def parse_prompt_sections(
     prompt_text: str,
     known_upper_fields: Optional[set[str]] = None,
+    known_section_keys: Optional[set[str]] = None,
 ) -> list[tuple[str, str]]:
-    """Split a sectioned extraction prompt on `---` into ordered (header_key, section_text) pairs."""
-    raw_sections = [s.strip() for s in (prompt_text or "").split("---") if s.strip()]
+    (
+        "Split a sectioned extraction prompt on `---` lines into ordered (header_key,"
+        " section_text) pairs."
+    )
+    raw_sections = [s.strip() for s in _SECTION_SPLIT_RE.split(prompt_text or "") if s.strip()]
     parsed: list[tuple[str, str]] = []
     upper_set = {f.upper() for f in known_upper_fields} if known_upper_fields else set()
+    known_non_preamble = (
+        {k.upper() for k in known_section_keys if k and k.upper() != "PREAMBLE"}
+        if known_section_keys
+        else set()
+    )
     for idx, sec in enumerate(raw_sections):
         header = _clean_header(sec)
-        if "EXPERT RULINGS" in header:
-            parsed.append(("EXPERT RULINGS", sec))
-        elif "RECORD SELECTION" in header or "EXPERIMENT SELECTION" in header:
-            parsed.append(("RECORD SELECTION", sec))
-        elif "REASONING STYLE" in header:
-            parsed.append(("REASONING STYLE", sec))
-        elif "GENERAL EXTRACTION GUIDELINES" in header:
-            parsed.append(("GENERAL EXTRACTION GUIDELINES", sec))
-        elif header in upper_set:
-            parsed.append((header, sec))
+        canon = _canonicalize_section_key(sec, known_upper_fields=upper_set)
+        if (
+            canon
+            in (
+                "EXPERT RULINGS",
+                "RECORD SELECTION",
+                "REASONING STYLE",
+                "GENERAL EXTRACTION GUIDELINES",
+            )
+            or header in upper_set
+            or (known_non_preamble and canon in known_non_preamble)
+        ):
+            parsed.append((canon, sec))
         elif idx == 0:
             parsed.append(("PREAMBLE", sec))
         else:
-            parsed.append((header, sec))
+            parsed.append((canon, sec))
     return parsed
 
 
@@ -475,7 +525,10 @@ def replace_prompt_sections(
     reference_prompt: str,
     field_names: list[str],
 ) -> str:
-    """Replace specific field sections (or RECORD SELECTION) in target_prompt from reference_prompt."""
+    (
+        "Replace specific field sections (or RECORD SELECTION) in target_prompt from "
+        "reference_prompt."
+    )
     target_secs = parse_prompt_sections(target_prompt)
     ref_map = {k: v for k, v in parse_prompt_sections(reference_prompt)}
     replace_keys = {
@@ -497,6 +550,127 @@ def replace_prompt_sections(
             seen_keys.add(key)
 
     return "\n\n---\n\n".join(updated_parts).strip() + "\n"
+
+
+def _is_cpse_stub_section(sec_txt: str) -> bool:
+    """Return True if a prompt section is a compact CPSE cross-reference stub."""
+    low = (sec_txt or "").lower()
+    return (
+        "(see schema `" in low and "description for full formatting/normalization rules.)" in low
+    ) or ("per schema `" in low and "field description." in low)
+
+
+def _sync_compiled_column_from_section(
+    existing_cc: GeneralizedColumnsOutput,
+    sec_text: str,
+) -> GeneralizedColumnsOutput:
+    """Parse harmonized field section rules back into GeneralizedColumnsOutput.Instructions."""
+    lines = sec_text.splitlines()
+    if lines and lines[0].strip():
+        lines = lines[1:]
+
+    inc: list[str] = []
+    exc: list[str] = []
+    trn: list[str] = []
+    mode = "inc"
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower().rstrip(":")
+        if low in ("include", "inclusion", "inclusion rules"):
+            mode = "inc"
+            continue
+        if low in ("do not extract", "exclude", "exclusion", "exclusion rules"):
+            mode = "exc"
+            continue
+        if low in ("transformation rules", "transformation", "normalize", "normalization rules"):
+            mode = "trn"
+            continue
+
+        cleaned = re.sub(r"^(?:[-*]|\d+\.)\s+", "", line).strip()
+        if not cleaned or _is_cpse_stub_section(cleaned):
+            continue
+        if mode == "exc":
+            exc.append(cleaned)
+        elif mode == "trn":
+            trn.append(cleaned)
+        else:
+            inc.append(cleaned)
+
+    if not (inc or exc or trn):
+        return existing_cc
+
+    return existing_cc.model_copy(
+        update={
+            "Instructions": ColumnInstructions(
+                Column_Inclusion_Instructions=inc,
+                Column_Exclusion_Instructions=exc,
+                Transformation_Instructions=trn,
+            )
+        }
+    )
+
+
+def _collapse_prompt_sections_for_cpse(
+    prompt_text: str,
+    compiled_columns: dict[str, GeneralizedColumnsOutput],
+    *,
+    fields: list[str],
+    base_descriptions: dict[str, str],
+    max_desc_chars: int,
+) -> str:
+    """Collapse column sections to CPSE stubs while preserving any overflow rules in prompt_text."""
+    from ae.semantic_optimization.steps.schema_refinement import (
+        synthesize_compact_field_description_with_overflow,
+    )
+
+    upper_to_field = {f.upper(): f for f in fields}
+    upper_fields = set(upper_to_field.keys())
+    rebuilt: list[str] = []
+
+    for key, sec_txt in parse_prompt_sections(prompt_text, known_upper_fields=upper_fields):
+        field = upper_to_field.get(key)
+        if field is None or field not in compiled_columns or _is_cpse_stub_section(sec_txt):
+            rebuilt.append(sec_txt)
+            continue
+
+        cc = compiled_columns[field]
+        _, overflow = synthesize_compact_field_description_with_overflow(
+            cc,
+            existing_description=base_descriptions.get(field),
+            max_chars=max_desc_chars,
+        )
+        core_hint = " ".join(
+            str(getattr(cc, "Semantic_Core_generalized", "") or "").split()
+        ).strip()
+        summary_line = (
+            f"{core_hint} (See schema `{field}` description for full formatting/normalization "
+            "rules.)"
+            if core_hint
+            else f"Extract `{field}` per schema `{field}` field description."
+        )
+
+        inc_overflow = [text for cat, text in overflow if cat == "inclusion"]
+        exc_overflow = [text for cat, text in overflow if cat == "exclusion"]
+        trn_overflow = [text for cat, text in overflow if cat == "transformation"]
+
+        subsections: list[str] = [
+            "Include:\n" + "\n".join(f"- {item}" for item in [summary_line, *inc_overflow])
+        ]
+        if exc_overflow:
+            subsections.append(
+                "DO NOT extract:\n" + "\n".join(f"- {item}" for item in exc_overflow)
+            )
+        if trn_overflow:
+            subsections.append(
+                "Transformation rules:\n" + "\n".join(f"- {item}" for item in trn_overflow)
+            )
+        rebuilt.append(f"{field.upper()}\n\n" + "\n\n".join(subsections))
+
+    trailing_nl = "\n" if prompt_text.endswith("\n") else ""
+    return "\n\n---\n\n".join(rebuilt).strip() + trailing_nl
 
 
 _GENERIC_EXCLUDED_STOPWORDS = frozenset(
@@ -532,8 +706,32 @@ _GENERIC_EXCLUDED_STOPWORDS = frozenset(
 _COUPLED_FIELD_RE = re.compile(r"^(?:(.+?)_)?(value|units?|relation)$", re.IGNORECASE)
 
 
-def _get_related_changed_fields(fields: list[str], changed_scopes: set[str]) -> set[str]:
-    """Return lowercased field names coupled to any changed column (e.g. value/units/relation)."""
+def _extract_unit_pairs_from_schema(schema_yaml: str) -> list[tuple[str, str]]:
+    """Parse explicit ``unit_pairs`` entries from raw schema YAML."""
+    if not schema_yaml:
+        return []
+    try:
+        data = yaml.safe_load(schema_yaml) or {}
+    except Exception:
+        return []
+    raw_pairs = data.get("unit_pairs") or []
+    pairs: list[tuple[str, str]] = []
+    if isinstance(raw_pairs, (list, tuple)):
+        for item in raw_pairs:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                a = str(item[0]).strip().lower()
+                b = str(item[1]).strip().lower()
+                if a and b:
+                    pairs.append((a, b))
+    return pairs
+
+
+def _get_related_changed_fields(
+    fields: list[str],
+    changed_scopes: set[str],
+    unit_pairs: Optional[Sequence[Sequence[str]]] = None,
+) -> set[str]:
+    """Return lowercased field names coupled to any changed column (regex or unit_pairs)."""
     changed_cols = {
         s.split(":", 1)[1].strip().lower()
         for s in changed_scopes
@@ -542,19 +740,104 @@ def _get_related_changed_fields(fields: list[str], changed_scopes: set[str]) -> 
     if not changed_cols:
         return set()
 
-    groups: dict[str, set[str]] = {}
+    parent: dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: str, y: str) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    prefix_first: dict[str, str] = {}
     for f in fields:
         f_low = f.strip().lower()
+        if not f_low:
+            continue
+        _find(f_low)
         m = _COUPLED_FIELD_RE.match(f_low)
         if m:
             prefix = (m.group(1) or "").lower()
-            groups.setdefault(prefix, set()).add(f_low)
+            if prefix in prefix_first:
+                _union(prefix_first[prefix], f_low)
+            else:
+                prefix_first[prefix] = f_low
 
-    related: set[str] = set()
-    for members in groups.values():
-        if members & changed_cols:
-            related.update(members)
-    return related
+    for pair in unit_pairs or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a = str(pair[0]).strip().lower()
+            b = str(pair[1]).strip().lower()
+            if a and b:
+                _union(a, b)
+
+    changed_roots = {_find(c) for c in changed_cols if c in parent}
+    if not changed_roots:
+        return set()
+    return {name for name in parent if _find(name) in changed_roots}
+
+
+def _partition_field_keys_into_batches(
+    field_keys: list[str],
+    batch_size: int,
+) -> list[list[str]]:
+    (
+        "Partition uppercase field keys into batches <= batch_size, keeping coupled "
+        "value/unit/relation fields together."
+    )
+    limit = max(1, int(batch_size or 10))
+    if len(field_keys) <= limit:
+        return [list(field_keys)] if field_keys else []
+
+    groups: list[list[str]] = []
+    prefix_to_idx: dict[str, int] = {}
+    for key in field_keys:
+        m = _COUPLED_FIELD_RE.match(key.strip())
+        if m:
+            prefix = (m.group(1) or "").upper()
+            if prefix in prefix_to_idx:
+                groups[prefix_to_idx[prefix]].append(key)
+                continue
+            prefix_to_idx[prefix] = len(groups)
+        groups.append([key])
+
+    batches: list[list[str]] = []
+    curr: list[str] = []
+    for grp in groups:
+        if len(grp) > limit:
+            if curr:
+                batches.append(curr)
+                curr = []
+            for i in range(0, len(grp), limit):
+                batches.append(grp[i : i + limit])
+            continue
+        if curr and len(curr) + len(grp) > limit:
+            batches.append(curr)
+            curr = []
+        curr.extend(grp)
+    if curr:
+        batches.append(curr)
+    return batches
+
+
+def _build_scoped_prompt(
+    sections: list[tuple[str, str]],
+    upper_fields: set[str],
+    batch_field_keys: set[str],
+) -> str:
+    (
+        "Reassemble prompt keeping shared context sections and only field sections in "
+        "batch_field_keys."
+    )
+    parts = [
+        sec_txt
+        for key, sec_txt in sections
+        if key not in upper_fields or key in batch_field_keys
+    ]
+    return ("\n\n---\n\n".join(parts).strip() + "\n") if parts else ""
 
 
 def _detect_prompt_contradictions(
@@ -562,6 +845,7 @@ def _detect_prompt_contradictions(
     general_rulings: str,
     fields: list[str],
     changed_scopes: Optional[set[str]] = None,
+    unit_pairs: Optional[Sequence[Sequence[str]]] = None,
 ) -> tuple[list[str], set[str]]:
     """Detect cross-section contradictions before PromptHarmonization (Contradiction-First)."""
     sec_map = {k: v for k, v in sections}
@@ -605,7 +889,8 @@ def _detect_prompt_contradictions(
             findings.append(
                 f"CONFLICT [EXPERT RULINGS vs {f_key}]: Ruling preserves raw source format, "
                 f"while {f_key} requires resolving table footnotes/superscripts/legends. "
-                "Apply specificity precedence: local footnote/legend/caption definition takes precedence "
+                "Apply specificity precedence: local footnote/legend/caption definition takes "
+                "precedence "
                 "over standalone format preservation; separate both scopes explicitly."
             )
             involved_sections.add(f_key)
@@ -636,7 +921,7 @@ def _detect_prompt_contradictions(
                     break
 
     if changed_scopes:
-        for rel_f in _get_related_changed_fields(fields, changed_scopes):
+        for rel_f in _get_related_changed_fields(fields, changed_scopes, unit_pairs=unit_pairs):
             involved_sections.add(rel_f.upper())
 
     return findings, involved_sections
@@ -652,21 +937,24 @@ def _load_residual_doc_diagnostics(context: RunContext) -> dict[str, ResidualDoc
         try:
             rep = ResidualDocReport.model_validate_json(p.read_text(encoding="utf-8"))
             reports[normalize_document_key(rep.doc_id)] = rep
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to read residual doc report %s: %s", p, exc)
     return reports
 
 
 def _collect_pos_neg_rows(
-    context: RunContext, active_norm_ids: set[str]
+    context: RunContext, active_norm_ids: Optional[set[str]]
 ) -> tuple[list[dict], list[dict]]:
-    """Collect positive and negative row analyses across active documents, skipping ignored examples."""
+    (
+        "Collect positive and negative row analyses across active documents, skipping ignored "
+        "examples."
+    )
     pos_rows: list[dict] = []
     pos_rows_dir = context.artifacts.get_phase_dir("positive", "rows", iteration=None)
     if pos_rows_dir.exists():
         for file_path in sorted(pos_rows_dir.glob("*.json")):
             doc_id = file_path.stem
-            if active_norm_ids and doc_id not in active_norm_ids:
+            if active_norm_ids is not None and doc_id not in active_norm_ids:
                 continue
             try:
                 content = json.loads(file_path.read_text(encoding="utf-8"))
@@ -683,7 +971,7 @@ def _collect_pos_neg_rows(
     if neg_rows_dir.exists():
         for file_path in sorted(neg_rows_dir.glob("*.json")):
             doc_id = file_path.stem
-            if active_norm_ids and doc_id not in active_norm_ids:
+            if active_norm_ids is not None and doc_id not in active_norm_ids:
                 continue
             try:
                 content = json.loads(file_path.read_text(encoding="utf-8"))
@@ -699,7 +987,10 @@ def _collect_pos_neg_rows(
 
 
 def _compact_positive_col_entries(entries: list[dict], max_per_sig: int = 2) -> list[dict]:
-    """Deduplicate homogeneous positive column analyses per document while preserving all anomaly/issue entries."""
+    (
+        "Deduplicate homogeneous positive column analyses per document while preserving all "
+        "anomaly/issue entries."
+    )
     if len(entries) <= 6:
         return entries
 
@@ -731,9 +1022,12 @@ def _compact_positive_col_entries(entries: list[dict], max_per_sig: int = 2) -> 
 
 
 def _collect_pos_neg_cols(
-    context: RunContext, active_norm_ids: set[str]
+    context: RunContext, active_norm_ids: Optional[set[str]]
 ) -> tuple[list[dict], list[dict]]:
-    """Collect positive and negative column analyses across active documents, skipping ignored examples."""
+    (
+        "Collect positive and negative column analyses across active documents, skipping ignored "
+        "examples."
+    )
     pos_cols: list[dict] = []
     pos_cols_dir = context.artifacts.get_phase_dir("positive", "columns", iteration=None)
     if pos_cols_dir.exists():
@@ -747,7 +1041,7 @@ def _collect_pos_neg_cols(
                     doc_id = stem
                     row_id = "row_1"
 
-                if active_norm_ids and doc_id not in active_norm_ids:
+                if active_norm_ids is not None and doc_id not in active_norm_ids:
                     continue
 
                 content = json.loads(file_path.read_text(encoding="utf-8"))
@@ -774,7 +1068,7 @@ def _collect_pos_neg_cols(
                     doc_id = stem
                     row_id = "row_1"
 
-                if active_norm_ids and doc_id not in active_norm_ids:
+                if active_norm_ids is not None and doc_id not in active_norm_ids:
                     continue
 
                 content = json.loads(file_path.read_text(encoding="utf-8"))
@@ -811,7 +1105,10 @@ def _resolve_consolidation_policy(
     filename: str,
     iter_num: Optional[int],
 ) -> tuple[str, Path]:
-    """Resolve consolidated policy JSON string (with iter_{k-1} and root fallback) plus target iter path."""
+    (
+        "Resolve consolidated policy JSON string (with iter_{k-1} and root fallback) plus target "
+        "iter path."
+    )
     iter_target_path = context.artifacts.get_path(
         "consolidation", category, filename, iteration=iter_num
     )
@@ -869,8 +1166,7 @@ def _empty_scope_rulings_hash() -> str:
 def _write_rulings_hash(artifact_path: Path, rulings_hash: str) -> None:
     """Persist the scope rulings hash sidecar next to a generalization artifact."""
     hash_path = artifact_path.with_suffix(artifact_path.suffix + ".rulings.sha256")
-    hash_path.parent.mkdir(parents=True, exist_ok=True)
-    hash_path.write_text(rulings_hash, encoding="utf-8")
+    atomic_write_text(hash_path, rulings_hash)
 
 
 def _can_carry_forward_rulings(prev_path: Path, context: RunContext, scope_key: str) -> bool:
@@ -987,17 +1283,22 @@ def run_generalization(
     context: RunContext,
     changed_scopes: Optional[set[str]] = None,
 ) -> bool:
-    """Execute Unified Rule Synthesis, Batch HITL Triage, and Prompt Harmonization.
-
-    Args:
-        context: Active semantic optimization RunContext.
-        changed_scopes: Optional set of scopes (e.g. ``{"rows", "column:bacteria"}``)
-            that received new residual/fallback examples in ``iter_num > 1``. When provided,
-            unchanged scopes are carried forward directly from ``iter_{k-1}``.
-
-    Returns:
-        needs_doc_recompute (bool): True if human expert patched .md or added a GT row requiring 1A/1B rerun.
-    """
+    (
+        "Execute Unified Rule Synthesis, Batch HITL Triage, and Prompt Harmonization.\n"
+        "\n"
+        "    Args:\n"
+        "        context: Active semantic optimization RunContext.\n"
+        "        changed_scopes: Optional set of scopes (e.g. ``{\"rows\", "
+        "\"column:bacteria\"}``)\n"
+        "            that received new residual/fallback examples in ``iter_num > 1``. When "
+        "provided,\n"
+        "            unchanged scopes are carried forward directly from ``iter_{k-1}``.\n"
+        "\n"
+        "    Returns:\n"
+        "        needs_doc_recompute (bool): True if human expert patched .md or added a GT row "
+        "requiring 1A/1B rerun.\n"
+        "    "
+    )
     logger.info("Starting Unified Rule Synthesis & Generalization")
 
     gt_path = context.active_gt_path
@@ -1008,9 +1309,16 @@ def run_generalization(
     id_col = _get_id_column(df_gt)
 
     schema_fields = context.schema_fields
-    fields = [col for col in df_gt.columns if col in schema_fields]
+    fields = list(
+        dict.fromkeys([col for col in df_gt.columns if col in schema_fields] + list(schema_fields))
+    )
+    unit_pairs = _extract_unit_pairs_from_schema(getattr(context, "schema", "") or "")
 
-    active_norm_ids = {normalize_document_key(d) for d in context.doc_ids} if context.doc_ids is not None else set()
+    active_norm_ids: Optional[set[str]] = (
+        {normalize_document_key(d) for d in context.doc_ids}
+        if context.doc_ids is not None
+        else None
+    )
     all_gt_doc_ids = (
         {
             normalize_document_key(str(d))
@@ -1020,8 +1328,10 @@ def run_generalization(
         if id_col in df_gt.columns
         else set()
     )
-    known_doc_ids = set(active_norm_ids) | all_gt_doc_ids
-    active_doc_count = len(active_norm_ids) if active_norm_ids else len(all_gt_doc_ids)
+    known_doc_ids = (
+        set(active_norm_ids) if active_norm_ids is not None else set()
+    ) | all_gt_doc_ids
+    active_doc_count = len(active_norm_ids) if active_norm_ids is not None else len(all_gt_doc_ids)
     blocked_case_patches: list[dict[str, str]] = []
     iter_num = context.current_iteration
     force_recompute = not getattr(context, "resume", False)
@@ -1031,7 +1341,9 @@ def run_generalization(
 
     # 1. Step 2.1: Row Rule Synthesis
     logger.info("Executing Row Rule Synthesis")
-    row_rules_path = context.artifacts.get_path("generalization", "", "rows.json", iteration=iter_num)
+    row_rules_path = context.artifacts.get_path(
+        "generalization", "", "rows.json", iteration=iter_num
+    )
     pos_rows, neg_rows = _collect_pos_neg_rows(context, active_norm_ids)
 
     cons_policy_str, rows_cons_path = _resolve_consolidation_policy(
@@ -1075,13 +1387,15 @@ def run_generalization(
                     prev_row_path.read_text(encoding="utf-8")
                 )
                 logger.info(
-                    f"Iter {iter_num}: Carrying forward unchanged 'rows' rules from iter_{iter_num - 1}."
+                    f"Iter {iter_num}: Carrying forward unchanged 'rows' rules from iter_"
+                    f"{iter_num - 1}."
                 )
             except Exception as exc:
                 logger.warning(f"Failed to carry forward rows from {prev_row_path}: {exc}")
         elif prev_row_path.exists():
             logger.info(
-                f"Iter {iter_num}: Skipping carry-forward for 'rows' because expert_rulings changed."
+                f"Iter {iter_num}: Skipping carry-forward for 'rows' because expert_rulings "
+                "changed."
             )
 
     row_cache_key = _compute_row_cache_key(
@@ -1090,7 +1404,7 @@ def run_generalization(
     if carried_row_data is not None:
         row_data = context.artifacts.load_or_compute(
             row_rules_path,
-            lambda out=carried_row_data: out,
+            lambda: carried_row_data,
             GeneralizedRowsOutput,
             force_recompute=True,
             cache_key=row_cache_key,
@@ -1118,7 +1432,9 @@ def run_generalization(
         pos_field_analyses = _compact_positive_col_entries(
             [pa for pa in pos_cols if pa.get("field_name", "").lower().strip() == field_lower]
         )
-        neg_field_candidates = [na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower]
+        neg_field_candidates = [
+            na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower
+        ]
 
         col_policy_str, col_cons_target = _resolve_consolidation_policy(
             context, "columns", f"{field}.json", iter_num
@@ -1126,7 +1442,9 @@ def run_generalization(
         col_cons_targets[field] = col_cons_target
         col_policy_map[field] = col_policy_str
 
-        col_rules_path = context.artifacts.get_path("generalization", "columns", f"{field}.json", iteration=iter_num)
+        col_rules_path = context.artifacts.get_path(
+            "generalization", "columns", f"{field}.json", iteration=iter_num
+        )
 
         def compute_column_generalization(
             f_name=field, pos=pos_field_analyses, neg=neg_field_candidates, pol=col_policy_str
@@ -1177,19 +1495,23 @@ def run_generalization(
             prev_col_path = context.artifacts.get_path(
                 "generalization", "columns", f"{field}.json", iteration=iter_num - 1
             )
-            if prev_col_path.exists() and _can_carry_forward_rulings(prev_col_path, context, scope_key):
+            if prev_col_path.exists() and _can_carry_forward_rulings(
+                prev_col_path, context, scope_key
+            ):
                 try:
                     carried_col_data = GeneralizedColumnsOutput.model_validate_json(
                         prev_col_path.read_text(encoding="utf-8")
                     )
                     logger.info(
-                        f"Iter {iter_num}: Carrying forward unchanged '{scope_key}' rules from iter_{iter_num - 1}."
+                        f"Iter {iter_num}: Carrying forward unchanged '{scope_key}' rules from "
+                        f"iter_{iter_num - 1}."
                     )
                 except Exception as exc:
                     logger.warning(f"Failed to carry forward {field} from {prev_col_path}: {exc}")
             elif prev_col_path.exists():
                 logger.info(
-                    f"Iter {iter_num}: Skipping carry-forward for '{scope_key}' because expert_rulings changed."
+                    f"Iter {iter_num}: Skipping carry-forward for '{scope_key}' because expert_"
+                    "rulings changed."
                 )
 
         global_record_constraints = (
@@ -1207,7 +1529,7 @@ def run_generalization(
         if carried_col_data is not None:
             col_data = context.artifacts.load_or_compute(
                 col_rules_path,
-                lambda out=carried_col_data: out,
+                lambda: carried_col_data,
                 GeneralizedColumnsOutput,
                 force_recompute=True,
                 cache_key=col_cache_key,
@@ -1232,7 +1554,8 @@ def run_generalization(
         updates: dict[str, str] = {}
         if rep is not None and not conflict.diagnostic_tag:
             text_low = (
-                f"{conflict.conflict_id} {conflict.explanation} {conflict.conflicting_value_or_rule}"
+                f"{conflict.conflict_id} {conflict.explanation} "
+                f"{conflict.conflicting_value_or_rule}"
             ).lower()
             if rep.duplicate_of_tp_count > 0 and (
                 "duplicate" in text_low or "repeat" in text_low or "table_" in text_low
@@ -1268,7 +1591,7 @@ def run_generalization(
             row_data.Conflicts = unresolved_row_conflicts
             row_data = context.artifacts.load_or_compute(
                 row_rules_path,
-                lambda out=row_data: out,
+                lambda: row_data,
                 GeneralizedRowsOutput,
                 force_recompute=True,
                 cache_key=_compute_row_cache_key(
@@ -1303,15 +1626,21 @@ def run_generalization(
                 col_out.Conflicts = unresolved_col_conflicts
                 field_lower = field.lower().strip()
                 pos_f = _compact_positive_col_entries(
-                    [pa for pa in pos_cols if pa.get("field_name", "").lower().strip() == field_lower]
+                    [
+                        pa
+                        for pa in pos_cols
+                        if pa.get("field_name", "").lower().strip() == field_lower
+                    ]
                 )
-                neg_f = [na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower]
+                neg_f = [
+                    na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower
+                ]
                 col_rules_path = context.artifacts.get_path(
                     "generalization", "columns", f"{field}.json", iteration=iter_num
                 )
                 col_out = context.artifacts.load_or_compute(
                     col_rules_path,
-                    lambda out=col_out: out,
+                    lambda: col_out,
                     GeneralizedColumnsOutput,
                     force_recompute=True,
                     cache_key=_compute_col_cache_key(
@@ -1410,9 +1739,17 @@ def run_generalization(
                     if rows_changed_in_hitl or scope_key in batch_res.recompute_scopes:
                         field_lower = field.lower().strip()
                         pos_f = _compact_positive_col_entries(
-                            [pa for pa in pos_cols if pa.get("field_name", "").lower().strip() == field_lower]
+                            [
+                                pa
+                                for pa in pos_cols
+                                if pa.get("field_name", "").lower().strip() == field_lower
+                            ]
                         )
-                        neg_f = [na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower]
+                        neg_f = [
+                            na
+                            for na in neg_cols
+                            if na.get("field_name", "").lower().strip() == field_lower
+                        ]
                         col_rules_path = context.artifacts.get_path(
                             "generalization", "columns", f"{field}.json", iteration=iter_num
                         )
@@ -1427,10 +1764,8 @@ def run_generalization(
                         )
                         recomputed_col = context.artifacts.load_or_compute(
                             col_rules_path,
-                            lambda f_name=field, pos=pos_f, neg=neg_f, pol=col_pol: (
-                                compute_column_generalization(
-                                    f_name=f_name, pos=pos, neg=neg, pol=pol
-                                )
+                            lambda: compute_column_generalization(
+                                f_name=field, pos=pos_f, neg=neg_f, pol=col_pol
                             ),
                             GeneralizedColumnsOutput,
                             force_recompute=True,
@@ -1479,10 +1814,7 @@ def run_generalization(
         triage_path = context.artifacts.get_path(
             "generalization", "", "hitl_triage_queue.json", iteration=iter_num
         )
-        triage_path.parent.mkdir(parents=True, exist_ok=True)
-        triage_path.write_text(
-            json.dumps(triage_audit_log, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(triage_path, triage_audit_log, ensure_ascii=False, indent=2)
 
     # Filter CASE_PATCH literals out of generalized row and column instructions before persistence
     row_data, row_blocked = _sanitize_row_output_case_patches(
@@ -1492,7 +1824,7 @@ def run_generalization(
         blocked_case_patches.extend(row_blocked)
         row_data = context.artifacts.load_or_compute(
             row_rules_path,
-            lambda out=row_data: out,
+            lambda: row_data,
             GeneralizedRowsOutput,
             force_recompute=True,
             cache_key=_compute_row_cache_key(
@@ -1517,13 +1849,15 @@ def run_generalization(
             pos_f = _compact_positive_col_entries(
                 [pa for pa in pos_cols if pa.get("field_name", "").lower().strip() == field_lower]
             )
-            neg_f = [na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower]
+            neg_f = [
+                na for na in neg_cols if na.get("field_name", "").lower().strip() == field_lower
+            ]
             c_path = context.artifacts.get_path(
                 "generalization", "columns", f"{field}.json", iteration=iter_num
             )
             sanitized_col = context.artifacts.load_or_compute(
                 c_path,
-                lambda out=sanitized_col: out,
+                lambda: sanitized_col,
                 GeneralizedColumnsOutput,
                 force_recompute=True,
                 cache_key=_compute_col_cache_key(
@@ -1541,19 +1875,16 @@ def run_generalization(
     case_patch_audit_path = context.artifacts.get_path(
         "generalization", "", "case_patch_audit.json", iteration=iter_num
     )
-    case_patch_audit_path.parent.mkdir(parents=True, exist_ok=True)
-    case_patch_audit_path.write_text(
-        json.dumps(
-            {
-                "iteration": iter_num,
-                "active_docs_count": active_doc_count,
-                "blocked_count": len(blocked_case_patches),
-                "blocked_rules": blocked_case_patches,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    atomic_write_json(
+        case_patch_audit_path,
+        {
+            "iteration": iter_num,
+            "active_docs_count": active_doc_count,
+            "blocked_count": len(blocked_case_patches),
+            "blocked_rules": blocked_case_patches,
+        },
+        ensure_ascii=False,
+        indent=2,
     )
 
     # Persist consolidated artifacts for this iteration so they match final row_data & cols,
@@ -1564,31 +1895,31 @@ def run_generalization(
             Entity_Role_and_Filtration_Policy=row_data.Entity_Role_and_Filtration_Policy,
             Conflicts=[],
         )
-        prev_row_cons_text = (
-            rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
-        )
         context.artifacts.load_or_compute(
             rows_cons_path,
-            lambda out=cons_row_out: out,
+            lambda: cons_row_out,
             ConsolidatedRowsOutput,
             force_recompute=True,
         )
         new_row_cons_text = (
             rows_cons_path.read_text(encoding="utf-8") if rows_cons_path.exists() else ""
         )
-        if not prev_row_cons_text and new_row_cons_text and new_row_cons_text != cons_policy_str:
+        if new_row_cons_text and new_row_cons_text != cons_policy_str:
             row_sha_path = row_rules_path.with_suffix(row_rules_path.suffix + ".sha256")
-            row_sha_path.write_text(
+            atomic_write_text(
+                row_sha_path,
                 _compute_row_cache_key(
                     context, pos_rows, neg_rows, consolidated_policy=new_row_cons_text
                 ),
-                encoding="utf-8",
             )
 
     for field in fields:
         if field in compiled_columns and compiled_columns[field].Semantic_Core_generalized:
             col_cons_target = col_cons_targets.get(
-                field, context.artifacts.get_path("consolidation", "columns", f"{field}.json", iteration=iter_num)
+                field,
+                context.artifacts.get_path(
+                    "consolidation", "columns", f"{field}.json", iteration=iter_num
+                ),
             )
             cc_data = compiled_columns[field]
             cons_col_out = ConsolidatedColumnsOutput(
@@ -1596,12 +1927,9 @@ def run_generalization(
                 Analytical_and_Binding_Policy=cc_data.Analytical_and_Binding_Policy,
                 Conflicts=[],
             )
-            prev_col_cons_text = (
-                col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
-            )
             context.artifacts.load_or_compute(
                 col_cons_target,
-                lambda out=cons_col_out: out,
+                lambda: cons_col_out,
                 ConsolidatedColumnsOutput,
                 force_recompute=True,
             )
@@ -1609,7 +1937,7 @@ def run_generalization(
                 col_cons_target.read_text(encoding="utf-8") if col_cons_target.exists() else ""
             )
             prev_pol_used = col_policy_map.get(field, "")
-            if not prev_col_cons_text and new_col_cons_text and new_col_cons_text != prev_pol_used:
+            if new_col_cons_text and new_col_cons_text != prev_pol_used:
                 field_lower = field.lower().strip()
                 pos_f = _compact_positive_col_entries(
                     [
@@ -1627,7 +1955,8 @@ def run_generalization(
                     "generalization", "columns", f"{field}.json", iteration=iter_num
                 )
                 c_sha_path = c_path.with_suffix(c_path.suffix + ".sha256")
-                c_sha_path.write_text(
+                atomic_write_text(
+                    c_sha_path,
                     _compute_col_cache_key(
                         context,
                         field,
@@ -1636,13 +1965,12 @@ def run_generalization(
                         global_record_constraints=final_global_constraints,
                         consolidated_policy=new_col_cons_text,
                     ),
-                    encoding="utf-8",
                 )
 
     # 4. Final Prompt Assembly & Harmonization
     logger.info("Executing Prompt Assembly")
     baseline_text = context.baseline_prompt
-    sections = [s.strip() for s in baseline_text.split("---") if s.strip()]
+    sections = [s.strip() for s in _SECTION_SPLIT_RE.split(baseline_text or "") if s.strip()]
 
     preamble = ""
     reasoning_style = ""
@@ -1676,8 +2004,10 @@ def run_generalization(
             ):
                 preserved_policy_sections.append(sec)
     else:
-        # Baseline prompt is unsectioned (arbitrary format such as XML, Markdown, or free-form text);
-        # use a neutral preamble here and let PromptHarmonization integrate non-conflicting guidance.
+        # Baseline prompt is unsectioned (arbitrary format such as XML, Markdown, or free-form
+        # text);
+        # use a neutral preamble here and let PromptHarmonization integrate non-conflicting
+        # guidance.
         preamble = (
             "You are an information extraction system. "
             "Your task is to extract structured data from scientific articles.\n\n"
@@ -1704,7 +2034,8 @@ def run_generalization(
             row_inc_list = [f"Extract one record per valid target instance matching: {trig}"]
         else:
             row_inc_list = [
-                "Extract all target records that match the extraction schema and non-conflicting baseline guidelines."
+                "Extract all target records that match the extraction schema and non-conflicting "
+                "baseline guidelines."
             ]
     row_exc_list = [
         inst.strip()
@@ -1722,7 +2053,13 @@ def run_generalization(
         )
     assembled_prompt_parts.append(record_selection_text)
 
-    # Field specific rules (omit empty subsections cleanly)
+    # Field specific rules (build full rules first so audit & harmonization never go blind in CPSE
+    # mode)
+    compile_to_desc = bool(
+        getattr(context, "compile_column_rules_to_schema_descriptions", True)
+        and getattr(context, "infer_schema_constraints", True)
+    )
+    full_field_sections: dict[str, str] = {}
     for field in fields:
         if field not in compiled_columns:
             continue
@@ -1758,6 +2095,7 @@ def run_generalization(
         else:
             field_section = f"{field.upper()}\n\nExtract {field} when present."
 
+        full_field_sections[field.upper()] = field_section.strip()
         assembled_prompt_parts.append(field_section.strip())
 
     if reasoning_style:
@@ -1781,7 +2119,7 @@ def run_generalization(
     # Substitute carried-forward sections BEFORE Contradiction-First audit so
     # PromptContradictionAudit inspects iter_{k-1} section text (even if later unlocked).
     related_changed_fields = (
-        _get_related_changed_fields(fields, changed_scopes)
+        _get_related_changed_fields(fields, changed_scopes, unit_pairs=unit_pairs)
         if changed_scopes is not None
         else set()
     )
@@ -1806,7 +2144,12 @@ def run_generalization(
         )
     )
     locked_sections: dict[str, str] = {}
-    if prev_sections_map and changed_scopes is not None and not rows_changed_scope:
+    if (
+        prev_sections_map
+        and changed_scopes is not None
+        and not rows_changed_scope
+        and iter_num is not None
+    ):
         for field in fields:
             f_upper = field.upper()
             scope_key = f"column:{field}"
@@ -1821,32 +2164,52 @@ def run_generalization(
             ):
                 locked_sections[f_upper] = prev_sections_map[f_upper]
 
-    draft_prompt = "\n\n---\n\n".join(assembled_prompt_parts) + "\n"
+    full_draft_prompt = "\n\n---\n\n".join(assembled_prompt_parts) + "\n"
+    audit_draft_prompt = full_draft_prompt
     if locked_sections:
-        updated_parts: list[str] = []
-        for key, sec_txt in parse_prompt_sections(draft_prompt, known_upper_fields=upper_fields):
+        audit_parts_draft: list[str] = []
+        for key, sec_txt in parse_prompt_sections(
+            full_draft_prompt, known_upper_fields=upper_fields
+        ):
             if key in locked_sections:
-                updated_parts.append(locked_sections[key])
+                locked_txt = locked_sections[key]
+                if (
+                    compile_to_desc
+                    and _is_cpse_stub_section(locked_txt)
+                    and key in full_field_sections
+                ):
+                    audit_parts_draft.append(full_field_sections[key])
+                else:
+                    audit_parts_draft.append(locked_txt)
             else:
-                updated_parts.append(sec_txt)
-        draft_prompt = "\n\n---\n\n".join(updated_parts) + "\n"
+                audit_parts_draft.append(sec_txt)
+        audit_draft_prompt = "\n\n---\n\n".join(audit_parts_draft) + "\n"
 
-    contradictions, _ = _detect_prompt_contradictions(
-        parse_prompt_sections(draft_prompt, known_upper_fields=upper_fields),
+    contradictions, det_involved = _detect_prompt_contradictions(
+        parse_prompt_sections(audit_draft_prompt, known_upper_fields=upper_fields),
         general_rulings or "",
         fields,
         changed_scopes=changed_scopes,
+        unit_pairs=unit_pairs,
     )
-    contradiction_sections: set[str] = set()
+    contradiction_sections: set[str] = set(det_involved)
+
+    raw_col_batch_size = getattr(context, "column_batch_size", 10)
+    col_batch_size = (
+        max(1, int(raw_col_batch_size))
+        if isinstance(raw_col_batch_size, int) and not isinstance(raw_col_batch_size, bool)
+        else 10
+    )
 
     if getattr(context, "harmonize_prompt", True):
         try:
             audit_cache_key = hashlib.sha256(
                 json.dumps(
                     {
-                        "draft_prompt": draft_prompt,
+                        "draft_prompt": audit_draft_prompt,
                         "expert_rulings": general_rulings or "None",
                         "schema": context.schema,
+                        "column_batch_size": col_batch_size,
                         "signature_hash": _compute_signature_hash(PromptContradictionAudit),
                     },
                     sort_keys=True,
@@ -1859,17 +2222,54 @@ def run_generalization(
 
             def _run_llm_audit():
                 auditor = dspy.Predict(PromptContradictionAudit)
-                audit_resp = auditor(
-                    extraction_schema=context.schema,
-                    expert_rulings=general_rulings or "None",
-                    draft_prompt=draft_prompt,
+                audit_secs = parse_prompt_sections(
+                    audit_draft_prompt, known_upper_fields=upper_fields
                 )
-                raw_audit = getattr(audit_resp, "audit", None)
-                if isinstance(raw_audit, PromptContradictionAuditOutput):
-                    return raw_audit
-                if raw_audit is not None:
-                    return PromptContradictionAuditOutput.model_validate(raw_audit)
-                return PromptContradictionAuditOutput()
+                audit_field_keys = [k for k, _ in audit_secs if k in upper_fields]
+                audit_batches = _partition_field_keys_into_batches(
+                    audit_field_keys, col_batch_size
+                )
+                if len(audit_batches) <= 1:
+                    audit_resp = auditor(
+                        extraction_schema=context.schema,
+                        expert_rulings=general_rulings or "None",
+                        draft_prompt=audit_draft_prompt,
+                    )
+                    raw_audit = getattr(audit_resp, "audit", None)
+                    if isinstance(raw_audit, PromptContradictionAuditOutput):
+                        return raw_audit
+                    if raw_audit is not None:
+                        return PromptContradictionAuditOutput.model_validate(raw_audit)
+                    return PromptContradictionAuditOutput()
+
+                merged_items = []
+                seen_items: set[tuple[str, str, str]] = set()
+                for batch_keys in audit_batches:
+                    scoped_draft = _build_scoped_prompt(
+                        audit_secs, upper_fields, set(batch_keys)
+                    )
+                    audit_resp = auditor(
+                        extraction_schema=context.schema,
+                        expert_rulings=general_rulings or "None",
+                        draft_prompt=scoped_draft,
+                    )
+                    raw_audit = getattr(audit_resp, "audit", None)
+                    if isinstance(raw_audit, PromptContradictionAuditOutput):
+                        batch_out = raw_audit
+                    elif raw_audit is not None:
+                        batch_out = PromptContradictionAuditOutput.model_validate(raw_audit)
+                    else:
+                        batch_out = PromptContradictionAuditOutput()
+                    for item in batch_out.contradictions:
+                        dedup_k = (
+                            _canonicalize_section_key(item.section_a, upper_fields),
+                            _canonicalize_section_key(item.section_b, upper_fields),
+                            item.conflict_summary.strip(),
+                        )
+                        if dedup_k not in seen_items:
+                            seen_items.add(dedup_k)
+                            merged_items.append(item)
+                return PromptContradictionAuditOutput(contradictions=merged_items)
 
             audit_out = context.artifacts.load_or_compute(
                 audit_path,
@@ -1880,8 +2280,12 @@ def run_generalization(
             )
             fields_upper = {f.upper() for f in fields}
             for item in getattr(audit_out, "contradictions", []) or []:
-                sec_a = _clean_header(str(getattr(item, "section_a", "") or ""))
-                sec_b = _clean_header(str(getattr(item, "section_b", "") or ""))
+                sec_a = _canonicalize_section_key(
+                    str(getattr(item, "section_a", "") or ""), known_upper_fields=fields_upper
+                )
+                sec_b = _canonicalize_section_key(
+                    str(getattr(item, "section_b", "") or ""), known_upper_fields=fields_upper
+                )
                 summary = str(getattr(item, "conflict_summary", "") or "").strip()
                 guidance = str(getattr(item, "resolution_guidance", "") or "").strip()
                 if not summary:
@@ -1910,7 +2314,16 @@ def run_generalization(
         if sec_k in contradiction_sections or sec_k.lower() in related_changed_fields:
             del locked_sections[sec_k]
 
-    final_prompt = draft_prompt
+    if locked_sections:
+        rebuilt_draft = [
+            locked_sections[key] if key in locked_sections else sec_txt
+            for key, sec_txt in parse_prompt_sections(
+                full_draft_prompt, known_upper_fields=upper_fields
+            )
+        ]
+        final_prompt = "\n\n---\n\n".join(rebuilt_draft) + "\n"
+    else:
+        final_prompt = full_draft_prompt
 
     audit_parts: list[str] = []
     if general_rulings:
@@ -1920,10 +2333,11 @@ def run_generalization(
             "[CONTRADICTION-FIRST AUDIT — RESOLVE FIRST]\n"
             + "\n".join(f"- {item}" for item in contradictions)
         )
-    if locked_sections:
+    if locked_sections and iter_num is not None:
         audit_parts.append(
             "[LOCKED UNCHANGED SECTIONS — PRESERVE VERBATIM]\n"
-            f"Sections unchanged since iter_{iter_num - 1}: {', '.join(sorted(locked_sections.keys()))}"
+            f"Sections unchanged since iter_{iter_num - 1}: "
+            f"{', '.join(sorted(locked_sections.keys()))}"
         )
     harmonize_rulings_input = "\n\n".join(audit_parts) if audit_parts else "None"
 
@@ -1931,21 +2345,30 @@ def run_generalization(
     if locked_sections:
         harm_parts = [
             sec_txt
-            for key, sec_txt in parse_prompt_sections(draft_prompt, known_upper_fields=upper_fields)
+            for key, sec_txt in parse_prompt_sections(final_prompt, known_upper_fields=upper_fields)
             if key not in locked_sections
         ]
-        harm_draft_prompt = ("\n\n---\n\n".join(harm_parts) + "\n") if harm_parts else draft_prompt
+        harm_draft_prompt = ("\n\n---\n\n".join(harm_parts) + "\n") if harm_parts else final_prompt
     else:
-        harm_draft_prompt = draft_prompt
+        harm_draft_prompt = final_prompt
 
+    raw_max_desc = getattr(context, "max_field_description_chars", 400)
+    max_desc_chars = (
+        int(raw_max_desc)
+        if isinstance(raw_max_desc, int) and not isinstance(raw_max_desc, bool)
+        else 400
+    )
     prompt_cache_key = hashlib.sha256(
         json.dumps(
             {
-                "draft_prompt": draft_prompt,
+                "draft_prompt": final_prompt,
                 "general_rulings": harmonize_rulings_input,
                 "schema": context.schema,
                 "baseline_prompt": context.baseline_prompt,
                 "harmonize_prompt": bool(getattr(context, "harmonize_prompt", True)),
+                "compile_column_rules_to_schema_descriptions": compile_to_desc,
+                "max_field_description_chars": max_desc_chars,
+                "column_batch_size": col_batch_size,
                 "signature_hash": _compute_signature_hash(PromptHarmonization),
             },
             sort_keys=True,
@@ -1976,67 +2399,182 @@ def run_generalization(
             final_prompt = cached_text
             reused_cached_prompt = True
             logger.info(
-                f"Iter {iter_num}: Reusing cached candidate prompt from {cached_iter_prompt_path} on resume."
+                f"Iter {iter_num}: Reusing cached candidate prompt from {cached_iter_prompt_path} "
+                "on resume."
             )
+
+    effective_compiled_columns = copy.deepcopy(compiled_columns)
+    harmonized_cols_cache_path = (
+        context.artifacts.get_path(
+            "generalization", "", "harmonized_columns.json", iteration=iter_num
+        )
+        if iter_num is not None
+        else None
+    )
+    if (
+        reused_cached_prompt
+        and harmonized_cols_cache_path is not None
+        and harmonized_cols_cache_path.exists()
+    ):
+        try:
+            cached_hcols = json.loads(harmonized_cols_cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached_hcols, dict):
+                for h_field, h_payload in cached_hcols.items():
+                    if h_field in effective_compiled_columns:
+                        effective_compiled_columns[h_field] = (
+                            GeneralizedColumnsOutput.model_validate(h_payload)
+                        )
+        except Exception as exc:
+            logger.warning(f"Failed to load cached harmonized_columns.json: {exc}")
 
     # Optional LLM Prompt Harmonization step (Patch-based Sectional Isolation)
     if not reused_cached_prompt and getattr(context, "harmonize_prompt", True):
         try:
             harmonizer = dspy.Predict(PromptHarmonization)
-            harm_resp = harmonizer(
-                extraction_schema=context.schema,
-                baseline_prompt=context.baseline_prompt,
-                expert_rulings=harmonize_rulings_input,
-                draft_prompt=harm_draft_prompt,
+            draft_secs = parse_prompt_sections(
+                final_prompt, known_upper_fields=upper_fields
             )
-            harm_out = getattr(harm_resp, "harmonization", None)
-            if harm_out is not None:
-                patch_map: dict[str, str] = {}
-                for patch in getattr(harm_out, "patches", None) or []:
-                    p_key = _clean_header(str(getattr(patch, "section", "") or ""))
+            draft_keys = {k for k, _ in draft_secs}
+            draft_secs_map = {k: v for k, v in draft_secs}
+
+            def _extract_patch_map(harm_out_obj: Any) -> dict[str, str]:
+                extracted: dict[str, str] = {}
+                for patch in getattr(harm_out_obj, "patches", None) or []:
+                    p_key = _canonicalize_section_key(
+                        str(getattr(patch, "section", "") or ""),
+                        known_upper_fields=upper_fields,
+                    )
                     p_txt = str(getattr(patch, "content", "") or "").strip()
                     if p_key and p_txt and p_key not in locked_sections:
-                        patch_map[p_key] = p_txt
-                for u_key, u_txt in (getattr(harm_out, "updated_sections", None) or {}).items():
-                    clean_k = _clean_header(str(u_key or ""))
+                        extracted[p_key] = p_txt
+                for u_key, u_txt in (getattr(harm_out_obj, "updated_sections", None) or {}).items():
+                    clean_k = _canonicalize_section_key(
+                        str(u_key or ""), known_upper_fields=upper_fields
+                    )
                     clean_v = str(u_txt or "").strip()
                     if clean_k and clean_v and clean_k not in locked_sections:
-                        patch_map[clean_k] = clean_v
-                raw_harm = str(getattr(harm_out, "harmonized_prompt", "") or "").strip()
+                        extracted[clean_k] = clean_v
+                raw_harm = str(getattr(harm_out_obj, "harmonized_prompt", "") or "").strip()
                 if raw_harm:
-                    harm_secs = parse_prompt_sections(raw_harm, known_upper_fields=upper_fields)
+                    harm_secs = parse_prompt_sections(
+                        raw_harm,
+                        known_upper_fields=upper_fields,
+                        known_section_keys=draft_keys,
+                    )
                     for h_key, h_txt in harm_secs:
                         if h_key not in locked_sections and h_txt.strip():
-                            patch_map[h_key] = h_txt.strip()
+                            extracted[h_key] = h_txt.strip()
+                return extracted
 
-                if patch_map:
-                    draft_secs = parse_prompt_sections(
-                        draft_prompt, known_upper_fields=upper_fields
+            harm_secs_all = parse_prompt_sections(
+                harm_draft_prompt, known_upper_fields=upper_fields
+            )
+            harm_field_keys = [k for k, _ in harm_secs_all if k in upper_fields]
+            harm_batches = _partition_field_keys_into_batches(
+                harm_field_keys, col_batch_size
+            )
+
+            patch_map: dict[str, str] = {}
+            if len(harm_batches) <= 1:
+                harm_resp = harmonizer(
+                    extraction_schema=context.schema,
+                    baseline_prompt=context.baseline_prompt,
+                    expert_rulings=harmonize_rulings_input,
+                    draft_prompt=harm_draft_prompt,
+                )
+                harm_out = getattr(harm_resp, "harmonization", None)
+                if harm_out is not None:
+                    patch_map = _extract_patch_map(harm_out)
+            else:
+                for batch_keys in harm_batches:
+                    batch_key_set = set(batch_keys)
+                    scoped_harm_draft = _build_scoped_prompt(
+                        harm_secs_all, upper_fields, batch_key_set
                     )
-                    draft_keys = {k for k, _ in draft_secs}
-                    rebuilt: list[str] = []
-                    for key, sec_txt in draft_secs:
-                        if key in locked_sections:
-                            rebuilt.append(locked_sections[key])
-                        elif key in patch_map:
-                            rebuilt.append(_ensure_section_header(key, patch_map[key], sec_txt))
-                        else:
-                            rebuilt.append(sec_txt)
-                    for p_key, p_txt in patch_map.items():
-                        if p_key not in draft_keys and p_key not in locked_sections:
-                            ensured_txt = _ensure_section_header(p_key, p_txt)
-                            if rebuilt and _clean_header(rebuilt[-1]) == "REASONING STYLE":
-                                rebuilt.insert(-1, ensured_txt)
+                    try:
+                        harm_resp = harmonizer(
+                            extraction_schema=context.schema,
+                            baseline_prompt=context.baseline_prompt,
+                            expert_rulings=harmonize_rulings_input,
+                            draft_prompt=scoped_harm_draft,
+                        )
+                        harm_out = getattr(harm_resp, "harmonization", None)
+                        if harm_out is None:
+                            continue
+                        batch_patches = _extract_patch_map(harm_out)
+                        for p_k, p_val in batch_patches.items():
+                            if p_k in upper_fields:
+                                if p_k in batch_key_set:
+                                    patch_map[p_k] = p_val
                             else:
-                                rebuilt.append(ensured_txt)
-                    final_prompt = "\n\n---\n\n".join(rebuilt).strip() + "\n"
-                    logger.info(
-                        "Successfully harmonized final prompt via sectional patch merge."
-                    )
-        except Exception as e:
-            logger.warning(f"PromptHarmonization skipped or fell back to assembled draft prompt: {e}")
+                                orig_val = draft_secs_map.get(p_k, "").strip()
+                                if p_k not in patch_map or p_val.strip() != orig_val:
+                                    patch_map[p_k] = p_val
+                    except Exception as batch_exc:
+                        logger.warning(
+                            f"PromptHarmonization batch ({batch_keys[:3]}...) skipped: {batch_exc}"
+                        )
 
-    final_prompt = _strip_cjk_noise(final_prompt)
+            if patch_map:
+                rebuilt: list[str] = []
+                for key, sec_txt in draft_secs:
+                    if key in locked_sections:
+                        rebuilt.append(locked_sections[key])
+                    elif key in patch_map:
+                        rebuilt.append(_ensure_section_header(key, patch_map[key], sec_txt))
+                    else:
+                        rebuilt.append(sec_txt)
+                for p_key, p_txt in patch_map.items():
+                    if p_key not in draft_keys and p_key not in locked_sections:
+                        ensured_txt = _ensure_section_header(p_key, p_txt)
+                        if (
+                            rebuilt
+                            and _canonicalize_section_key(
+                                rebuilt[-1], known_upper_fields=upper_fields
+                            )
+                            == "REASONING STYLE"
+                        ):
+                            rebuilt.insert(-1, ensured_txt)
+                        else:
+                            rebuilt.append(ensured_txt)
+                final_prompt = "\n\n---\n\n".join(rebuilt).strip() + "\n"
+
+                # Synchronize harmonized column sections back into effective_compiled_columns for
+                # CPSE
+                upper_to_field = {f.upper(): f for f in fields}
+                synced_payload: dict[str, Any] = {}
+                for sec_key, sec_body in parse_prompt_sections(
+                    final_prompt, known_upper_fields=upper_fields
+                ):
+                    f_name = upper_to_field.get(sec_key)
+                    if (
+                        f_name is not None
+                        and sec_key in patch_map
+                        and sec_key not in locked_sections
+                        and f_name in effective_compiled_columns
+                    ):
+                        updated_cc = _sync_compiled_column_from_section(
+                            effective_compiled_columns[f_name], sec_body
+                        )
+                        effective_compiled_columns[f_name] = updated_cc
+                        synced_payload[f_name] = updated_cc.model_dump()
+                if synced_payload and harmonized_cols_cache_path is not None:
+                    atomic_write_json(
+                        harmonized_cols_cache_path,
+                        synced_payload,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                logger.info(
+                    "Successfully harmonized final prompt via sectional patch merge."
+                )
+        except Exception as e:
+            logger.warning(
+                f"PromptHarmonization skipped or fell back to assembled draft prompt: {e}"
+            )
+
+    uncollapsed_prompt = _strip_cjk_noise(final_prompt)
+    final_prompt = uncollapsed_prompt
 
     if getattr(context, "generated_prompt_path", None) is not None:
         generated_instruction_path = Path(context.generated_prompt_path).resolve()
@@ -2047,20 +2585,28 @@ def run_generalization(
         cfg_path = raw_cfg if isinstance(raw_cfg, (str, Path)) else None
         settings = Settings.load(config_path=cfg_path, load_env_file=False)
         generated_instruction_path = Path(settings.paths.generated_prompt_file).resolve()
-    generated_instruction_path.parent.mkdir(parents=True, exist_ok=True)
-    generated_instruction_path.write_text(final_prompt, encoding="utf-8")
-
-    if iter_num is not None:
-        iter_prompt_path = context.artifacts.get_path(
-            "generalization", "", "candidate_prompt.txt", iteration=iter_num
-        )
-        iter_prompt_path.parent.mkdir(parents=True, exist_ok=True)
-        iter_prompt_path.write_text(final_prompt, encoding="utf-8")
-        iter_prompt_path.with_suffix(".txt.sha256").write_text(prompt_cache_key, encoding="utf-8")
-
-    logger.info(f"Successfully assembled and saved generated instruction prompt to {generated_instruction_path}")
 
     if getattr(context, "infer_schema_constraints", True):
+        candidate_prompt_for_write = uncollapsed_prompt
+        if compile_to_desc and not reused_cached_prompt:
+            try:
+                raw_schema_dict = yaml.safe_load(context.schema) or {}
+                raw_fields = raw_schema_dict.get("fields") or {}
+                base_desc_map = {
+                    k: str(v.get("description") or "").strip()
+                    for k, v in raw_fields.items()
+                    if isinstance(v, dict)
+                }
+            except Exception:
+                base_desc_map = {}
+            candidate_prompt_for_write = _collapse_prompt_sections_for_cpse(
+                uncollapsed_prompt,
+                effective_compiled_columns,
+                fields=fields,
+                base_descriptions=base_desc_map,
+                max_desc_chars=max_desc_chars,
+            )
+
         try:
             from ae.semantic_optimization.steps.schema_refinement import run_schema_refinement
 
@@ -2068,14 +2614,35 @@ def run_generalization(
                 context=context,
                 df_gt=df_gt,
                 id_col=id_col,
-                compiled_columns=compiled_columns,
-                final_prompt=final_prompt,
+                compiled_columns=effective_compiled_columns,
+                final_prompt=candidate_prompt_for_write,
                 active_norm_ids=active_norm_ids,
             )
             if refined_schema_path is not None:
                 logger.info(f"Saved refined schema configuration to {refined_schema_path}")
+                if compile_to_desc:
+                    final_prompt = candidate_prompt_for_write
         except Exception as e:
             logger.warning(f"Schema constraint inference skipped or fell back to base schema: {e}")
+            final_prompt = uncollapsed_prompt
+
+    atomic_write_text(generated_instruction_path, final_prompt)
+
+    if iter_num is not None:
+        iter_prompt_path = context.artifacts.get_path(
+            "generalization", "", "candidate_prompt.txt", iteration=iter_num
+        )
+        atomic_write_text_with_sidecar(
+            iter_prompt_path,
+            final_prompt,
+            iter_prompt_path.with_suffix(".txt.sha256"),
+            prompt_cache_key,
+        )
+
+    logger.info(
+        "Successfully assembled and saved generated instruction prompt to "
+        f"{generated_instruction_path}"
+    )
 
     logger.info("Finished Unified Rule Synthesis & Generalization")
     return False

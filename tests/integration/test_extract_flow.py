@@ -159,7 +159,8 @@ class TestAgentStateRestoration:
         # Create agent with flat DSPy format
         agent_path = agents_dir / "nanozymes_test.json"
         agent_path.write_text(
-            '{"lm": {"model": "test-model", "type": "mock"}, "traces": [], "settings": {"num_trials": 5}}',
+            "{\"lm\": {\"model\": \"test-model\", \"type\": \"mock\"}, \"traces\": [], "
+            "\"settings\": {\"num_trials\": 5}}",
             encoding="utf-8",
         )
 

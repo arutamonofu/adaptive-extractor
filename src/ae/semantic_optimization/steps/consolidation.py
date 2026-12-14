@@ -3,6 +3,7 @@
 
 import json
 import logging
+from typing import Optional
 
 import dspy
 import pandas as pd
@@ -26,19 +27,25 @@ def _invalidate_doc_artifacts(context: RunContext, doc_id: str) -> None:
     """Invalidate cached positive and negative artifacts for doc_id after GT/markdown changes."""
     norm_doc = normalize_document_key(doc_id)
     # Remove visual prep marker
-    prep_path = context.artifacts.get_path("positive", "visual_prep", f"{norm_doc}.json", iteration=None)
+    prep_path = context.artifacts.get_path(
+        "positive", "visual_prep", f"{norm_doc}.json", iteration=None
+    )
     if prep_path.exists():
         prep_path.unlink()
         logger.info(f"Invalidated cached visual prep marker: {prep_path}")
 
     # Remove residual report artifact
-    residual_path = context.artifacts.get_path("positive", "residual", f"{norm_doc}.json", iteration=None)
+    residual_path = context.artifacts.get_path(
+        "positive", "residual", f"{norm_doc}.json", iteration=None
+    )
     if residual_path.exists():
         residual_path.unlink()
         logger.info(f"Invalidated cached residual report artifact: {residual_path}")
 
     # Remove positive rows artifact
-    pos_row_path = context.artifacts.get_path("positive", "rows", f"{norm_doc}.json", iteration=None)
+    pos_row_path = context.artifacts.get_path(
+        "positive", "rows", f"{norm_doc}.json", iteration=None
+    )
     if pos_row_path.exists():
         pos_row_path.unlink()
         logger.info(f"Invalidated cached positive rows artifact: {pos_row_path}")
@@ -51,7 +58,9 @@ def _invalidate_doc_artifacts(context: RunContext, doc_id: str) -> None:
             logger.info(f"Invalidated cached positive column artifact: {f}")
 
     # Remove negative rows artifact
-    neg_row_path = context.artifacts.get_path("negative", "rows", f"{norm_doc}.json", iteration=None)
+    neg_row_path = context.artifacts.get_path(
+        "negative", "rows", f"{norm_doc}.json", iteration=None
+    )
     if neg_row_path.exists():
         neg_row_path.unlink()
         logger.info(f"Invalidated cached negative rows artifact: {neg_row_path}")
@@ -65,11 +74,14 @@ def _invalidate_doc_artifacts(context: RunContext, doc_id: str) -> None:
 
 
 def run_consolidation(context: RunContext) -> bool:
-    """Execute Phase 2.1 and 2.2 Positive Consolidation.
-
-    Returns:
-        needs_recompute (bool): True if human expert modified Ground Truth or .md during conflict resolution.
-    """
+    (
+        "Execute Phase 2.1 and 2.2 Positive Consolidation.\n"
+        "\n"
+        "    Returns:\n"
+        "        needs_recompute (bool): True if human expert modified Ground Truth or .md during "
+        "conflict resolution.\n"
+        "    "
+    )
     logger.info("Starting Phase 2: Positive Consolidation")
 
     needs_recompute_total = False
@@ -81,26 +93,34 @@ def run_consolidation(context: RunContext) -> bool:
     _get_id_column(df_gt)
 
     schema_fields = context.schema_fields
-    fields = [col for col in df_gt.columns if col in schema_fields]
+    fields = list(
+        dict.fromkeys([col for col in df_gt.columns if col in schema_fields] + list(schema_fields))
+    )
 
-    active_norm_ids = {normalize_document_key(d) for d in context.doc_ids} if context.doc_ids is not None else set()
+    active_norm_ids: Optional[set[str]] = (
+        {normalize_document_key(d) for d in context.doc_ids}
+        if context.doc_ids is not None
+        else None
+    )
 
     # 1. Phase 2.1: Row Consolidation
     logger.info("Executing Phase 2.1: Row Consolidation")
     iter_num = context.current_iteration
-    row_consolidated_path = context.artifacts.get_path("consolidation", "", "rows.json", iteration=iter_num)
+    row_consolidated_path = context.artifacts.get_path(
+        "consolidation", "", "rows.json", iteration=iter_num
+    )
 
     all_row_analyses = []
     rows_dir = context.artifacts.get_phase_dir("positive", "rows", iteration=None)
     if rows_dir.exists():
         for file_path in sorted(rows_dir.glob("*.json")):
             stem = file_path.stem
-            if active_norm_ids and stem not in active_norm_ids:
+            if active_norm_ids is not None and stem not in active_norm_ids:
                 continue
             try:
                 content = file_path.read_text(encoding="utf-8")
-                analysis = PositiveRowsOutput.model_validate_json(content)
-                for r in analysis.rows:
+                row_analysis = PositiveRowsOutput.model_validate_json(content)
+                for r in row_analysis.rows:
                     if context.rulings_store.is_ignored(stem, r.row_id):
                         continue
                     r_dict = r.model_dump()
@@ -114,7 +134,9 @@ def run_consolidation(context: RunContext) -> bool:
             logger.info("No row analyses found. Creating default consolidated rows output.")
             return ConsolidatedRowsOutput(
                 Row_Instantiation_Trigger_generalized="Single target entity extraction",
-                Entity_Role_and_Filtration_Policy="Extract target objects with confirmed properties.",
+                Entity_Role_and_Filtration_Policy=(
+                    "Extract target objects with confirmed properties."
+                ),
             )
 
         row_predictor = dspy.Predict(RowConsolidation)
@@ -153,12 +175,12 @@ def run_consolidation(context: RunContext) -> bool:
             stem = file_path.stem
             doc_part = stem.rsplit("_row_", 1)[0] if "_row_" in stem else stem
             row_id_part = f"row_{stem.rsplit('_row_', 1)[1]}" if "_row_" in stem else "row_1"
-            if active_norm_ids and doc_part not in active_norm_ids:
+            if active_norm_ids is not None and doc_part not in active_norm_ids:
                 continue
             try:
                 content = file_path.read_text(encoding="utf-8")
-                analysis = PositiveColumnsOutput.model_validate_json(content)
-                for f in analysis.fields:
+                col_analysis = PositiveColumnsOutput.model_validate_json(content)
+                for f in col_analysis.fields:
                     if context.rulings_store.is_ignored(doc_part, row_id_part, f.field_name):
                         continue
                     f_dict = f.model_dump()

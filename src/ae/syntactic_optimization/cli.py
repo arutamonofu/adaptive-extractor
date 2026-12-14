@@ -9,7 +9,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from ae.core.cli import add_dataset_arguments, run_cli_use_case
 from ae.core.config.settings import Settings
@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 def create_argument_parser() -> argparse.ArgumentParser:
     """Create argument parser for optimize command."""
     parser = argparse.ArgumentParser(
-        description="Run syntactic prompt optimization (DSPy MIPROv2)",
+        description="Run syntactic prompt optimization (ErrorDrivenDistiller / DSPy MIPROv2)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -62,7 +62,20 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run pre-flight validation checks on datasets and configurations without starting optimization",
+        help=(
+            "Run pre-flight validation checks on datasets and configurations without starting "
+            "optimization"
+        ),
+    )
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        choices=["distill", "mipro"],
+        default=None,
+        help=(
+            "Syntactic optimization engine: 'distill' (ErrorDrivenDistiller) or 'mipro' (legacy "
+            "MIPROv2)"
+        ),
     )
     add_dataset_arguments(parser)
 
@@ -96,7 +109,11 @@ def setup_language_models(config=None, enable_cache: bool = True):
     # Import LLM setup functions
     from ae.core.llm import setup_student, setup_teacher
 
-    opt_llm = config.syntactic_optimization.llm if getattr(config.syntactic_optimization, "llm", None) is not None else getattr(config, "llm", None)
+    opt_llm = (
+        config.syntactic_optimization.llm
+        if getattr(config.syntactic_optimization, "llm", None) is not None
+        else getattr(config, "llm", None)
+    )
     if opt_llm is None or getattr(opt_llm, "student", None) is None:
         raise ValueError("Optimization requires optimization.llm.student configuration")
 
@@ -124,14 +141,23 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] == "optimize":
         argv = argv[1:]
 
-    settings_container = {}
-    student_lm_container = {}
-    teacher_lm_container = {}
-    args_container = {}
+    settings_container: Dict[str, Any] = {}
+    student_lm_container: Dict[str, Any] = {}
+    teacher_lm_container: Dict[str, Any] = {}
+    args_container: Dict[str, Any] = {}
+
+    raw_argv = argv if argv is not None else sys.argv[1:]
+    parsed_preview, _ = parser.parse_known_args(raw_argv)
+    is_dry_run = bool(getattr(parsed_preview, "dry_run", False))
 
     def setup_llms(settings: Settings) -> None:
         settings_container["settings"] = settings
-        student_lm, teacher_lm = setup_language_models(settings, enable_cache=settings.syntactic_optimization.use_cache)
+        if is_dry_run:
+            logger.info("Skipping LLM initialization in --dry-run mode.")
+            return
+        student_lm, teacher_lm = setup_language_models(
+            settings, enable_cache=settings.syntactic_optimization.use_cache
+        )
         student_lm_container["lm"] = student_lm
         teacher_lm_container["lm"] = teacher_lm
 
@@ -165,16 +191,34 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
 
         num_trials = settings.syntactic_optimization.num_trials
         train_limit = settings.syntactic_optimization.train_split
-        val_limit = settings.syntactic_optimization.total_load
+        total_load = settings.syntactic_optimization.total_load
+        val_limit = max(1, total_load - train_limit) if total_load > train_limit else total_load
 
-        student_lm = student_lm_container["lm"]
-        teacher_lm = teacher_lm_container["lm"]
+        student_lm = student_lm_container.get("lm")
+        teacher_lm = teacher_lm_container.get("lm")
+
+        eff_optimizer = str(
+            getattr(args, "optimizer", None)
+            or getattr(settings.syntactic_optimization, "optimizer", "distill")
+            or "distill"
+        ).strip().lower()
+        distill_max_iters = getattr(settings.syntactic_optimization, "distill_max_iterations", 4)
+        distill_min_imp = getattr(settings.syntactic_optimization, "distill_min_improvement", 0.005)
+        distill_max_tool = getattr(settings.syntactic_optimization, "distill_max_tool_demos", 3)
+        distill_max_ext = getattr(
+            settings.syntactic_optimization, "distill_max_extraction_demos", 3
+        )
+        distill_max_rules = getattr(settings.syntactic_optimization, "distill_max_patch_rules", 6)
+        distill_cache_traces = getattr(
+            settings.syntactic_optimization, "distill_cache_teacher_traces", True
+        )
 
         # Log all optimization settings for transparency
         logger.info("=" * 60)
         logger.info("SYNTACTIC PROMPT OPTIMIZATION CONFIGURATION")
         logger.info("=" * 60)
         logger.info(f"Schema: {task.config.name}")
+        logger.info(f"Optimizer: {eff_optimizer}")
         logger.info(f"Config file: {args.config}")
         logger.info(
             f"Instruction: {task.config.instruction_file} "
@@ -187,24 +231,43 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
         logger.info(f"  Train limit: {train_limit}")
         logger.info(f"  Val limit: {val_limit}")
         logger.info("-" * 60)
-        logger.info("MIPROv2 PARAMETERS:")
-        logger.info(f"  num_trials: {num_trials}")
-        logger.info(f"  seed: {settings.syntactic_optimization.random_seed}")
-        logger.info(f"  num_candidates: {settings.syntactic_optimization.num_candidates}")
-        logger.info(f"  max_bootstrapped_demos: {settings.syntactic_optimization.max_bootstrapped_demos}")
-        logger.info(f"  max_labeled_demos: {settings.syntactic_optimization.max_labeled_demos}")
-        logger.info(
-            f"  minibatch: {settings.syntactic_optimization.minibatch} "
-            f"(size={settings.syntactic_optimization.minibatch_size})"
-        )
-        logger.info(f"  view_data_batch_size: {settings.syntactic_optimization.view_data_batch_size}")
-        logger.info(f"  metric_threshold: {settings.syntactic_optimization.metric_threshold}")
-        logger.info(f"  init_temperature: {settings.syntactic_optimization.init_temperature}")
-        logger.info(f"  max_errors: {settings.syntactic_optimization.max_errors}")
-        logger.info(f"  verbose: {settings.syntactic_optimization.verbose}")
+        if eff_optimizer == "distill":
+            logger.info("DISTILL PARAMETERS:")
+            logger.info(f"  distill_max_iterations: {distill_max_iters}")
+            logger.info(f"  distill_min_improvement: {distill_min_imp}")
+            logger.info(f"  distill_max_tool_demos: {distill_max_tool}")
+            logger.info(f"  distill_max_extraction_demos: {distill_max_ext}")
+            logger.info(f"  distill_max_patch_rules: {distill_max_rules}")
+            logger.info(f"  distill_cache_teacher_traces: {distill_cache_traces}")
+            logger.info(f"  seed: {settings.syntactic_optimization.random_seed}")
+        else:
+            logger.info("MIPROv2 PARAMETERS:")
+            logger.info(f"  num_trials: {num_trials}")
+            logger.info(f"  seed: {settings.syntactic_optimization.random_seed}")
+            logger.info(f"  num_candidates: {settings.syntactic_optimization.num_candidates}")
+            logger.info(
+                "  max_bootstrapped_demos: "
+                f"{settings.syntactic_optimization.max_bootstrapped_demos}"
+            )
+            logger.info(f"  max_labeled_demos: {settings.syntactic_optimization.max_labeled_demos}")
+            logger.info(
+                f"  minibatch: {settings.syntactic_optimization.minibatch} "
+                f"(size={settings.syntactic_optimization.minibatch_size})"
+            )
+            logger.info(
+                f"  view_data_batch_size: {settings.syntactic_optimization.view_data_batch_size}"
+            )
+            logger.info(f"  metric_threshold: {settings.syntactic_optimization.metric_threshold}")
+            logger.info(f"  init_temperature: {settings.syntactic_optimization.init_temperature}")
+            logger.info(f"  max_errors: {settings.syntactic_optimization.max_errors}")
+            logger.info(f"  verbose: {settings.syntactic_optimization.verbose}")
         logger.info("-" * 60)
         logger.info("LLM CONFIGURATION:")
-        opt_llm = settings.syntactic_optimization.llm if getattr(settings.syntactic_optimization, "llm", None) is not None else getattr(settings, "llm", None)
+        opt_llm = (
+            settings.syntactic_optimization.llm
+            if getattr(settings.syntactic_optimization, "llm", None) is not None
+            else getattr(settings, "llm", None)
+        )
         student_model = opt_llm.student.model if opt_llm and opt_llm.student else "unknown"
         student_temp = opt_llm.student.temperature if opt_llm and opt_llm.student else 0.0
         logger.info(f"  Student: {student_model} (temp={student_temp})")
@@ -212,7 +275,9 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             logger.info(f"  Teacher: {opt_llm.teacher.model} (temp={opt_llm.teacher.temperature})")
         else:
             logger.info("  Teacher: None")
-        logger.info(f"  Cache: {'ENABLED' if settings.syntactic_optimization.use_cache else 'DISABLED'}")
+        logger.info(
+            f"  Cache: {'ENABLED' if settings.syntactic_optimization.use_cache else 'DISABLED'}"
+        )
         logger.info("-" * 60)
         logger.info("MLFLOW:")
         logger.info(f"  Enabled: {not args.no_mlflow}")
@@ -229,8 +294,12 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             num_trials=num_trials,
             train_limit=train_limit,
             val_limit=val_limit,
-            model_version=str(student_lm.model),
-            description=f"Optimized with {num_trials} trials",
+            model_version=str(student_lm.model) if student_lm is not None else str(student_model),
+            description=(
+                f"Distilled in up to {distill_max_iters} iterations"
+                if eff_optimizer == "distill"
+                else f"Optimized with {num_trials} trials"
+            ),
             seed=settings.syntactic_optimization.random_seed,
             num_candidates=settings.syntactic_optimization.num_candidates,
             max_bootstrapped_demos=settings.syntactic_optimization.max_bootstrapped_demos,
@@ -247,7 +316,9 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             instruction_hash=task.config.get_instruction_hash(),
             cancel_event=cancel_event,
             dry_run=args.dry_run,
-            enable_semantic_judge=getattr(settings.syntactic_optimization, "enable_semantic_judge", True),
+            enable_semantic_judge=getattr(
+                settings.syntactic_optimization, "enable_semantic_judge", True
+            ),
             config_path=args.config,
             ingestion_dir=settings.paths.ingestion_dir,
             agents_dir=settings.paths.agents_dir,
@@ -258,6 +329,18 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             dataset_root=getattr(settings.paths, "dataset_root", None),
             pdf_dir=getattr(settings.paths, "pdf_dir", None),
             schema_config=getattr(task, "config", None),
+            optimizer=eff_optimizer,
+            distill_max_iterations=distill_max_iters,
+            distill_min_improvement=distill_min_imp,
+            distill_max_tool_demos=distill_max_tool,
+            distill_max_extraction_demos=distill_max_ext,
+            distill_max_patch_rules=distill_max_rules,
+            distill_cache_teacher_traces=distill_cache_traces,
+            artifacts_dir=(
+                settings.paths.agents_dir.parent / "syntactic_optimization" / "distillation"
+            ),
+            save_llm_history=settings.syntactic_optimization.save_llm_history,
+            circuit_breaker_config=settings.circuit_breaker,
         )
 
     def execute_use_case(request: OptimizeAgentRequest) -> OptimizeAgentResponse:
@@ -300,14 +383,18 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
             enable_preflight_check=True,
         )
 
+        response: Optional[OptimizeAgentResponse] = None
         try:
-            return use_case.execute(request)
+            response = use_case.execute(request)
+            return response
         finally:
-            # Save LLM histories (always, even on error/interrupt)
-            if settings.syntactic_optimization.save_llm_history:
+            # Save LLM histories on dry-run / crash when use_case has not already persisted them
+            if settings.syntactic_optimization.save_llm_history and not getattr(
+                response, "history_saved", False
+            ):
                 student_lm = student_lm_container.get("lm")
                 teacher_lm = teacher_lm_container.get("lm")
-                if student_lm is not None:
+                if student_lm is not None or args.dry_run:
                     from ae.core.llm.history_logger import save_optimization_history
                     history_dir = (
                         request.history_dir
@@ -323,11 +410,12 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
     def format_response(response: OptimizeAgentResponse) -> int:
         args = args_container["args"]
         if response.success:
+            metrics = response.final_metrics or {}
             if args.dry_run:
                 logger.info("=" * 60)
                 logger.info("DRY RUN VALIDATION COMPLETED SUCCESSFULLY")
-                logger.info(f"  Train set size: {response.final_metrics.get('train_size', 0)}")
-                logger.info(f"  Val set size:   {response.final_metrics.get('val_size', 0)}")
+                logger.info(f"  Train set size: {metrics.get('train_size', 0)}")
+                logger.info(f"  Val set size:   {metrics.get('val_size', 0)}")
                 logger.info("✓ Success! All dataset files exist, load correctly, and match splits.")
                 logger.info("=" * 60)
                 print("✓ Success! All dataset files exist, load correctly, and match splits.")
@@ -335,10 +423,10 @@ def optimize_command(argv: Optional[List[str]] = None) -> int:
 
             logger.info("Optimization completed successfully")
             logger.info(f"Agent saved: {response.agent_path}")
-            logger.info(f"Metrics: {response.final_metrics}")
+            logger.info(f"Metrics: {metrics}")
             logger.info(f"Trials: {response.trial_count}")
             logger.info(f"✓ Success! Agent saved to: {response.agent_path}")
-            logger.info(f"✓ Final F1 Score: {response.final_metrics.get('f1', 0):.3f}")  # type: ignore
+            logger.info(f"✓ Final F1 Score: {metrics.get('f1', 0):.3f}")
             return 0
         else:
             logger.error(f"Optimization failed: {response.error_message}")

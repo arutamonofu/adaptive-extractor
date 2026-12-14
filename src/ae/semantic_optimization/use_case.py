@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,12 +33,12 @@ class SemanticOptimizationRequest:
     output_dir: Path = Path("data/interim/semantic_optimization")  # base dir
     re_client: Optional[Any] = None   # Dedicated SemanticOptimizationClient
     val_doc_ids: Optional[List[str]] = None
-    f1_threshold: float = 0.95
+    f1_threshold: float = 0.98
     min_train_docs: int = 6
     strict_f1_threshold: float = 0.90
     max_tool_iterations: int = 5
     initial_docs: int = 2
-    step_size: int = 2
+    step_size: int = 4
     row_batch_size: int = 5
     column_batch_size: int = 10
     max_rows_per_doc: int = 20
@@ -59,9 +60,14 @@ class SemanticOptimizationRequest:
     residual_max_examples_per_sig: int = 3
     residual_max_fn_rows: int = 8
     residual_max_fp_rows: int = 10
+    selection_metric: str = "micro_f1"
     pdf_dir: Optional[Path] = None
     config_path: Optional[Path] = None
     tier_4a_lm: Optional[Any] = None
+    compile_column_rules_to_schema_descriptions: bool = True
+    max_field_description_chars: int = 400
+    hitl_mode: Optional[str] = None
+    cancel_event: Optional[threading.Event] = None
 
 
 @dataclass
@@ -74,6 +80,7 @@ class SemanticOptimizationResponse:
     expert_rulings_count: int = 0
     error_message: Optional[str] = None
     step_artifacts: Dict[str, Path] = field(default_factory=dict)
+    aborted: bool = False
 
 
 class SemanticOptimizationUseCase:
@@ -87,7 +94,9 @@ class SemanticOptimizationUseCase:
 
         client = request.re_client if request.re_client is not None else request.teacher_lm
         if client is None:
-            raise ValueError("Either re_client or teacher_lm must be specified in SemanticOptimizationRequest")
+            raise ValueError(
+                "Either re_client or teacher_lm must be specified in SemanticOptimizationRequest"
+            )
 
         if hasattr(client, "get_dspy_adapter"):
             teacher_lm_adapter = client.get_dspy_adapter()
@@ -130,8 +139,13 @@ class SemanticOptimizationUseCase:
             residual_max_examples_per_sig=request.residual_max_examples_per_sig,
             residual_max_fn_rows=request.residual_max_fn_rows,
             residual_max_fp_rows=request.residual_max_fp_rows,
+            selection_metric=request.selection_metric,
             config_path=request.config_path,
             tier_4a_lm=request.tier_4a_lm,
+            compile_column_rules_to_schema_descriptions=request.compile_column_rules_to_schema_descriptions,
+            max_field_description_chars=request.max_field_description_chars,
+            hitl_mode=request.hitl_mode,
+            cancel_event=request.cancel_event,
         )
 
         # 3. Determine steps to run
@@ -142,11 +156,23 @@ class SemanticOptimizationUseCase:
         if invalid_steps:
             return SemanticOptimizationResponse(
                 success=False,
-                error_message=f"Invalid steps specified: {invalid_steps}. Allowed steps: {all_steps}"
+                error_message=(
+                    f"Invalid steps specified: {invalid_steps}. Allowed steps: {all_steps}"
+                )
             )
 
-        step_artifacts = {}
-        anomalies = []
+        step_artifacts: Dict[str, Path] = {}
+        anomalies: List[Dict[str, Any]] = []
+
+        if context.is_cancelled():
+            logger.warning("Semantic optimization cancelled before execution.")
+            return SemanticOptimizationResponse(
+                success=False,
+                aborted=True,
+                error_message="Semantic optimization cancelled by user.",
+                anomalies=anomalies,
+                step_artifacts=step_artifacts,
+            )
 
         try:
             with dspy.context(
@@ -156,29 +182,35 @@ class SemanticOptimizationUseCase:
                 async_max_workers=1,
             ):
                 if request.steps is not None:
-                    if "positive" in steps_to_run:
-                        logger.info("Running Step: positive")
-                        run_positive_analysis(context)
-                        step_artifacts["positive"] = context.artifacts.get_phase_dir("positive")
-
-                    if "consolidation" in steps_to_run:
-                        logger.info("Running Step: consolidation")
-                        run_consolidation(context)
-                        step_artifacts["consolidation"] = context.artifacts.get_phase_dir("consolidation")
-
-                    if "negative" in steps_to_run:
-                        logger.info("Running Step: negative")
-                        run_negative_analysis(context)
-                        step_artifacts["negative"] = context.artifacts.get_phase_dir("negative")
-
-                    if "generalization" in steps_to_run:
-                        logger.info("Running Step: generalization")
-                        run_generalization(context)
-                        step_artifacts["generalization"] = context.artifacts.get_phase_dir("generalization")
+                    for step_name, step_fn, phase_name in (
+                        ("positive", run_positive_analysis, "positive"),
+                        ("consolidation", run_consolidation, "consolidation"),
+                        ("negative", run_negative_analysis, "negative"),
+                        ("generalization", run_generalization, "generalization"),
+                    ):
+                        if step_name not in steps_to_run:
+                            continue
+                        if context.is_cancelled():
+                            logger.warning(
+                                f"Semantic optimization cancelled before step '{step_name}'."
+                            )
+                            return SemanticOptimizationResponse(
+                                success=False,
+                                aborted=True,
+                                error_message="Semantic optimization cancelled by user.",
+                                anomalies=anomalies,
+                                expert_rulings_count=len(context.rulings_store.rulings),
+                                step_artifacts=step_artifacts,
+                            )
+                        logger.info(f"Running Step: {step_name}")
+                        step_fn(context)
+                        step_artifacts[step_name] = context.artifacts.get_phase_dir(phase_name)
                 else:
                     from ae.semantic_optimization.graph import SemanticOptimizationGraph
 
-                    logger.info("Executing Iterative SemanticOptimizationGraph across training documents...")
+                    logger.info(
+                        "Executing Iterative SemanticOptimizationGraph across training documents..."
+                    )
                     graph = SemanticOptimizationGraph(
                         context=context,
                         train_doc_ids=request.doc_ids,
@@ -192,8 +224,30 @@ class SemanticOptimizationUseCase:
 
                 anomalies = self._collect_anomalies(context)
 
-                prompt_path = context.generated_prompt_path if context.generated_prompt_path.exists() else None
-                schema_out_path = context.generated_schema_path if context.generated_schema_path.exists() else None
+                prompt_path = (
+                    context.generated_prompt_path
+                    if context.generated_prompt_path.exists()
+                    else None
+                )
+                schema_out_path = (
+                    context.generated_schema_path
+                    if context.generated_schema_path.exists()
+                    else None
+                )
+
+                if context.is_cancelled():
+                    logger.warning("Semantic optimization aborted due to cancellation request.")
+                    return SemanticOptimizationResponse(
+                        success=False,
+                        aborted=True,
+                        generated_prompt_path=prompt_path,
+                        generated_schema_path=schema_out_path,
+                        corrected_gt_path=context.active_gt_path,
+                        anomalies=anomalies,
+                        expert_rulings_count=len(context.rulings_store.rulings),
+                        error_message="Semantic optimization cancelled by user.",
+                        step_artifacts=step_artifacts,
+                    )
 
                 return SemanticOptimizationResponse(
                     success=True,
@@ -216,7 +270,7 @@ class SemanticOptimizationUseCase:
 
     def _collect_anomalies(self, context: RunContext) -> List[Dict]:
         """Collect anomalies and conflicts from generalization artifacts."""
-        anomalies = []
+        anomalies: List[Dict[str, Any]] = []
         gen_dir = context.artifacts.get_phase_dir("generalization", iteration=None)
         if not gen_dir.exists():
             return anomalies
@@ -229,14 +283,22 @@ class SemanticOptimizationUseCase:
                     a["scope"] = "rows"
                     anomalies.append(a)
                 for c in data.get("Conflicts", []):
-                    c_dict = dict(c) if isinstance(c, dict) else (c.model_dump() if hasattr(c, "model_dump") else dict(c))
+                    c_dict = (
+                        dict(c)
+                        if isinstance(c, dict)
+                        else (c.model_dump() if hasattr(c, "model_dump") else dict(c))
+                    )
                     c_dict["scope"] = "rows"
                     if "anomaly_description" not in c_dict:
-                        c_dict["anomaly_description"] = c_dict.get("explanation", f"Conflict: {c_dict.get('conflict_type')}")
+                        c_dict["anomaly_description"] = c_dict.get(
+                            "explanation", f"Conflict: {c_dict.get('conflict_type')}"
+                        )
                     if "source_reference" not in c_dict:
                         c_dict["source_reference"] = {
                             "document_id": c_dict.get("document_id", "unknown"),
-                            "positive_reference_ids": [c_dict.get("row_id")] if c_dict.get("row_id") else [],
+                            "positive_reference_ids": [c_dict.get("row_id")]
+                            if c_dict.get("row_id")
+                            else [],
                             "negative_reference_ids": [],
                         }
                     anomalies.append(c_dict)
@@ -253,14 +315,22 @@ class SemanticOptimizationUseCase:
                         a["scope"] = f"column:{field_name}"
                         anomalies.append(a)
                     for c in data.get("Conflicts", []):
-                        c_dict = dict(c) if isinstance(c, dict) else (c.model_dump() if hasattr(c, "model_dump") else dict(c))
+                        c_dict = (
+                            dict(c)
+                            if isinstance(c, dict)
+                            else (c.model_dump() if hasattr(c, "model_dump") else dict(c))
+                        )
                         c_dict["scope"] = f"column:{field_name}"
                         if "anomaly_description" not in c_dict:
-                            c_dict["anomaly_description"] = c_dict.get("explanation", f"Conflict: {c_dict.get('conflict_type')}")
+                            c_dict["anomaly_description"] = c_dict.get(
+                                "explanation", f"Conflict: {c_dict.get('conflict_type')}"
+                            )
                         if "source_reference" not in c_dict:
                             c_dict["source_reference"] = {
                                 "document_id": c_dict.get("document_id", "unknown"),
-                                "positive_reference_ids": [c_dict.get("row_id")] if c_dict.get("row_id") else [],
+                                "positive_reference_ids": [c_dict.get("row_id")]
+                                if c_dict.get("row_id")
+                                else [],
                                 "negative_reference_ids": [],
                             }
                         anomalies.append(c_dict)

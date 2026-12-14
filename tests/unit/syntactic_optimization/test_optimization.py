@@ -65,7 +65,9 @@ class TestDatasetBuilder:
         assert builder.document_repo is mock_doc_repo
         assert builder.gt_repo is not None
 
-    def test_build_from_ids_success_and_limit(self, dataset_builder, sample_task_config, sample_gt_data):
+    def test_build_from_ids_success_and_limit(
+        self, dataset_builder, sample_task_config, sample_gt_data
+    ):
         # Successful build
         dataset = dataset_builder.build_from_ids(
             task=sample_task_config,
@@ -91,9 +93,13 @@ class TestDatasetBuilder:
             seed=42,
         )
         assert len(dataset_lim1) == 2
-        assert [ex.document_text for ex in dataset_lim1] == [ex.document_text for ex in dataset_lim2]
+        assert [ex.document_text for ex in dataset_lim1] == [
+            ex.document_text for ex in dataset_lim2
+        ]
 
-    def test_build_from_split_success_and_error(self, dataset_builder, sample_task_config, sample_gt_data, tmp_path: Path):
+    def test_build_from_split_success_and_error(
+        self, dataset_builder, sample_task_config, sample_gt_data, tmp_path: Path
+    ):
         gt_path = tmp_path / "gt.csv"
         gt_path.write_text("filename,formula,activity\ndoc1.pdf,Fe3O4,peroxidase")
         split_path = tmp_path / "splits.json"
@@ -121,13 +127,19 @@ class TestDatasetBuilder:
 
     def test_validate_inputs(self, dataset_builder, sample_task_config, sample_gt_data):
         with pytest.raises(DataValidationError, match="document_ids cannot be empty"):
-            dataset_builder.build_from_ids(task=sample_task_config, document_ids=[], gt_data=sample_gt_data)
+            dataset_builder.build_from_ids(
+                task=sample_task_config, document_ids=[], gt_data=sample_gt_data
+            )
 
         with pytest.raises(DataValidationError, match="gt_data cannot be empty"):
-            dataset_builder.build_from_ids(task=sample_task_config, document_ids=["doc1"], gt_data={})
+            dataset_builder.build_from_ids(
+                task=sample_task_config, document_ids=["doc1"], gt_data={}
+            )
 
         with pytest.raises(DataValidationError, match="limit must be a positive integer"):
-            dataset_builder.build_from_ids(task=sample_task_config, document_ids=["doc1"], gt_data=sample_gt_data, limit=0)
+            dataset_builder.build_from_ids(
+                task=sample_task_config, document_ids=["doc1"], gt_data=sample_gt_data, limit=0
+            )
 
     def test_get_statistics(self, dataset_builder):
         mock_ex1 = MagicMock()
@@ -260,9 +272,11 @@ class TestCheckpointingMIPROv2:
 
     def test_save_checkpoint(self, tmp_path, monkeypatch):
         from ae.syntactic_optimization.mipro import CheckpointingMIPROv2
-        
+
         # Override data directory to use a temp path
-        monkeypatch.setattr("ae.syntactic_optimization.mipro.Path", lambda *args: Path(tmp_path, *args))
+        monkeypatch.setattr(
+            "ae.syntactic_optimization.mipro.Path", lambda *args: Path(tmp_path, *args)
+        )
 
         # Mock the student model/program
         mock_program = MagicMock()
@@ -275,18 +289,18 @@ class TestCheckpointingMIPROv2:
             prompt_model=MagicMock(),
             task_model=MagicMock(),
         )
-        
+
         # Save checkpoint
         teleprompter._save_checkpoint(mock_program, 0.95, params={"param1": 1})
-        
+
         # Verify it saved
         checkpoint_path = tmp_path / "data" / "processed" / "agents" / "test_task_checkpoint.json"
         assert checkpoint_path.exists()
-        
+
         import json
         with open(checkpoint_path, "r") as f:
             data = json.load(f)
-            
+
         assert data["score"] == 0.95
         assert data["program"] == {"key": "val"}
         assert data["params"] == {"param1": 1}
@@ -294,30 +308,33 @@ class TestCheckpointingMIPROv2:
     @patch("ae.syntactic_optimization.mipro._import_optuna")
     @patch("dspy.teleprompt.utils.eval_candidate_program")
     @patch("dspy.teleprompt.utils.save_candidate_program")
-    def test_optimize_prompt_parameters_graceful_exit(self, mock_save, mock_eval, mock_import_optuna, tmp_path, monkeypatch):
-        from ae.syntactic_optimization.mipro import CheckpointingMIPROv2
+    def test_optimize_prompt_parameters_graceful_exit(
+        self, mock_save, mock_eval, mock_import_optuna, tmp_path, monkeypatch
+    ):
         import threading
-        
+
+        from ae.syntactic_optimization.mipro import CheckpointingMIPROv2
+
         # Set up optuna mock
         mock_optuna = MagicMock()
         mock_import_optuna.return_value = mock_optuna
-        
+
         # Mock study.optimize to invoke our objective function once
         def mock_optimize(objective, n_trials):
             trial = MagicMock()
             trial.number = 0
             objective(trial)
-            
+
         mock_study = MagicMock()
         mock_study.optimize.side_effect = mock_optimize
         mock_optuna.create_study.return_value = mock_study
-        
+
         # Mock other dependencies
         mock_eval.return_value = MagicMock(score=0.5)
-        
+
         # Configure cancel_event to trigger cancellation
         cancel_event = threading.Event()
-        
+
         teleprompter = CheckpointingMIPROv2(
             metric=lambda x, y: 1.0,
             task_name="test_task",
@@ -325,17 +342,19 @@ class TestCheckpointingMIPROv2:
             prompt_model=MagicMock(),
             task_model=MagicMock(),
         )
-        monkeypatch.setattr("ae.syntactic_optimization.mipro.Path", lambda *args: Path(tmp_path, *args))
-        
+        monkeypatch.setattr(
+            "ae.syntactic_optimization.mipro.Path", lambda *args: Path(tmp_path, *args)
+        )
+
         # Setup mock program
         mock_program = MagicMock()
         mock_predictors = MagicMock()
         mock_program.predictors.return_value = [mock_predictors]
         mock_program.deepcopy.return_value = mock_program
-        
+
         # Trigger cancellation
         cancel_event.set()
-        
+
         res = teleprompter._optimize_prompt_parameters(
             program=mock_program,
             instruction_candidates={},
@@ -348,7 +367,7 @@ class TestCheckpointingMIPROv2:
             minibatch_full_eval_steps=5,
             seed=42
         )
-        
+
         assert res is not None
 
 
@@ -361,31 +380,37 @@ class TestOptimizeAgentDegradedMode:
     def test_run_optimization_teacher_fails_falls_back_to_student(
         self, mock_save, mock_mipro_class, tmp_path
     ):
-        from ae.syntactic_optimization.use_case import SyntacticOptimizationUseCase, OptimizeAgentRequest
-        
-        # Configure CheckpointingMIPROv2 mocks to fail on first attempt, succeed on second (student fallback)
+        from ae.syntactic_optimization.use_case import (
+            OptimizeAgentRequest,
+            SyntacticOptimizationUseCase,
+        )
+
+        # Configure CheckpointingMIPROv2 mocks to fail on first attempt, succeed on second (student
+        # fallback)
         mock_mipro_instance_1 = MagicMock()
         mock_mipro_instance_1.compile.side_effect = Exception("Teacher API Error 500")
-        
+
         mock_mipro_instance_2 = MagicMock()
         mock_optimized_agent = MagicMock()
         mock_mipro_instance_2.compile.return_value = mock_optimized_agent
-        
+
         mock_mipro_class.side_effect = [mock_mipro_instance_1, mock_mipro_instance_2]
-        
+
         # Mock other fields
         mock_builder = MagicMock()
         mock_manager = MagicMock()
-        use_case = SyntacticOptimizationUseCase(dataset_builder=mock_builder, agent_manager=mock_manager)
-        
+        use_case = SyntacticOptimizationUseCase(
+            dataset_builder=mock_builder, agent_manager=mock_manager
+        )
+
         mock_task = MagicMock()
         mock_task.config.name = "test_task"
-        
+
         mock_student_lm = MagicMock()
         mock_student_lm.model = "student-model"
         mock_teacher_lm = MagicMock()
         mock_teacher_lm.model = "teacher-model"
-        
+
         request = OptimizeAgentRequest(
             task=mock_task,
             signature_class=MagicMock(),
@@ -405,12 +430,12 @@ class TestOptimizeAgentDegradedMode:
             init_temperature=0.7,
             max_errors=3,
         )
-        
+
         base_agent = MagicMock()
         trainset = []
         valset = []
         metric = MagicMock()
-        
+
         res = use_case._run_optimization(
             base_agent=base_agent,
             trainset=trainset,
@@ -418,13 +443,12 @@ class TestOptimizeAgentDegradedMode:
             metric=metric,
             request=request,
         )
-        
+
         # The first call failed, the second compile succeeded, returning mock_optimized_agent
         assert res == mock_optimized_agent
-        # Check that CheckpointingMIPROv2 was instantiated twice (first with teacher, second with student as teacher)
+        # Check that CheckpointingMIPROv2 was instantiated twice (first with teacher, second with
+        # student as teacher)
         assert mock_mipro_class.call_count == 2
-        # First call has prompt_model=teacher
-        first_call_args = mock_mipro_class.call_args_list[0]
         # Second call should have prompt_model=student
         second_call_args = mock_mipro_class.call_args_list[1]
         assert second_call_args[1]["prompt_model"] is not request.teacher_lm
@@ -434,38 +458,44 @@ class TestOptimizeAgentDegradedMode:
     def test_run_optimization_all_fail_falls_back_to_zero_shot(
         self, mock_save, mock_mipro_class, tmp_path
     ):
-        from ae.syntactic_optimization.use_case import SyntacticOptimizationUseCase, OptimizeAgentRequest
-        
-        # Configure CheckpointingMIPROv2 mocks to fail on first and second, succeed on third (zero shot)
+        from ae.syntactic_optimization.use_case import (
+            OptimizeAgentRequest,
+            SyntacticOptimizationUseCase,
+        )
+
+        # Configure CheckpointingMIPROv2 mocks to fail on first and second, succeed on third (zero
+        # shot)
         mock_mipro_instance_1 = MagicMock()
         mock_mipro_instance_1.compile.side_effect = Exception("Teacher API Error 500")
-        
+
         mock_mipro_instance_2 = MagicMock()
         mock_mipro_instance_2.compile.side_effect = Exception("Student API Error 500")
-        
+
         mock_mipro_instance_3 = MagicMock()
         mock_optimized_agent = MagicMock()
         mock_mipro_instance_3.compile.return_value = mock_optimized_agent
-        
+
         mock_mipro_class.side_effect = [
             mock_mipro_instance_1,
             mock_mipro_instance_2,
             mock_mipro_instance_3,
         ]
-        
+
         # Mock other fields
         mock_builder = MagicMock()
         mock_manager = MagicMock()
-        use_case = SyntacticOptimizationUseCase(dataset_builder=mock_builder, agent_manager=mock_manager)
-        
+        use_case = SyntacticOptimizationUseCase(
+            dataset_builder=mock_builder, agent_manager=mock_manager
+        )
+
         mock_task = MagicMock()
         mock_task.config.name = "test_task"
-        
+
         mock_student_lm = MagicMock()
         mock_student_lm.model = "student-model"
         mock_teacher_lm = MagicMock()
         mock_teacher_lm.model = "teacher-model"
-        
+
         request = OptimizeAgentRequest(
             task=mock_task,
             signature_class=MagicMock(),
@@ -485,12 +515,12 @@ class TestOptimizeAgentDegradedMode:
             init_temperature=0.7,
             max_errors=3,
         )
-        
+
         base_agent = MagicMock()
         trainset = []
         valset = []
         metric = MagicMock()
-        
+
         res = use_case._run_optimization(
             base_agent=base_agent,
             trainset=trainset,
@@ -498,18 +528,22 @@ class TestOptimizeAgentDegradedMode:
             metric=metric,
             request=request,
         )
-        
+
         assert res == mock_optimized_agent
         # Check that CheckpointingMIPROv2 was instantiated three times
         assert mock_mipro_class.call_count == 3
-        
+
         # Third call has max_bootstrapped_demos=0
         third_call_args = mock_mipro_class.call_args_list[2]
         assert third_call_args[1]["max_bootstrapped_demos"] == 0
 
     def test_create_base_agent_and_metric_wire_student_and_semantic_judge(self, tmp_path):
-        """_create_base_agent forwards student_lm config & config_path; _create_metric uses semantic_judge_lm."""
+        (
+            "_create_base_agent forwards student_lm config & config_path; _create_metric uses "
+            "semantic_judge_lm."
+        )
         from pydantic import SecretStr
+
         from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
         from ae.core.llm.provider import GeminiLM
         from ae.syntactic_optimization.use_case import (

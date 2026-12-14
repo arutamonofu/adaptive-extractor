@@ -21,6 +21,7 @@ from ae.semantic_optimization.models import (
 from ae.semantic_optimization.signatures import NegativeColumnAnalysis, NegativeRowAnalysis
 from ae.semantic_optimization.steps.positive_analysis import (
     are_field_values_equivalent,
+    is_valid_cached_columns_artifact,
     partition_items_by_row,
     prepare_prompt_table,
     select_representative_rows,
@@ -61,7 +62,10 @@ def _unpack_manifests_for_negative(
     doc_repo: DocumentRepository,
     force_recompute: bool = False,
 ) -> str:
-    """Ensure Tier 1 visuals are unpacked in full for Negative Analysis (no-op if already prepared in 1A)."""
+    (
+        "Ensure Tier 1 visuals are unpacked in full for Negative Analysis (no-op if already "
+        "prepared in 1A)."
+    )
     extra_ctx = (
         f"Generalized Row Trigger:\n{generalized_trigger}\n\n"
         f"Generalized Column Cores:\n{generalized_cores_str}"
@@ -80,15 +84,23 @@ def _unpack_manifests_for_negative(
 def _resolve_doc_triggers_and_cores(
     context: RunContext, norm_doc_id: str, fields: list[str]
 ) -> tuple[str, str]:
-    """Resolve row trigger and column semantic cores for negative analysis directly from step 1A positive artifacts (with fallback to consolidated/generalized artifacts if present)."""
+    (
+        "Resolve row trigger and column semantic cores for negative analysis directly from step 1A "
+        "positive artifacts (with fallback to consolidated/generalized artifacts if present)."
+    )
     iter_num = context.current_iteration
 
-    # 1. Resolve row trigger & filtration boundary from 1A positive row analysis (grouped & deduplicated)
+    # 1. Resolve row trigger & filtration boundary from 1A positive row analysis (grouped &
+    # deduplicated)
     trigger_parts: list[str] = []
-    pos_row_path = context.artifacts.get_path("positive", "rows", f"{norm_doc_id}.json", iteration=None)
+    pos_row_path = context.artifacts.get_path(
+        "positive", "rows", f"{norm_doc_id}.json", iteration=None
+    )
     if pos_row_path.exists():
         try:
-            pos_rows = PositiveRowsOutput.model_validate_json(pos_row_path.read_text(encoding="utf-8"))
+            pos_rows = PositiveRowsOutput.model_validate_json(
+                pos_row_path.read_text(encoding="utf-8")
+            )
             grouped_triggers: dict[tuple[str, str, str], list[str]] = {}
             seen_trigger_norms: dict[tuple[str, str, str], set[str]] = {}
             for r in pos_rows.rows:
@@ -129,8 +141,8 @@ def _resolve_doc_triggers_and_cores(
                     if trig:
                         trigger_parts.append(trig)
                         break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to read fallback %s: %s", cand_path, exc)
 
     generalized_trigger = (
         " | ".join(trigger_parts)
@@ -145,7 +157,9 @@ def _resolve_doc_triggers_and_cores(
     if pos_cols_dir.exists():
         for col_file in sorted(pos_cols_dir.glob(f"{norm_doc_id}_row_*.json")):
             try:
-                pos_col = PositiveColumnsOutput.model_validate_json(col_file.read_text(encoding="utf-8"))
+                pos_col = PositiveColumnsOutput.model_validate_json(
+                    col_file.read_text(encoding="utf-8")
+                )
                 for fa in pos_col.fields:
                     f_key = fa.field_name.lower().strip()
                     core = (fa.Semantic_Core or "").strip()
@@ -167,18 +181,24 @@ def _resolve_doc_triggers_and_cores(
         # Fallback to consolidated/generalized column artifact if available
         found_fallback = ""
         for phase in ("consolidation", "generalization"):
-            col_path = context.artifacts.get_path(phase, "columns", f"{field}.json", iteration=iter_num)
+            col_path = context.artifacts.get_path(
+                phase, "columns", f"{field}.json", iteration=iter_num
+            )
             if not col_path.exists():
-                col_path = context.artifacts.get_path(phase, "columns", f"{field}.json", iteration=None)
+                col_path = context.artifacts.get_path(
+                    phase, "columns", f"{field}.json", iteration=None
+                )
             if col_path.exists():
                 try:
                     c_data = json.loads(col_path.read_text(encoding="utf-8"))
                     found_fallback = c_data.get("Semantic_Core_generalized", "")
                     if found_fallback:
                         break
-                except Exception:
-                    pass
-        generalized_cores[field] = found_fallback or "Defined by extraction schema and baseline prompt"
+                except Exception as exc:
+                    logger.debug("Failed to read fallback %s: %s", col_path, exc)
+        generalized_cores[field] = (
+            found_fallback or "Defined by extraction schema and baseline prompt"
+        )
 
     return generalized_trigger, json.dumps(generalized_cores, ensure_ascii=False, indent=2)
 
@@ -197,13 +217,23 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
     id_col = _get_id_column(df_gt)
 
     schema_fields = context.schema_fields
-    keep_cols = [col for col in df_gt.columns if col == id_col or col in schema_fields]
+    gt_keep = (
+        context.get_gt_columns_to_keep(list(df_gt.columns))
+        if hasattr(context, "get_gt_columns_to_keep")
+        else [col for col in df_gt.columns if col in schema_fields]
+    )
+    keep_cols = [col for col in df_gt.columns if col == id_col or col in gt_keep]
+    prompt_cols = [col for col in gt_keep if col != id_col]
     df_gt = df_gt[keep_cols]
 
     # Normalize ID column for matching
-    df_gt[id_col] = df_gt[id_col].apply(lambda x: normalize_document_key(str(x)) if pd.notna(x) else "")
+    df_gt[id_col] = df_gt[id_col].apply(
+        lambda x: normalize_document_key(str(x)) if pd.notna(x) else ""
+    )
 
-    fields = [col for col in df_gt.columns if col in schema_fields]
+    fields = list(
+        dict.fromkeys([col for col in df_gt.columns if col in schema_fields] + list(schema_fields))
+    )
 
     row_predictor = dspy.Predict(NegativeRowAnalysis)
     col_predictor = dspy.Predict(NegativeColumnAnalysis)
@@ -213,7 +243,9 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
 
     target_doc_ids = force_doc_ids if force_doc_ids is not None else context.doc_ids
     raw_batch_size = getattr(context, "row_batch_size", 5)
-    batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+    batch_size = max(
+        1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5
+    )
     raw_col_batch_size = getattr(context, "column_batch_size", 10)
     col_batch_size = max(
         1,
@@ -228,11 +260,17 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
         for doc_id in target_doc_ids:
             norm_doc_id = normalize_document_key(doc_id)
             force_recompute = force_doc_ids is not None and doc_id in force_doc_ids
-            logger.info(f"Processing negative analysis for document: {norm_doc_id} (force_recompute={force_recompute})")
+            logger.info(
+                f"Processing negative analysis for document: {norm_doc_id} (force_recompute="
+                f"{force_recompute})"
+            )
 
             raw_text = doc_repo.get(norm_doc_id)
             if not raw_text:
-                logger.warning(f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. Skipping.")
+                logger.warning(
+                    f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. "
+                    "Skipping."
+                )
                 continue
 
             df_doc = df_gt[df_gt[id_col] == norm_doc_id].copy()
@@ -241,12 +279,17 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
             )
 
             # Step 1B.1: Negative Row Analysis (Gaps - always uses FULL gt_table_csv)
-            row_artifact_path = context.artifacts.get_path("negative", "rows", f"{norm_doc_id}.json", iteration=None)
+            row_artifact_path = context.artifacts.get_path(
+                "negative", "rows", f"{norm_doc_id}.json", iteration=None
+            )
 
-            df_doc_with_id = prepare_prompt_table(df_doc, schema_fields)
+            df_doc_with_id = prepare_prompt_table(df_doc, prompt_cols)
             gt_table_csv = df_doc_with_id.to_csv(index=False)
 
+            unpacked_in_neg_rows = False
+
             def compute_negative_rows(trig=generalized_trigger, g_cores=generalized_cores_str):
+                nonlocal unpacked_in_neg_rows
                 fresh_row_text = _unpack_manifests_for_negative(
                     norm_doc_id,
                     raw_text,
@@ -257,6 +300,7 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     doc_repo,
                     force_recompute=False,
                 )
+                unpacked_in_neg_rows = True
                 logger.info(f"Calling NegativeRowAnalysis LLM for {norm_doc_id}")
                 response = row_predictor(
                     extraction_schema=context.schema,
@@ -268,24 +312,29 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 return response.analysis
 
             context.artifacts.load_or_compute(
-                row_artifact_path, compute_negative_rows, NegativeRowsOutput, force_recompute=force_recompute
+                row_artifact_path,
+                compute_negative_rows,
+                NegativeRowsOutput,
+                force_recompute=force_recompute,
             )
             raw_text = doc_repo.get(norm_doc_id) or raw_text
 
-            # Step 1B.2: Negative Column Analysis (with stratified sampling, row batching & prefix-cache field ordering)
+            # Step 1B.2: Negative Column Analysis (with stratified sampling, row batching &
+            # prefix-cache field ordering)
             if df_doc.empty:
                 continue
 
-            raw_text = _unpack_manifests_for_negative(
-                norm_doc_id,
-                raw_text,
-                gt_table_csv,
-                generalized_trigger,
-                generalized_cores_str,
-                context,
-                doc_repo,
-                force_recompute=False,
-            )
+            if not unpacked_in_neg_rows:
+                raw_text = _unpack_manifests_for_negative(
+                    norm_doc_id,
+                    raw_text,
+                    gt_table_csv,
+                    generalized_trigger,
+                    generalized_cores_str,
+                    context,
+                    doc_repo,
+                    force_recompute=False,
+                )
             sampled_cols_df = select_representative_rows(
                 df_doc_with_id, raw_text, max_rows=max_rows
             )
@@ -301,13 +350,12 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 col_artifact_path = context.artifacts.get_path(
                     "negative", "columns", f"{norm_doc_id}_{row_id}.json", iteration=None
                 )
-                if not force_recompute and context.artifacts.resume and col_artifact_path.exists():
-                    context.artifacts.load_or_compute(
-                        col_artifact_path,
-                        lambda: NegativeColumnsOutput(fields=[]),
-                        NegativeColumnsOutput,
-                        force_recompute=False,
-                    )
+                if (
+                    not force_recompute
+                    and context.artifacts.resume
+                    and is_valid_cached_columns_artifact(col_artifact_path, NegativeColumnsOutput)
+                ):
+                    logger.info(f"Using cached negative column artifact from {col_artifact_path}")
                 else:
                     pending_positions.append(pos_idx)
 
@@ -381,7 +429,7 @@ def run_negative_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     row_neg_output = NegativeColumnsOutput(fields=fields_by_row[r_id])
                     context.artifacts.load_or_compute(
                         col_artifact_path,
-                        lambda out=row_neg_output: out,
+                        lambda: row_neg_output,
                         NegativeColumnsOutput,
                         force_recompute=True,
                     )

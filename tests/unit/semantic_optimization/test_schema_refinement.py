@@ -1,6 +1,5 @@
 """Unit tests for Reverse Engineering schema constraint inference and refinement."""
 
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -149,7 +148,9 @@ class TestSchemaRefinement:
             encoding="utf-8",
         )
         baseline_path = tmp_path / "baseline.txt"
-        baseline_path.write_text("target_relation: '=', '>', or '<'. Default '='.", encoding="utf-8")
+        baseline_path.write_text(
+            "target_relation: '=', '>', or '<'. Default '='.", encoding="utf-8"
+        )
         gt_path = tmp_path / "gt.csv"
         pd.DataFrame(
             {
@@ -192,7 +193,10 @@ class TestSchemaRefinement:
             )
         )
 
-        with patch("ae.semantic_optimization.steps.schema_refinement.dspy.Predict", return_value=mock_predictor):
+        with patch(
+            "ae.semantic_optimization.steps.schema_refinement.dspy.Predict",
+            return_value=mock_predictor,
+        ):
             out_path = run_schema_refinement(
                 context=ctx,
                 df_gt=pd.read_csv(gt_path),
@@ -209,14 +213,19 @@ class TestSchemaRefinement:
         assert reloaded.fields["target_relation"].default == "="
         assert reloaded.fields["target_relation"].description == "Comparison operator"
 
-        iter_candidate = ctx.artifacts.get_path("generalization", "", "candidate_schema.yaml", iteration=1)
+        iter_candidate = ctx.artifacts.get_path(
+            "generalization", "", "candidate_schema.yaml", iteration=1
+        )
         assert iter_candidate.exists()
 
         # Resume with identical inputs must use cached schema_refinement.json (no extra LLM call)
         ctx.resume = True
         ctx.artifacts.resume = True
         mock_predictor.reset_mock()
-        with patch("ae.semantic_optimization.steps.schema_refinement.dspy.Predict", return_value=mock_predictor):
+        with patch(
+            "ae.semantic_optimization.steps.schema_refinement.dspy.Predict",
+            return_value=mock_predictor,
+        ):
             run_schema_refinement(
                 context=ctx,
                 df_gt=pd.read_csv(gt_path),
@@ -228,7 +237,10 @@ class TestSchemaRefinement:
         assert mock_predictor.call_count == 0
 
         # Changing final_prompt on resume must invalidate cache and recompute
-        with patch("ae.semantic_optimization.steps.schema_refinement.dspy.Predict", return_value=mock_predictor):
+        with patch(
+            "ae.semantic_optimization.steps.schema_refinement.dspy.Predict",
+            return_value=mock_predictor,
+        ):
             run_schema_refinement(
                 context=ctx,
                 df_gt=pd.read_csv(gt_path),
@@ -243,7 +255,9 @@ class TestSchemaRefinement:
         art_dir = tmp_path / "art"
         best_gen_dir = art_dir / "iterations" / "iter_1" / "04_generalization"
         best_gen_dir.mkdir(parents=True, exist_ok=True)
-        (best_gen_dir / "candidate_schema.yaml").write_text("name: best_iter_schema\n", encoding="utf-8")
+        (best_gen_dir / "candidate_schema.yaml").write_text(
+            "name: best_iter_schema\n", encoding="utf-8"
+        )
 
         gen_schema_out = tmp_path / "generated_schema.yaml"
 
@@ -255,12 +269,13 @@ class TestSchemaRefinement:
         ctx.rulings_store = MagicMock()
         ctx.rulings_store.rulings = {}
         ctx.artifacts = MagicMock()
-        ctx.artifacts.get_phase_dir.side_effect = (
-            lambda phase, *sub, iteration=None: (
-                art_dir / "iterations" / f"iter_{iteration}" / ("04_generalization" if phase == "generalization" else phase)
-                if iteration is not None
-                else art_dir / phase
-            )
+        ctx.artifacts.get_phase_dir.side_effect = lambda phase, *sub, iteration=None: (
+            art_dir
+            / "iterations"
+            / f"iter_{iteration}"
+            / ("04_generalization" if phase == "generalization" else phase)
+            if iteration is not None
+            else art_dir / phase
         )
 
         graph = SemanticOptimizationGraph(context=ctx, train_doc_ids=["doc1"])
@@ -317,7 +332,10 @@ class TestSchemaRefinement:
         assert parsed.fields[1].choices == ["=", ">", "<"]
 
     def test_doc_support_gate_blocks_low_doc_count_and_singleton_values(self):
-        """doc_support gate blocks is_closed_enum when active_docs_count < 4 or any value has doc_count == 1."""
+        (
+            "doc_support gate blocks is_closed_enum when active_docs_count < 4 or any value has "
+            "doc_count == 1."
+        )
         base = SchemaConfig(
             name="antibiotics",
             fields={
@@ -363,7 +381,8 @@ class TestSchemaRefinement:
         assert refined_iter1.fields["target_units"].choices is None
         assert refined_iter1.fields["target_type"].choices is None
 
-        # Case 2: iter_2 with 6 docs -> target_units has singleton doc_count == 1 ('mM'), target_type has doc_count == 6
+        # Case 2: iter_2 with 6 docs -> target_units has singleton doc_count == 1 ('mM'),
+        # target_type has doc_count == 6
         df_iter2 = pd.DataFrame(
             {
                 "pdf": ["d1", "d2", "d3", "d4", "d5", "d6"],
@@ -385,7 +404,10 @@ class TestSchemaRefinement:
         assert refined_iter2.fields["target_type"].choices == ["MIC", "pMIC"]
 
     def test_distinct_count_gt_50_blocks_enum_and_regex(self):
-        """High-cardinality fields (distinct_count > 50 / all_observed_values is None) cannot be closed or regex-gated."""
+        (
+            "High-cardinality fields (distinct_count > 50 / all_observed_values is None) cannot be "
+            "closed or regex-gated."
+        )
         base = SchemaConfig(
             name="antibiotics",
             fields={
@@ -434,7 +456,10 @@ class TestSchemaRefinement:
         assert refined.fields["smiles"].pattern is None
 
     def test_proportional_enum_doc_support_prompt_backed_singleton_and_pattern_default_gating(self):
-        """Enum allows >=80% multi-doc ratio or prompt-backed singletons; pattern/default respect min_enum_doc_support."""
+        (
+            "Enum allows >=80% multi-doc ratio or prompt-backed singletons; pattern/"
+            "default respect min_enum_doc_support."
+        )
         base = SchemaConfig(
             name="antibiotics",
             fields={
@@ -482,9 +507,11 @@ class TestSchemaRefinement:
         assert refined_low.fields["target_relation"].default is None
         assert refined_low.fields["target_relation"].pattern is None
 
-        # Case B: 5 distinct values across 4 docs, 4 with doc_count >= 2 and 1 rare ('<=' with doc_count=1).
+        # Case B: 5 distinct values across 4 docs, 4 with doc_count >= 2 and 1 rare ('<=' with
+        # doc_count=1).
         # Even when multi_doc_ratio == 0.80, ungrounded dc==1 values are blocked from closed enums!
-        # Meanwhile assay_type has 2 values ('MIC' doc_count=4, 'IC50' doc_count=1), also blocked WITHOUT prompt mention,
+        # Meanwhile assay_type has 2 values ('MIC' doc_count=4, 'IC50' doc_count=1), also blocked
+        # WITHOUT prompt mention,
         # and BOTH are allowed when explicitly grounded inside their own prompt sections!
         df_rich = pd.DataFrame(
             {
@@ -500,7 +527,9 @@ class TestSchemaRefinement:
             id_col="pdf",
             compiled_columns={},
         )
-        refined_no_prompt = apply_schema_refinements(base, proposal, profiles_rich, min_enum_doc_support=4)
+        refined_no_prompt = apply_schema_refinements(
+            base, proposal, profiles_rich, min_enum_doc_support=4
+        )
         assert refined_no_prompt.fields["target_relation"].choices is None
         assert refined_no_prompt.fields["target_relation"].default == "="
         assert refined_no_prompt.fields["target_relation"].pattern == r"^(?:=|>|<|>=|<=)$"
@@ -520,7 +549,10 @@ class TestSchemaRefinement:
         assert refined_with_prompt.fields["assay_type"].choices == ["MIC", "IC50"]
 
     def test_numeric_bounds_doc_support_gate_and_prompt_grounded_iter1_constraints(self):
-        """Numeric bounds respect doc_support gate, while explicitly prompt-grounded defaults/patterns work on iter 1."""
+        (
+            "Numeric bounds respect doc_support gate, while explicitly prompt-grounded "
+            "defaults/patterns work on iter 1."
+        )
         base = SchemaConfig(
             name="antibiotics",
             fields={
@@ -563,7 +595,8 @@ class TestSchemaRefinement:
         )
 
         # On iter 1 (2 < 4) WITH explicit prompt grounding for target_relation default & pattern:
-        # default_value and pattern are allowed, while numeric bounds (no prompt gate bypass) are blocked!
+        # default_value and pattern are allowed, while numeric bounds (no prompt gate bypass) are
+        # blocked!
         prompt = "target_relation: '=', '>', or '<'. If omitted, default '='."
         refined_iter1 = apply_schema_refinements(
             base,
@@ -603,16 +636,26 @@ class TestSchemaRefinement:
         assert refined_iter2.fields["target_value"].max_value == 100.0
 
     def test_run_schema_refinement_passes_dynamic_min_enum_doc_support(self, tmp_path):
-        """run_schema_refinement passes context.min_enum_doc_support into SchemaConstraintInference."""
+        (
+            "run_schema_refinement passes context.min_enum_doc_support into "
+            "SchemaConstraintInference."
+        )
         schema_path = tmp_path / "schema.yaml"
         schema_path.write_text(
-            "name: test\nfloat_tolerance: 0.05\nfields:\n  target_relation:\n    type: str\ncompare_fields: [target_relation]\n",
+            "name: test\n"
+            "float_tolerance: 0.05\n"
+            "fields:\n"
+            "  target_relation:\n"
+            "    type: str\n"
+            "compare_fields: [target_relation]\n",
             encoding="utf-8",
         )
         baseline_path = tmp_path / "baseline.txt"
         baseline_path.write_text("Base", encoding="utf-8")
         gt_path = tmp_path / "gt.csv"
-        pd.DataFrame({"pdf": ["d1", "d2"], "target_relation": ["=", ">"]}).to_csv(gt_path, index=False)
+        pd.DataFrame({"pdf": ["d1", "d2"], "target_relation": ["=", ">"]}).to_csv(
+            gt_path, index=False
+        )
 
         ctx = RunContext(
             task_name="test",
@@ -630,8 +673,13 @@ class TestSchemaRefinement:
         )
         ctx.current_iteration = 1
 
-        mock_predictor = MagicMock(return_value=MagicMock(refinement=SchemaRefinementOutput(fields=[])))
-        with patch("ae.semantic_optimization.steps.schema_refinement.dspy.Predict", return_value=mock_predictor):
+        mock_predictor = MagicMock(
+            return_value=MagicMock(refinement=SchemaRefinementOutput(fields=[]))
+        )
+        with patch(
+            "ae.semantic_optimization.steps.schema_refinement.dspy.Predict",
+            return_value=mock_predictor,
+        ):
             run_schema_refinement(
                 context=ctx,
                 df_gt=pd.read_csv(gt_path),
@@ -644,7 +692,10 @@ class TestSchemaRefinement:
         assert mock_predictor.call_args.kwargs["min_enum_doc_support"] == 2
 
     def test_prompt_grounding_isolated_to_target_field_section(self):
-        """Grounding for default_value, pattern, and enum singletons must only match the target field's section."""
+        (
+            "Grounding for default_value, pattern, and enum singletons must only match the target "
+            "field's section."
+        )
         base = SchemaConfig(
             name="antibiotics",
             fields={
@@ -679,10 +730,16 @@ class TestSchemaRefinement:
             ]
         )
 
-        # Tokens for target_relation appear ONLY in TARGET_UNITS section -> must NOT ground target_relation!
+        # Tokens for target_relation appear ONLY in TARGET_UNITS section -> must NOT ground
+        # target_relation!
         cross_section_prompt = (
             "Preamble\n\n---\n\n"
-            "TARGET_UNITS\n\nExtract units; ignore target_relation '=' '>' '<' default '='.\n\n---\n\n"
+            "TARGET_UNITS\n"
+            "\n"
+            "Extract units; ignore target_relation '=' '>' '<' default '='.\n"
+            "\n"
+            "---\n"
+            "\n"
             "TARGET_RELATION\n\nExtract comparison symbol if stated.\n"
         )
         refined_ungrounded = apply_schema_refinements(

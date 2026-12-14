@@ -9,15 +9,22 @@ import json
 import logging
 import shutil
 from pathlib import Path
-from typing import Any, Optional, TypedDict
+from typing import Any, Mapping, Optional, TypedDict
 
 import pandas as pd
 from langgraph.graph import END, START, StateGraph
 
 from ae.core.config.settings import Settings
 from ae.core.storage.documents import DocumentRepository
-from ae.core.utils import normalize_document_key
-from ae.semantic_optimization.context import RunContext
+from ae.core.utils import (
+    atomic_write_json,
+    atomic_write_text,
+    normalize_document_key,
+)
+from ae.semantic_optimization.context import (
+    RunContext,
+    build_extraction_judge_fingerprint,
+)
 from ae.semantic_optimization.hitl import _get_id_column
 from ae.semantic_optimization.steps.generalization import (
     replace_prompt_sections,
@@ -77,7 +84,7 @@ class SemanticOptimizationGraph:
         context: RunContext,
         train_doc_ids: list[str],
         val_doc_ids: Optional[list[str]] = None,
-        f1_threshold: float = 0.95,
+        f1_threshold: float = 0.98,
         max_tool_iterations: int = 5,
         initial_docs: Optional[int] = None,
         step_size: Optional[int] = None,
@@ -137,7 +144,27 @@ class SemanticOptimizationGraph:
         if not isinstance(getattr(self.context, "max_tool_iterations", None), int):
             self.context.max_tool_iterations = self.max_tool_iterations
 
+        self._judge_cost_total: float = 0.0
         self.app = self._build_graph()
+
+    def _collect_total_cost_usd(self, ctx: RunContext) -> float:
+        total = 0.0
+        re_client = getattr(ctx, "re_client", None)
+        if re_client is not None and hasattr(re_client, "get_cost_summary"):
+            try:
+                total += float(re_client.get_cost_summary().get("cost_usd_total", 0.0) or 0.0)
+            except Exception:
+                pass
+        tier_4a_lm = getattr(ctx, "tier_4a_lm", None)
+        if tier_4a_lm is not None:
+            t4_cost = getattr(tier_4a_lm, "cumulative_cost", 0.0)
+            if isinstance(t4_cost, (int, float)) and not isinstance(t4_cost, bool):
+                total += float(t4_cost)
+        total += float(self._judge_cost_total)
+        res_judge_cost = getattr(ctx, "_residual_judge_cost_usd", 0.0)
+        if isinstance(res_judge_cost, (int, float)) and not isinstance(res_judge_cost, bool):
+            total += float(res_judge_cost)
+        return round(max(0.0, total), 8)
 
     def _build_graph(self) -> Any:
         workflow = StateGraph(SemanticOptimizationState)
@@ -158,6 +185,7 @@ class SemanticOptimizationGraph:
             {
                 "positive_analysis": "positive_analysis",
                 "residual_analysis": "residual_analysis",
+                "finalize": "finalize",
             },
         )
         workflow.add_conditional_edges(
@@ -167,6 +195,7 @@ class SemanticOptimizationGraph:
                 "fallback_positive": "positive_analysis",
                 "generalization": "generalization",
                 "zero_delta": "evaluate_val",
+                "finalize": "finalize",
             },
         )
         workflow.add_edge("positive_analysis", "negative_analysis")
@@ -179,6 +208,7 @@ class SemanticOptimizationGraph:
                 "recompute_positive": "positive_analysis",
                 "recompute_residual": "residual_analysis",
                 "proceed_to_evaluate": "evaluate_val",
+                "finalize": "finalize",
             },
         )
 
@@ -205,8 +235,22 @@ class SemanticOptimizationGraph:
         settings = Settings.load(config_path=cfg_path, load_env_file=False)
         return Path(settings.paths.generated_prompt_file).resolve()
 
+    @staticmethod
+    def _is_cancelled(state: Mapping[str, Any]) -> bool:
+        """Return True when the state's RunContext carries a set cancel_event."""
+        ctx = state.get("context")
+        if ctx is None:
+            return False
+        ev = getattr(ctx, "cancel_event", None)
+        if ev is None:
+            return False
+        is_set = getattr(ev, "is_set", None)
+        return callable(is_set) and (is_set() is True)
+
     def _route_after_init(self, state: SemanticOptimizationState) -> str:
         """Select Anchor full analysis (Iter 1) or Error-Driven Residual (Iter >= 2)."""
+        if self._is_cancelled(state):
+            return "finalize"
         ctx: RunContext = state["context"]
         k = state["current_iteration"]
         if (
@@ -260,9 +304,17 @@ class SemanticOptimizationGraph:
         }
 
     def _residual_analysis(self, state: SemanticOptimizationState) -> dict[str, Any]:
-        """Execute Error-Driven / Residual analysis for new_doc_ids or recompute_doc_ids in Iteration >= 2."""
+        (
+            "Execute Error-Driven / Residual analysis for new_doc_ids or recompute_doc_ids in "
+            "Iteration >= 2."
+        )
+        if self._is_cancelled(state):
+            return {}
         ctx: RunContext = state["context"]
         recompute_ids = getattr(ctx, "_recompute_doc_ids", None)
+        is_hitl_recompute = (recompute_ids is not None) or bool(
+            state.get("_gt_modified_in_generalization")
+        )
         raw_targets = recompute_ids if recompute_ids else (state.get("new_doc_ids") or [])
         target_ids = [d for d in raw_targets if d]
         if recompute_ids is not None:
@@ -270,7 +322,8 @@ class SemanticOptimizationGraph:
         ctx.doc_ids = target_ids
 
         logger.info(
-            f"Iteration {state['current_iteration']}: Running Error-Driven Residual Analysis for docs {ctx.doc_ids}"
+            f"Iteration {state['current_iteration']}: Running Error-Driven Residual Analysis for "
+            f"docs {ctx.doc_ids}"
         )
         summary = run_residual_analysis(ctx)
 
@@ -283,12 +336,14 @@ class SemanticOptimizationGraph:
                 "fallback_doc_ids": list(summary.fallback_doc_ids),
                 "changed_scopes": None,
                 "zero_delta_iteration": False,
+                "_gt_modified_in_generalization": False,
             }
 
-        if summary.is_zero_delta:
+        if summary.is_zero_delta and not is_hitl_recompute:
             ctx.doc_ids = list(state.get("active_doc_ids") or self.train_doc_ids)
             logger.info(
-                f"Iteration {state['current_iteration']}: Zero-Delta Fast-Forward — skipping rule synthesis and validation."
+                f"Iteration {state['current_iteration']}: Zero-Delta Fast-Forward — skipping rule "
+                "synthesis and validation."
             )
             return {
                 "step_artifacts": step_artifacts,
@@ -297,14 +352,25 @@ class SemanticOptimizationGraph:
                 "zero_delta_iteration": True,
             }
 
+        if summary.is_zero_delta and is_hitl_recompute:
+            logger.info(
+                f"Iteration {state['current_iteration']}: Recomputed doc(s) reached zero-delta "
+                "after HITL edit; "
+                "proceeding to generalization to rebuild iteration artifacts and evaluate "
+                "validation."
+            )
+
         return {
             "step_artifacts": step_artifacts,
             "fallback_doc_ids": [],
-            "changed_scopes": sorted(summary.affected_scopes),
+            "changed_scopes": None if is_hitl_recompute else sorted(summary.affected_scopes),
             "zero_delta_iteration": False,
+            "_gt_modified_in_generalization": False,
         }
 
     def _route_after_residual(self, state: dict[str, Any]) -> str:
+        if self._is_cancelled(state):
+            return "finalize"
         if state.get("fallback_doc_ids"):
             return "fallback_positive"
         if state.get("zero_delta_iteration"):
@@ -312,19 +378,29 @@ class SemanticOptimizationGraph:
         return "generalization"
 
     def _positive_analysis(self, state: SemanticOptimizationState) -> dict[str, Any]:
-        """Execute Step 1A: Positive Analysis for new_doc_ids, fallback_doc_ids, or recompute_doc_ids."""
+        (
+            "Execute Step 1A: Positive Analysis for new_doc_ids, fallback_doc_ids, or "
+            "recompute_doc_ids."
+        )
+        if self._is_cancelled(state):
+            return {}
         ctx: RunContext = state["context"]
         recompute_ids = getattr(ctx, "_recompute_doc_ids", None)
         fallback_ids = state.get("fallback_doc_ids") or []
         target_ids = (
             recompute_ids
             if recompute_ids
-            else (fallback_ids if fallback_ids else (state.get("new_doc_ids") or [state["current_doc_id"]]))
+            else (
+                fallback_ids
+                if fallback_ids
+                else (state.get("new_doc_ids") or [state["current_doc_id"]])
+            )
         )
         ctx.doc_ids = [d for d in target_ids if d]
 
         logger.info(
-            f"Iteration {state['current_iteration']}: Running 1A Positive Analysis for docs {ctx.doc_ids}"
+            f"Iteration {state['current_iteration']}: Running 1A Positive Analysis for docs "
+            f"{ctx.doc_ids}"
         )
         run_positive_analysis(ctx)
 
@@ -333,14 +409,23 @@ class SemanticOptimizationGraph:
         return {"step_artifacts": step_artifacts}
 
     def _negative_analysis(self, state: SemanticOptimizationState) -> dict[str, Any]:
-        """Execute Step 1B: Negative Analysis immediately after Positive Analysis for the same docs."""
+        (
+            "Execute Step 1B: Negative Analysis immediately after Positive Analysis for the same "
+            "docs."
+        )
+        if self._is_cancelled(state):
+            return {}
         ctx: RunContext = state["context"]
         recompute_ids = getattr(ctx, "_recompute_doc_ids", None)
         fallback_ids = state.get("fallback_doc_ids") or []
         target_ids = (
             recompute_ids
             if recompute_ids
-            else (fallback_ids if fallback_ids else (state.get("new_doc_ids") or [state["current_doc_id"]]))
+            else (
+                fallback_ids
+                if fallback_ids
+                else (state.get("new_doc_ids") or [state["current_doc_id"]])
+            )
         )
         ctx.doc_ids = [d for d in target_ids if d]
 
@@ -348,7 +433,8 @@ class SemanticOptimizationGraph:
             setattr(ctx, "_recompute_doc_ids", None)
 
         logger.info(
-            f"Iteration {state['current_iteration']}: Running 1B Negative Analysis for docs {ctx.doc_ids}"
+            f"Iteration {state['current_iteration']}: Running 1B Negative Analysis for docs "
+            f"{ctx.doc_ids}"
         )
         run_negative_analysis(ctx)
 
@@ -357,13 +443,19 @@ class SemanticOptimizationGraph:
         return {"step_artifacts": step_artifacts}
 
     def _generalization(self, state: SemanticOptimizationState) -> dict[str, Any]:
-        """Execute Unified Rule Synthesis (Consolidation + Generalization), HITL Triage & Prompt Harmonization."""
+        (
+            "Execute Unified Rule Synthesis (Consolidation + Generalization), HITL Triage & Prompt "
+            "Harmonization."
+        )
+        if self._is_cancelled(state):
+            return {}
         active_ids = state["active_doc_ids"]
         ctx: RunContext = state["context"]
         ctx.doc_ids = active_ids
 
         logger.info(
-            f"Iter {state['current_iteration']}: Unified Rule Synthesis over {len(active_ids)} active docs"
+            f"Iter {state['current_iteration']}: Unified Rule Synthesis over {len(active_ids)} "
+            "active docs"
         )
         raw_changed = state.get("changed_scopes")
         if (
@@ -398,6 +490,8 @@ class SemanticOptimizationGraph:
         return out
 
     def _route_after_generalization(self, state: dict[str, Any]) -> str:
+        if self._is_cancelled(state):
+            return "finalize"
         if state.get("_gt_modified_in_generalization"):
             ctx: Optional[RunContext] = state.get("context")
             if (
@@ -412,7 +506,10 @@ class SemanticOptimizationGraph:
                         "Recomputing Residual Analysis..."
                     )
                     return "recompute_residual"
-            logger.info("Document .md or GT rows modified during HITL Triage. Recomputing Document Analysis...")
+            logger.info(
+                "Document .md or GT rows modified during HITL Triage. Recomputing Document "
+                "Analysis..."
+            )
             return "recompute_positive"
         return "proceed_to_evaluate"
 
@@ -476,16 +573,32 @@ class SemanticOptimizationGraph:
         )
 
         student_llm = None
+        judge_lm_created = None
         if enable_judge:
-            from ae.core.config.llm_settings import LLMInstanceConfig
+            from ae.core.config.llm_settings import ConfigurableModelSpec, LLMInstanceConfig
             from ae.core.llm.provider import DSPyLMAdapter, create_lm
 
             llm_cfg = getattr(settings, "llm", None) or getattr(
                 getattr(settings, "syntactic_optimization", None), "llm", None
             )
-            judge_cfg = getattr(llm_cfg, "semantic_judge", None)
+            judge_cfg = None
+            if hasattr(settings, "get_semantic_judge_llm_config"):
+                try:
+                    candidate_j = settings.get_semantic_judge_llm_config()
+                    if isinstance(candidate_j, LLMInstanceConfig):
+                        judge_cfg = candidate_j
+                except Exception as judge_res_exc:
+                    logger.warning(f"Could not resolve semantic_judge config: {judge_res_exc}")
+            if not isinstance(judge_cfg, LLMInstanceConfig):
+                judge_cfg = getattr(llm_cfg, "semantic_judge", None)
             student_cfg = getattr(llm_cfg, "student", None)
-            if isinstance(judge_cfg, LLMInstanceConfig) and judge_cfg != student_cfg:
+            has_top_judge = isinstance(
+                getattr(settings, "semantic_judge", None),
+                (LLMInstanceConfig, ConfigurableModelSpec),
+            )
+            if isinstance(judge_cfg, LLMInstanceConfig) and (
+                has_top_judge or judge_cfg != student_cfg
+            ):
                 try:
                     cb_cfg = getattr(settings, "circuit_breaker", None)
                     judge_lm = create_lm(
@@ -494,6 +607,7 @@ class SemanticOptimizationGraph:
                         enable_circuit_breaker=bool(cb_cfg is not None),
                         enable_cache=bool(getattr(judge_cfg, "enable_cache", True)),
                     )
+                    judge_lm_created = judge_lm
                     student_llm = DSPyLMAdapter(judge_lm)
                 except Exception as judge_exc:
                     logger.warning(
@@ -525,10 +639,12 @@ class SemanticOptimizationGraph:
                             enable_circuit_breaker=bool(cb_cfg is not None),
                             enable_cache=bool(getattr(fallback_student_cfg, "enable_cache", True)),
                         )
+                        judge_lm_created = student_lm
                         student_llm = DSPyLMAdapter(student_lm)
                     except Exception as stu_exc:
                         logger.warning(
-                            f"Could not instantiate fallback student LM for Semantic Judge: {stu_exc}"
+                            "Could not instantiate fallback student LM for Semantic Judge: "
+                            f"{stu_exc}"
                         )
 
         if enable_judge and student_llm is not None:
@@ -538,7 +654,8 @@ class SemanticOptimizationGraph:
             )
         elif enable_judge:
             logger.warning(
-                "Validation evaluation: enable_semantic_judge=True, but student_llm could not be resolved; "
+                "Validation evaluation: enable_semantic_judge=True, but student_llm could not be "
+                "resolved; "
                 "falling back to strict matching."
             )
         else:
@@ -754,6 +871,11 @@ class SemanticOptimizationGraph:
                     round(min(1.0, max(0.0, s_num / s_den)), 6) if s_den > 0.0 else 1.0
                 )
 
+        if judge_lm_created is not None:
+            j_cost = getattr(judge_lm_created, "cumulative_cost", 0.0)
+            if isinstance(j_cost, (int, float)) and not isinstance(j_cost, bool):
+                self._judge_cost_total += float(j_cost)
+
         return {
             "f1_score": f1_score,
             "macro_f1": macro_f1,
@@ -781,14 +903,13 @@ class SemanticOptimizationGraph:
             return
         if backup_dst and dst_path.exists():
             backup = dst_path.with_suffix(f".pre_rollback{dst_path.suffix}")
-            shutil.copy2(dst_path, backup)
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, dst_path)
+            atomic_write_text(backup, dst_path.read_text(encoding="utf-8"))
+        atomic_write_text(dst_path, src_path.read_text(encoding="utf-8"))
         for suffix in (".sha256", ".rulings.sha256"):
             src_sidecar = src_path.with_suffix(src_path.suffix + suffix)
             dst_sidecar = dst_path.with_suffix(dst_path.suffix + suffix)
             if src_sidecar.exists():
-                shutil.copy2(src_sidecar, dst_sidecar)
+                atomic_write_text(dst_sidecar, src_sidecar.read_text(encoding="utf-8"))
             elif dst_sidecar.exists():
                 dst_sidecar.unlink()
 
@@ -800,7 +921,10 @@ class SemanticOptimizationGraph:
         best_strict_pf: dict[str, float],
         field_totals: Optional[dict[str, float]] = None,
     ) -> list[str]:
-        """Identify fields that regressed beyond threshold in semantic OR strict per-field accuracy."""
+        (
+            "Identify fields that regressed beyond threshold in semantic OR strict per-field "
+            "accuracy."
+        )
         regressed: list[str] = []
         seen: set[str] = set()
 
@@ -811,7 +935,9 @@ class SemanticOptimizationGraph:
                 and not isinstance(total_val, bool)
                 and total_val > 0
             ):
-                return max(self.pareto_regression_threshold, (1.0 / max(float(total_val), 1.0)) + 1e-6)
+                return max(
+                    self.pareto_regression_threshold, (1.0 / max(float(total_val), 1.0)) + 1e-6
+                )
             return self.pareto_regression_threshold
 
         for f, score_val in curr_pf.items():
@@ -834,6 +960,81 @@ class SemanticOptimizationGraph:
                     seen.add(f)
         return regressed
 
+    @staticmethod
+    def _resolve_writable_schema_target(
+        ctx: RunContext, eval_schema_path: Path
+    ) -> Optional[Path]:
+        """Return writable generated schema path, or None if it would overwrite ctx.schema_path."""
+        base_schema_raw = getattr(ctx, "schema_path", None)
+        base_resolved: Optional[Path] = None
+        if isinstance(base_schema_raw, (str, Path)) and str(base_schema_raw).strip():
+            base_resolved = Path(base_schema_raw).resolve()
+
+        has_gen_attr = hasattr(ctx, "generated_schema_path")
+        gen_schema_raw = getattr(ctx, "generated_schema_path", None)
+        if isinstance(gen_schema_raw, (str, Path)) and str(gen_schema_raw).strip():
+            target = Path(gen_schema_raw)
+            if base_resolved is not None and target.resolve() == base_resolved:
+                return None
+            return target
+
+        if not has_gen_attr and base_resolved is None:
+            return eval_schema_path
+        return None
+
+    def _sync_phase_from_best(
+        self,
+        artifacts_mgr: Any,
+        phase: str,
+        iter_num: int,
+        best_k: int,
+    ) -> None:
+        """Sync rows.json and columns/*.json (plus sidecars) for a phase from best_k to iter_num."""
+        if iter_num == best_k:
+            return
+
+        best_rows_art = artifacts_mgr.get_path(phase, "", "rows.json", iteration=best_k)
+        curr_rows_art = artifacts_mgr.get_path(phase, "", "rows.json", iteration=iter_num)
+        if isinstance(best_rows_art, Path) and isinstance(curr_rows_art, Path):
+            if best_rows_art.exists():
+                self._copy_artifact_with_sidecars(best_rows_art, curr_rows_art)
+            elif curr_rows_art.exists():
+                curr_rows_art.unlink()
+                for suffix in (".sha256", ".rulings.sha256"):
+                    sidecar = curr_rows_art.with_suffix(curr_rows_art.suffix + suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
+
+        if not hasattr(artifacts_mgr, "get_phase_dir"):
+            return
+        best_cols_dir = artifacts_mgr.get_phase_dir(phase, "columns", iteration=best_k)
+        curr_cols_dir = artifacts_mgr.get_phase_dir(phase, "columns", iteration=iter_num)
+        if not (isinstance(best_cols_dir, Path) and isinstance(curr_cols_dir, Path)):
+            return
+        if best_cols_dir == curr_cols_dir:
+            return
+
+        best_col_names: set[str] = set()
+        if best_cols_dir.exists():
+            curr_cols_dir.mkdir(parents=True, exist_ok=True)
+            for best_col_file in sorted(best_cols_dir.glob("*.json")):
+                if best_col_file.name.endswith(".pre_rollback.json"):
+                    continue
+                best_col_names.add(best_col_file.name)
+                self._copy_artifact_with_sidecars(
+                    best_col_file, curr_cols_dir / best_col_file.name
+                )
+        if curr_cols_dir.exists():
+            for curr_col_file in sorted(curr_cols_dir.glob("*.json")):
+                if curr_col_file.name.endswith(".pre_rollback.json"):
+                    continue
+                if curr_col_file.name not in best_col_names:
+                    curr_col_file.unlink()
+                    for suffix in (".sha256", ".rulings.sha256"):
+                        sidecar = curr_col_file.with_suffix(curr_col_file.suffix + suffix)
+                        if sidecar.exists():
+                            sidecar.unlink()
+
     def _rollback_column_artifacts_and_schema(
         self,
         ctx: RunContext,
@@ -842,7 +1043,10 @@ class SemanticOptimizationGraph:
         regressed_fields: list[str],
         eval_schema_path: Path,
     ) -> bool:
-        """Restore regressed row/column generalization & consolidation artifacts and schema field specs from best_k."""
+        (
+            "Restore regressed row/column generalization & consolidation artifacts and schema field"
+            " specs from best_k."
+        )
         schema_changed = False
         artifacts_mgr = getattr(ctx, "artifacts", None)
         if artifacts_mgr is not None and hasattr(artifacts_mgr, "get_path"):
@@ -894,23 +1098,36 @@ class SemanticOptimizationGraph:
             curr_schema_cand = artifacts_mgr.get_path(
                 "generalization", "", "candidate_schema.yaml", iteration=iter_num
             )
-            if col_targets and best_schema_cand.exists() and eval_schema_path.exists():
-                try:
-                    from ae.core.schema.loader import load_schema_from_yaml, save_schema_to_yaml
+            target_schema_path = self._resolve_writable_schema_target(ctx, eval_schema_path)
+            if col_targets and best_schema_cand.exists():
+                schema_read_path: Optional[Path] = None
+                if target_schema_path is not None and target_schema_path.exists():
+                    schema_read_path = target_schema_path
+                elif isinstance(curr_schema_cand, Path) and curr_schema_cand.exists():
+                    schema_read_path = curr_schema_cand
+                elif eval_schema_path.exists():
+                    schema_read_path = eval_schema_path
 
-                    best_cfg = load_schema_from_yaml(best_schema_cand)
-                    curr_cfg = load_schema_from_yaml(eval_schema_path)
-                    for f in col_targets:
-                        if f in best_cfg.fields and f in curr_cfg.fields:
-                            if curr_cfg.fields[f] != best_cfg.fields[f]:
-                                curr_cfg.fields[f] = copy.deepcopy(best_cfg.fields[f])
-                                schema_changed = True
-                    if schema_changed:
-                        save_schema_to_yaml(curr_cfg, eval_schema_path)
-                        if curr_schema_cand != eval_schema_path:
-                            save_schema_to_yaml(curr_cfg, curr_schema_cand)
-                except Exception as exc:
-                    logger.warning(f"Could not roll back schema fields {col_targets}: {exc}")
+                if schema_read_path is not None:
+                    try:
+                        from ae.core.schema.loader import load_schema_from_yaml, save_schema_to_yaml
+
+                        best_cfg = load_schema_from_yaml(best_schema_cand)
+                        curr_cfg = load_schema_from_yaml(schema_read_path)
+                        for f in col_targets:
+                            if f in best_cfg.fields and f in curr_cfg.fields:
+                                if curr_cfg.fields[f] != best_cfg.fields[f]:
+                                    curr_cfg.fields[f] = copy.deepcopy(best_cfg.fields[f])
+                                    schema_changed = True
+                        if schema_changed:
+                            if target_schema_path is not None:
+                                target_schema_path.parent.mkdir(parents=True, exist_ok=True)
+                                save_schema_to_yaml(curr_cfg, target_schema_path)
+                            if curr_schema_cand != target_schema_path:
+                                curr_schema_cand.parent.mkdir(parents=True, exist_ok=True)
+                                save_schema_to_yaml(curr_cfg, curr_schema_cand)
+                    except Exception as exc:
+                        logger.warning(f"Could not roll back schema fields {col_targets}: {exc}")
 
         return schema_changed
 
@@ -923,8 +1140,12 @@ class SemanticOptimizationGraph:
         eval_schema_path: Path,
         generated_path: Path,
     ) -> None:
-        """Synchronize iter_num generalization artifacts and active prompt/schema from best_k."""
-        generated_path.write_text(best_prompt, encoding="utf-8")
+        (
+            "Synchronize iter_num generalization & consolidation artifacts and active prompt/"
+            "schema from best_k."
+        )
+        if best_prompt:
+            atomic_write_text(generated_path, best_prompt)
         artifacts_mgr = getattr(ctx, "artifacts", None)
         if artifacts_mgr is None or not hasattr(artifacts_mgr, "get_path"):
             return
@@ -937,43 +1158,14 @@ class SemanticOptimizationGraph:
         )
         if isinstance(best_prompt_art, Path) and best_prompt_art.exists():
             self._copy_artifact_with_sidecars(best_prompt_art, curr_prompt_art)
-        elif isinstance(curr_prompt_art, Path):
-            curr_prompt_art.parent.mkdir(parents=True, exist_ok=True)
-            curr_prompt_art.write_text(best_prompt, encoding="utf-8")
+        elif best_prompt and isinstance(curr_prompt_art, Path):
+            atomic_write_text(curr_prompt_art, best_prompt)
             stale_hash = curr_prompt_art.with_suffix(".txt.sha256")
             if stale_hash.exists():
                 stale_hash.unlink()
 
-        best_rows_art = artifacts_mgr.get_path(
-            "generalization", "", "rows.json", iteration=best_k
-        )
-        curr_rows_art = artifacts_mgr.get_path(
-            "generalization", "", "rows.json", iteration=iter_num
-        )
-        if isinstance(best_rows_art, Path) and isinstance(curr_rows_art, Path):
-            self._copy_artifact_with_sidecars(best_rows_art, curr_rows_art)
-
-        best_cols_dir = artifacts_mgr.get_phase_dir("generalization", "columns", iteration=best_k)
-        curr_cols_dir = artifacts_mgr.get_phase_dir("generalization", "columns", iteration=iter_num)
-        if isinstance(best_cols_dir, Path) and best_cols_dir.exists() and isinstance(curr_cols_dir, Path):
-            curr_cols_dir.mkdir(parents=True, exist_ok=True)
-            best_col_names: set[str] = set()
-            for best_col_file in sorted(best_cols_dir.glob("*.json")):
-                if best_col_file.name.endswith(".pre_rollback.json"):
-                    continue
-                best_col_names.add(best_col_file.name)
-                self._copy_artifact_with_sidecars(
-                    best_col_file, curr_cols_dir / best_col_file.name
-                )
-            for curr_col_file in sorted(curr_cols_dir.glob("*.json")):
-                if curr_col_file.name.endswith(".pre_rollback.json"):
-                    continue
-                if curr_col_file.name not in best_col_names:
-                    curr_col_file.unlink()
-                    for suffix in (".sha256", ".rulings.sha256"):
-                        sidecar = curr_col_file.with_suffix(curr_col_file.suffix + suffix)
-                        if sidecar.exists():
-                            sidecar.unlink()
+        self._sync_phase_from_best(artifacts_mgr, "generalization", iter_num, best_k)
+        self._sync_phase_from_best(artifacts_mgr, "consolidation", iter_num, best_k)
 
         best_schema = artifacts_mgr.get_path(
             "generalization", "", "candidate_schema.yaml", iteration=best_k
@@ -982,16 +1174,46 @@ class SemanticOptimizationGraph:
             "generalization", "", "candidate_schema.yaml", iteration=iter_num
         )
         if isinstance(best_schema, Path) and best_schema.exists():
-            if eval_schema_path.exists() or getattr(ctx, "generated_schema_path", None) is not None:
-                eval_schema_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(best_schema, eval_schema_path)
+            target_schema_path = self._resolve_writable_schema_target(ctx, eval_schema_path)
+            if target_schema_path is not None:
+                target_schema_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(best_schema, target_schema_path)
             if isinstance(curr_schema, Path) and curr_schema != best_schema:
                 curr_schema.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(best_schema, curr_schema)
 
     def _evaluate_val(self, state: SemanticOptimizationState) -> dict[str, Any]:
         """Evaluate candidate prompt on validation split with per-column Pareto Auto-Rollback."""
+        if self._is_cancelled(state):
+            return {}
         if state.get("zero_delta_iteration"):
+            ctx: RunContext = state["context"]
+            iter_num = int(state["current_iteration"])
+            best_k = int(state.get("best_iteration", max(1, iter_num - 1)))
+            if iter_num >= 2 and (best_k < 1 or best_k >= iter_num):
+                best_k = iter_num - 1
+            generated_path = self._resolve_prompt_path(ctx)
+            effective_best_prompt = str(state.get("best_prompt", "") or "")
+            if not effective_best_prompt and generated_path.exists():
+                effective_best_prompt = generated_path.read_text(encoding="utf-8")
+            if iter_num >= 2 and best_k != iter_num:
+                target_schema_path = self._resolve_writable_schema_target(
+                    ctx, Path(ctx.schema_path)
+                )
+                eval_schema_path = (
+                    target_schema_path
+                    if target_schema_path is not None and target_schema_path.exists()
+                    else Path(ctx.schema_path)
+                )
+                self._sync_iteration_generalization_from_best(
+                    ctx=ctx,
+                    iter_num=iter_num,
+                    best_k=best_k,
+                    best_prompt=effective_best_prompt,
+                    eval_schema_path=eval_schema_path,
+                    generated_path=generated_path,
+                )
+
             val_history = state.get("val_f1_history", [])
             raw_val_history = list(state.get("raw_val_f1_history", val_history))
             val_strict_history = list(state.get("val_strict_f1_history", []))
@@ -1024,7 +1246,7 @@ class SemanticOptimizationGraph:
                 "best_iteration": state.get("best_iteration", 1),
             }
 
-        ctx: RunContext = state["context"]
+        ctx = state["context"]
         generated_path = self._resolve_prompt_path(ctx)
         current_prompt = (
             generated_path.read_text(encoding="utf-8") if generated_path.exists() else ""
@@ -1035,7 +1257,8 @@ class SemanticOptimizationGraph:
             logger.info("No validation document IDs provided. Skipping validation evaluation.")
             return {
                 "val_f1_history": state["val_f1_history"] + [0.0],
-                "raw_val_f1_history": list(state.get("raw_val_f1_history", state["val_f1_history"])) + [0.0],
+                "raw_val_f1_history": list(state.get("raw_val_f1_history", state["val_f1_history"]))
+                + [0.0],
                 "val_strict_f1_history": list(state.get("val_strict_f1_history", [])) + [0.0],
                 "val_per_field_history": state.get("val_per_field_history", []) + [{}],
                 "best_prompt": current_prompt or state["best_prompt"],
@@ -1130,44 +1353,7 @@ class SemanticOptimizationGraph:
                 for v_id in sorted(val_ids)
             }
 
-            def _safe_prim(val: Any, default: Any = None) -> Any:
-                return val if isinstance(val, (str, int, float, bool)) or val is None else default
-
-            ext_model_id = ""
-            agent_thinking_level = None
-            structured_output_batch_size = 0
-            judge_thinking_level = None
-            ext_cfg = (
-                getattr(ctx.re_client, "extraction_config", None)
-                if hasattr(ctx, "re_client")
-                else None
-            )
-            if ext_cfg is not None:
-                ext_model_id = str(getattr(ext_cfg, "model", ""))
-                agent_thinking_level = _safe_prim(getattr(ext_cfg, "agent_thinking_level", None))
-                structured_output_batch_size = _safe_prim(
-                    getattr(ext_cfg, "structured_output_batch_size", 0), 0
-                )
-                ext_model_spec = getattr(ext_cfg, "model", None)
-                judge_thinking_level = _safe_prim(
-                    getattr(getattr(ext_model_spec, "gemini", None), "thinking_level", None)
-                )
-            try:
-                cfg_path_raw = getattr(ctx, "config_path", None)
-                cfg_path_opt = cfg_path_raw if isinstance(cfg_path_raw, (str, Path)) else None
-                settings_opt = Settings.load(config_path=cfg_path_opt, load_env_file=False)
-                llm_cfg_opt = getattr(settings_opt, "llm", None) or getattr(
-                    getattr(settings_opt, "syntactic_optimization", None), "llm", None
-                )
-                judge_cfg_opt = getattr(llm_cfg_opt, "semantic_judge", None)
-                student_cfg_opt = getattr(llm_cfg_opt, "student", None)
-                if judge_cfg_opt is not None and judge_cfg_opt != student_cfg_opt:
-                    judge_thinking_level = _safe_prim(
-                        getattr(getattr(judge_cfg_opt, "gemini", None), "thinking_level", None),
-                        judge_thinking_level,
-                    )
-            except Exception:
-                pass
+            fp = build_extraction_judge_fingerprint(ctx)
 
             def _compute_val_cache_key(prompt_text: str, schema_text: str) -> str:
                 return hashlib.sha256(
@@ -1180,16 +1366,14 @@ class SemanticOptimizationGraph:
                             "val_ids": sorted(val_ids),
                             "gt_hash": gt_hash,
                             "val_md_hashes": val_md_hashes,
-                            "ext_model": ext_model_id,
-                            "agent_thinking_level": agent_thinking_level,
-                            "structured_output_batch_size": structured_output_batch_size,
-                            "judge_thinking_level": judge_thinking_level,
+                            **fp,
                         },
                         sort_keys=True,
                     ).encode("utf-8")
                 ).hexdigest()
 
-            val_cache_key = _compute_val_cache_key(current_prompt, schema_text_for_key)
+            candidate_cache_key = _compute_val_cache_key(current_prompt, schema_text_for_key)
+            val_cache_key = candidate_cache_key
 
             val_cache_path: Optional[Path] = None
             artifacts_mgr = getattr(ctx, "artifacts", None)
@@ -1208,12 +1392,23 @@ class SemanticOptimizationGraph:
             ):
                 try:
                     cached_val = json.loads(val_cache_path.read_text(encoding="utf-8"))
-                    if cached_val.get("cache_key") == val_cache_key:
+                    cached_keys = {
+                        k
+                        for k in (
+                            cached_val.get("cache_key"),
+                            cached_val.get("candidate_cache_key"),
+                            cached_val.get("effective_cache_key"),
+                        )
+                        if k
+                    }
+                    if val_cache_key in cached_keys:
                         f1_score = float(cached_val["f1_score"])
                         raw_f1_score = float(cached_val.get("raw_f1_score", f1_score))
                         strict_f1_score = float(
                             cached_val.get(
-                                "strict_micro_f1" if selection_metric == "micro_f1" else "strict_macro_f1",
+                                "strict_micro_f1"
+                                if selection_metric == "micro_f1"
+                                else "strict_macro_f1",
                                 f1_score,
                             )
                         )
@@ -1223,16 +1418,68 @@ class SemanticOptimizationGraph:
                         per_field_f1 = dict(cached_val.get("per_field_f1", {}))
                         strict_per_field_f1 = dict(cached_val.get("strict_per_field_f1", {}))
                         per_field_total = dict(cached_val.get("per_field_total", {}))
+                        cached_pareto = cached_val.get("pareto_rollback")
+                        if isinstance(cached_pareto, dict):
+                            pareto_history.append(cached_pareto)
                         reverted_to_best = bool(
                             cached_val.get("reverted_to_best", False)
-                            or ((cached_val.get("pareto_rollback") or {}).get("accepted") is False)
+                            or ((cached_pareto or {}).get("accepted") is False)
                         )
+                        effective_key = cached_val.get("effective_cache_key") or cached_val.get(
+                            "cache_key"
+                        )
+                        if val_cache_key != effective_key:
+                            if reverted_to_best and iter_num >= 2 and best_prompt:
+                                self._sync_iteration_generalization_from_best(
+                                    ctx=ctx,
+                                    iter_num=iter_num,
+                                    best_k=best_iteration,
+                                    best_prompt=best_prompt,
+                                    eval_schema_path=eval_schema_path,
+                                    generated_path=generated_path,
+                                )
+                                current_prompt = best_prompt
+                            elif (
+                                not reverted_to_best
+                                and isinstance(cached_pareto, dict)
+                                and cached_pareto.get("accepted") is True
+                            ):
+                                rollback_targets = list(cached_pareto.get("rollback_targets") or [])
+                                if rollback_targets:
+                                    self._rollback_column_artifacts_and_schema(
+                                        ctx,
+                                        iter_num,
+                                        best_iteration,
+                                        rollback_targets,
+                                        eval_schema_path,
+                                    )
+                                eff_prompt = cached_val.get("effective_prompt")
+                                if isinstance(eff_prompt, str) and eff_prompt:
+                                    atomic_write_text(generated_path, eff_prompt)
+                                    if artifacts_mgr is not None and hasattr(
+                                        artifacts_mgr, "get_path"
+                                    ):
+                                        iter_p = artifacts_mgr.get_path(
+                                            "generalization",
+                                            "",
+                                            "candidate_prompt.txt",
+                                            iteration=iter_num,
+                                        )
+                                        if isinstance(iter_p, Path):
+                                            atomic_write_text(iter_p, eff_prompt)
+                                            stale_hash = iter_p.with_suffix(".txt.sha256")
+                                            if stale_hash.exists():
+                                                stale_hash.unlink()
+                                    current_prompt = eff_prompt
                         used_cache = True
                         logger.info(
-                            f"Iter {iter_num}: Loaded cached validation F1={f1_score:.4f} from {val_cache_path}"
+                            f"Iter {iter_num}: Loaded cached validation F1={f1_score:.4f} from "
+                            f"{val_cache_path}"
                         )
                 except Exception as cache_exc:
-                    logger.debug(f"Could not read cached validation metrics {val_cache_path}: {cache_exc}")
+                    logger.debug(
+                        f"Could not read cached validation metrics {val_cache_path}: {cache_exc}"
+                    )
 
             if not used_cache:
                 eval_out = self._evaluate_prompt_on_val(
@@ -1249,7 +1496,9 @@ class SemanticOptimizationGraph:
                     eval_out.get(
                         "strict_f1_score",
                         eval_out.get(
-                            "strict_micro_f1" if selection_metric == "micro_f1" else "strict_macro_f1",
+                            "strict_micro_f1"
+                            if selection_metric == "micro_f1"
+                            else "strict_macro_f1",
                             f1_score,
                         ),
                     )
@@ -1261,7 +1510,8 @@ class SemanticOptimizationGraph:
                 pareto_event: Optional[dict[str, Any]] = None
                 reverted_to_best = False
 
-                # Per-Column Dual-Gate (semantic + strict) & Row-Level Pareto Auto-Rollback when iter >= 2
+                # Per-Column Dual-Gate (semantic + strict) & Row-Level Pareto Auto-Rollback when
+                # iter >= 2
                 if iter_num >= 2 and best_prompt and current_prompt:
                     regressed_fields = (
                         self._find_regressed_fields(
@@ -1294,13 +1544,16 @@ class SemanticOptimizationGraph:
                                 f"Iter {iter_num}: Row-only Pareto regression detected "
                                 f"(F1 {f1_score:.4f} vs best {best_f1:.4f}, "
                                 f"strict_F1 {strict_f1_score:.4f} vs best {best_strict_f1:.4f}, "
-                                f"threshold=-{self.pareto_regression_threshold}); rolling back 'rows'."
+                                f"threshold=-{self.pareto_regression_threshold}); rolling back "
+                                "'rows'."
                             )
                             rollback_targets = ["rows"]
                         else:
                             logger.warning(
-                                f"Iter {iter_num}: Pareto Auto-Rollback triggered for regressed fields "
-                                f"{regressed_fields} (deltas={deltas}, strict_deltas={strict_deltas}, "
+                                f"Iter {iter_num}: Pareto Auto-Rollback triggered for regressed "
+                                "fields "
+                                f"{regressed_fields} (deltas={deltas}, strict_deltas="
+                                f"{strict_deltas}, "
                                 f"threshold=-{self.pareto_regression_threshold})"
                             )
                             uniform_all_regressed = (
@@ -1326,19 +1579,29 @@ class SemanticOptimizationGraph:
                         )
 
                         if repaired_prompt != current_prompt or schema_changed:
-                            generated_path.write_text(repaired_prompt, encoding="utf-8")
+                            atomic_write_text(generated_path, repaired_prompt)
                             if artifacts_mgr is not None and hasattr(artifacts_mgr, "get_path"):
                                 iter_p = artifacts_mgr.get_path(
                                     "generalization", "", "candidate_prompt.txt", iteration=iter_num
                                 )
                                 if isinstance(iter_p, Path):
-                                    iter_p.parent.mkdir(parents=True, exist_ok=True)
-                                    iter_p.write_text(repaired_prompt, encoding="utf-8")
+                                    atomic_write_text(iter_p, repaired_prompt)
+                                    stale_hash = iter_p.with_suffix(".txt.sha256")
+                                    if stale_hash.exists():
+                                        stale_hash.unlink()
 
+                            target_schema_path = self._resolve_writable_schema_target(
+                                ctx, eval_schema_path
+                            )
+                            repaired_schema_path = (
+                                target_schema_path
+                                if target_schema_path is not None and target_schema_path.exists()
+                                else eval_schema_path
+                            )
                             repaired_out = self._evaluate_prompt_on_val(
                                 ctx=ctx,
                                 val_ids=val_ids,
-                                eval_schema_path=eval_schema_path,
+                                eval_schema_path=repaired_schema_path,
                                 generated_path=generated_path,
                                 selection_metric=selection_metric,
                                 enable_judge=enable_judge,
@@ -1371,7 +1634,10 @@ class SemanticOptimizationGraph:
                             )
                             accepted = (
                                 (repaired_f1 >= best_f1 - 1e-9)
-                                and (repaired_strict_f1 >= best_strict_f1 - self.pareto_regression_threshold)
+                                and (
+                                    repaired_strict_f1
+                                    >= best_strict_f1 - self.pareto_regression_threshold
+                                )
                                 and not still_regressed
                             )
 
@@ -1395,7 +1661,8 @@ class SemanticOptimizationGraph:
                             if accepted:
                                 logger.info(
                                     f"Iter {iter_num}: Per-column Pareto Auto-Rollback ACCEPTED "
-                                    f"(F1 {f1_score:.4f} -> {repaired_f1:.4f}, rolled_back={rollback_targets})"
+                                    f"(F1 {f1_score:.4f} -> {repaired_f1:.4f}, rolled_back="
+                                    f"{rollback_targets})"
                                 )
                                 current_prompt = repaired_prompt
                                 eval_out = repaired_out
@@ -1408,9 +1675,11 @@ class SemanticOptimizationGraph:
                                 logger.warning(
                                     f"Iter {iter_num}: Rollback did not restore Pareto frontier "
                                     f"({repaired_f1:.4f} vs best {best_f1:.4f}, "
-                                    f"strict {repaired_strict_f1:.4f} vs best {best_strict_f1:.4f}, "
+                                    f"strict {repaired_strict_f1:.4f} vs best {best_strict_f1:.4f},"
+                                    " "
                                     f"still_regressed={still_regressed}); "
-                                    f"reverting active prompt and iter_{iter_num} generalization artifacts to iter_{best_iteration}."
+                                    f"reverting active prompt and iter_{iter_num} generalization "
+                                    f"artifacts to iter_{best_iteration}."
                                 )
                                 self._sync_iteration_generalization_from_best(
                                     ctx=ctx,
@@ -1428,8 +1697,10 @@ class SemanticOptimizationGraph:
                                 reverted_to_best = True
                         else:
                             logger.warning(
-                                f"Iter {iter_num}: Section replacement produced no diff for {rollback_targets}; "
-                                f"reverting active prompt and iter_{iter_num} generalization artifacts to iter_{best_iteration}."
+                                f"Iter {iter_num}: Section replacement produced no diff for "
+                                f"{rollback_targets}; "
+                                f"reverting active prompt and iter_{iter_num} generalization "
+                                f"artifacts to iter_{best_iteration}."
                             )
                             pareto_event = {
                                 "iteration": iter_num,
@@ -1466,9 +1737,12 @@ class SemanticOptimizationGraph:
                         and strict_f1_score < best_strict_f1 - 1e-9
                     ):
                         logger.info(
-                            f"Iter {iter_num}: Validation score ({f1_score:.4f}, strict={strict_f1_score:.4f}) "
-                            f"below best ({best_f1:.4f}, strict={best_strict_f1:.4f}) with regressed_fields=[]; "
-                            f"syncing active prompt and iter_{iter_num} generalization artifacts from iter_{best_iteration} to prevent base drift."
+                            f"Iter {iter_num}: Validation score ({f1_score:.4f}, strict="
+                            f"{strict_f1_score:.4f}) "
+                            f"below best ({best_f1:.4f}, strict={best_strict_f1:.4f}) with "
+                            "regressed_fields=[]; "
+                            f"syncing active prompt and iter_{iter_num} generalization artifacts "
+                            f"from iter_{best_iteration} to prevent base drift."
                         )
                         self._sync_iteration_generalization_from_best(
                             ctx=ctx,
@@ -1485,7 +1759,8 @@ class SemanticOptimizationGraph:
                         strict_per_field_f1 = dict(best_strict_per_field_f1)
                         reverted_to_best = True
 
-                # Base drift guard: if best_prompt is not updated on iter >= 2, always sync from best_k
+                # Base drift guard: if best_prompt is not updated on iter >= 2, always sync from
+                # best_k
                 if (
                     iter_num >= 2
                     and best_prompt
@@ -1501,8 +1776,10 @@ class SemanticOptimizationGraph:
                 ):
                     logger.info(
                         f"Iter {iter_num}: Candidate did not improve best frontier "
-                        f"(F1={f1_score:.4f}, strict={strict_f1_score:.4f} vs best={best_f1:.4f}, strict={best_strict_f1:.4f}); "
-                        f"syncing active prompt and iter_{iter_num} artifacts from iter_{best_iteration} to prevent base drift."
+                        f"(F1={f1_score:.4f}, strict={strict_f1_score:.4f} vs best={best_f1:.4f}, "
+                        f"strict={best_strict_f1:.4f}); "
+                        f"syncing active prompt and iter_{iter_num} artifacts from iter_"
+                        f"{best_iteration} to prevent base drift."
                     )
                     self._sync_iteration_generalization_from_best(
                         ctx=ctx,
@@ -1519,12 +1796,21 @@ class SemanticOptimizationGraph:
                     strict_per_field_f1 = dict(best_strict_per_field_f1)
                     reverted_to_best = True
 
+                target_schema_path = self._resolve_writable_schema_target(
+                    ctx, eval_schema_path
+                )
+                effective_final_schema = (
+                    target_schema_path
+                    if target_schema_path is not None and target_schema_path.exists()
+                    else eval_schema_path
+                )
                 final_schema_text = (
-                    eval_schema_path.read_text(encoding="utf-8")
-                    if eval_schema_path.exists()
+                    effective_final_schema.read_text(encoding="utf-8")
+                    if effective_final_schema.exists()
                     else ""
                 )
-                val_cache_key = _compute_val_cache_key(current_prompt, final_schema_text)
+                effective_cache_key = _compute_val_cache_key(current_prompt, final_schema_text)
+                val_cache_key = effective_cache_key
                 if reverted_to_best:
                     best_cached_payload: dict[str, Any] = {}
                     if artifacts_mgr is not None and hasattr(artifacts_mgr, "get_path"):
@@ -1561,35 +1847,39 @@ class SemanticOptimizationGraph:
 
                 if val_cache_path is not None and eval_out.get("evaluated_count", 0) > 0:
                     try:
-                        val_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                        val_cache_path.write_text(
-                            json.dumps(
-                                {
-                                    "iteration": iter_num,
-                                    "cache_key": val_cache_key,
-                                    "selection_metric": selection_metric,
-                                    "f1_score": f1_score,
-                                    "raw_f1_score": raw_f1_score,
-                                    "macro_f1": eval_out["macro_f1"],
-                                    "micro_f1": eval_out["micro_f1"],
-                                    "strict_micro_f1": eval_out["strict_micro_f1"],
-                                    "strict_macro_f1": eval_out["strict_macro_f1"],
-                                    "raw_strict_f1_score": raw_strict_f1_score,
-                                    "per_field_f1": per_field_f1,
-                                    "strict_per_field_f1": strict_per_field_f1,
-                                    "per_field_total": per_field_total,
-                                    "judge_parse_failures": eval_out.get("judge_parse_failures", 0),
-                                    "judge_api_errors": eval_out.get("judge_api_errors", 0),
-                                    "doc_scores": eval_out["doc_scores"],
-                                    "pareto_rollback": pareto_event,
-                                    "reverted_to_best": reverted_to_best,
-                                },
-                                indent=2,
-                            ),
-                            encoding="utf-8",
+                        cache_payload: dict[str, Any] = {
+                            "iteration": iter_num,
+                            "cache_key": effective_cache_key,
+                            "candidate_cache_key": candidate_cache_key,
+                            "effective_cache_key": effective_cache_key,
+                            "selection_metric": selection_metric,
+                            "f1_score": f1_score,
+                            "raw_f1_score": raw_f1_score,
+                            "macro_f1": eval_out["macro_f1"],
+                            "micro_f1": eval_out["micro_f1"],
+                            "strict_micro_f1": eval_out["strict_micro_f1"],
+                            "strict_macro_f1": eval_out["strict_macro_f1"],
+                            "raw_strict_f1_score": raw_strict_f1_score,
+                            "per_field_f1": per_field_f1,
+                            "strict_per_field_f1": strict_per_field_f1,
+                            "per_field_total": per_field_total,
+                            "judge_parse_failures": eval_out.get("judge_parse_failures", 0),
+                            "judge_api_errors": eval_out.get("judge_api_errors", 0),
+                            "doc_scores": eval_out["doc_scores"],
+                            "pareto_rollback": pareto_event,
+                            "reverted_to_best": reverted_to_best,
+                        }
+                        if isinstance(pareto_event, dict) and pareto_event.get("accepted") is True:
+                            cache_payload["effective_prompt"] = current_prompt
+                        atomic_write_json(
+                            val_cache_path,
+                            cache_payload,
+                            indent=2,
                         )
                     except Exception as write_exc:
-                        logger.debug(f"Could not write validation cache {val_cache_path}: {write_exc}")
+                        logger.debug(
+                            f"Could not write validation cache {val_cache_path}: {write_exc}"
+                        )
 
         except Exception as e:
             logger.warning(f"Error during validation evaluation: {e}")
@@ -1607,7 +1897,8 @@ class SemanticOptimizationGraph:
                     )
                 except Exception as sync_exc:
                     logger.warning(
-                        f"Iter {iter_num}: Failed to sync artifacts from iter_{best_iteration} after eval error: {sync_exc}"
+                        f"Iter {iter_num}: Failed to sync artifacts from iter_{best_iteration} "
+                        f"after eval error: {sync_exc}"
                     )
                 current_prompt = best_prompt
                 f1_score = best_f1
@@ -1701,6 +1992,9 @@ class SemanticOptimizationGraph:
 
     def _should_continue(self, state: SemanticOptimizationState) -> str:
         """Route to early stop, next iteration, or finalize."""
+        if self._is_cancelled(state):
+            logger.info("Cancellation requested; routing SemanticOptimizationGraph to finalize.")
+            return "finalize"
         if self._early_stop_criteria_met(state):
             val_history = state.get("val_f1_history", [])
             current_f1 = float(val_history[-1]) if val_history else 0.0
@@ -1732,6 +2026,10 @@ class SemanticOptimizationGraph:
         metrics_file = comp_dir / "iteration_metrics.json"
 
         best_k = state.get("best_iteration", 1)
+        ctx_for_cost = state.get("context", self.context)
+        cost_usd_total = self._collect_total_cost_usd(ctx_for_cost)
+        n_active_docs = max(1, len(state.get("active_doc_ids") or self.train_doc_ids or []))
+        cost_usd_per_doc = round(cost_usd_total / n_active_docs, 8) if cost_usd_total > 0 else 0.0
         summary_data = {
             "total_iterations": state["current_iteration"],
             "best_iteration": best_k,
@@ -1747,9 +2045,19 @@ class SemanticOptimizationGraph:
             "train_doc_ids": state["train_doc_ids"],
             "val_doc_ids": state.get("val_doc_ids", self.val_doc_ids),
             "corrected_gt_file": str(state["context"].active_gt_path),
+            "hitl_mode": getattr(
+                ctx_for_cost,
+                "hitl_mode",
+                "interactive" if getattr(ctx_for_cost, "interactive", True) else "auto",
+            ),
+            "human_interventions": int(
+                getattr(getattr(ctx_for_cost, "resolver", None), "human_interventions", 0) or 0
+            ),
             "expert_rulings_count": len(state["context"].rulings_store.rulings),
+            "cost_usd_total": cost_usd_total,
+            "cost_usd_per_doc": cost_usd_per_doc,
         }
-        metrics_file.write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
+        atomic_write_json(metrics_file, summary_data, indent=2)
 
         # Copy best iteration artifacts to root consolidation and generalization directories
         ctx: RunContext = state["context"]
@@ -1784,8 +2092,7 @@ class SemanticOptimizationGraph:
             else:
                 settings = Settings.load(config_path=cfg_path, load_env_file=False)
                 prompt_file = Path(settings.paths.generated_prompt_file).resolve()
-            prompt_file.parent.mkdir(parents=True, exist_ok=True)
-            prompt_file.write_text(state["best_prompt"], encoding="utf-8")
+            atomic_write_text(prompt_file, state["best_prompt"])
             logger.info(f"Final best prompt from iteration {best_k} saved to {prompt_file}")
 
         return {

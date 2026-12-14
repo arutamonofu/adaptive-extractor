@@ -8,14 +8,14 @@ using a teacher LLM.
 
 from .client import SemanticOptimizationClient
 from .use_case import (
-    SemanticOptimizationUseCase,
     SemanticOptimizationRequest,
     SemanticOptimizationResponse,
+    SemanticOptimizationUseCase,
 )
 
 __all__ = [
     "SemanticOptimizationClient",
-    "SemanticOptimizationUseCase",
     "SemanticOptimizationRequest",
     "SemanticOptimizationResponse",
+    "SemanticOptimizationUseCase",
 ]

@@ -2,14 +2,17 @@
 """Phase 1: Positive Analysis (Rows and Columns) step implementation."""
 
 import contextlib
+import json
 import logging
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 import dspy
 import pandas as pd
 import yaml
+from pydantic import BaseModel
 
 from ae.core.schema.validators import (
     FieldValidatorSpec,
@@ -26,6 +29,23 @@ from ae.semantic_optimization.signatures import PositiveColumnAnalysis, Positive
 from ae.semantic_optimization.steps.visual_prep import prepare_document_visuals
 
 logger = logging.getLogger(__name__)
+
+
+def is_valid_cached_columns_artifact(artifact_path: Path, model_cls: type[BaseModel]) -> bool:
+    """Return True only if artifact_path exists and validates as a non-corrupt column artifact."""
+    if not artifact_path.exists():
+        return False
+    try:
+        raw_obj = json.loads(artifact_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_obj, dict) or "fields" not in raw_obj:
+            raise ValueError("Missing 'fields' key in column artifact")
+        model_cls.model_validate(raw_obj)
+        return True
+    except Exception as exc:
+        logger.warning(
+            f"Invalid or corrupted cached column artifact {artifact_path}: {exc}. Recomputing."
+        )
+        return False
 
 
 def _unpack_manifests_for_positive(
@@ -48,7 +68,10 @@ def _unpack_manifests_for_positive(
 
 
 def prepare_prompt_table(df_doc: pd.DataFrame, schema_fields: list[str]) -> pd.DataFrame:
-    """Prepare ground truth dataframe for prompts by keeping only schema fields and prepending row_id."""
+    (
+        "Prepare ground truth dataframe for prompts by keeping only schema fields and prepending "
+        "row_id."
+    )
     schema_cols = [col for col in df_doc.columns if col in schema_fields]
     df_clean = df_doc[schema_cols].copy()
     df_clean.insert(0, "row_id", [f"row_{i+1}" for i in range(len(df_clean))])
@@ -56,7 +79,10 @@ def prepare_prompt_table(df_doc: pd.DataFrame, schema_fields: list[str]) -> pd.D
 
 
 def _normalize_cell_for_match(val: str) -> str:
-    """Normalize surface formatting differences (quotes, unicode signs, decimal commas) for matching."""
+    (
+        "Normalize surface formatting differences (quotes, unicode signs, decimal commas) for "
+        "matching."
+    )
     s = val.strip().strip("'").strip('"').strip()
     s = s.replace("−", "-").replace("–", "-").replace("⁻¹", "-1")
     s = re.sub(r"(?<=\d),(?=\d)", ".", s)
@@ -64,7 +90,10 @@ def _normalize_cell_for_match(val: str) -> str:
 
 
 def _is_numeric_like(val_norm: str) -> bool:
-    """Return True if a normalized cell value represents a number with optional relation/error bounds."""
+    (
+        "Return True if a normalized cell value represents a number with optional relation/error "
+        "bounds."
+    )
     return bool(
         re.fullmatch(
             r"[<>≤≥=~\s]*[-+]?\d+(?:\.\d+)?(?:\s*[±+-]\s*\d+(?:\.\d+)?)?",
@@ -80,7 +109,9 @@ def _clean_surface_markup(val: str) -> str:
     return s
 
 
-def _extract_field_validators_from_yaml(field_name: str, schema_yaml: str) -> list[FieldValidatorSpec]:
+def _extract_field_validators_from_yaml(
+    field_name: str, schema_yaml: str
+) -> list[FieldValidatorSpec]:
     """Parse declared validators for ``field_name`` from raw schema YAML string."""
     if not schema_yaml or not field_name:
         return []
@@ -115,7 +146,10 @@ def are_field_values_equivalent(
     gt_value: str,
     schema_yaml: str = "",
 ) -> bool:
-    """Return True if two field values represent the same underlying value after normalization or schema canonicalization."""
+    (
+        "Return True if two field values represent the same underlying value after normalization or"
+        " schema canonicalization."
+    )
     if not raw_or_candidate or not gt_value:
         return False
 
@@ -148,7 +182,9 @@ def are_field_values_equivalent(
                 if cleaned_part and cleaned_part not in cand_tokens:
                     cand_tokens.append(cleaned_part)
         elif " " in cand_clean:
-            space_parts = [_clean_surface_markup(p) for p in cand_clean.split() if _clean_surface_markup(p)]
+            space_parts = [
+                _clean_surface_markup(p) for p in cand_clean.split() if _clean_surface_markup(p)
+            ]
             if 1 < len(space_parts) <= 6:
                 for sp in space_parts:
                     if sp not in cand_tokens:
@@ -225,7 +261,9 @@ def filter_equivalent_conflicts(
             and conflict.gt_value
         ):
             field_name = scope.split("column:", 1)[1].strip()
-            if has_canonicalizing_validator(field_name, schema_yaml) and are_field_values_equivalent(
+            if has_canonicalizing_validator(
+                field_name, schema_yaml
+            ) and are_field_values_equivalent(
                 field_name,
                 conflict.raw_text_quote,
                 conflict.gt_value,
@@ -233,7 +271,7 @@ def filter_equivalent_conflicts(
             ):
                 logger.info(
                     f"Skipping false conflict '{conflict.conflict_id}' ({scope}): "
-                    f"raw_text_quote and gt_value are canonically equivalent under schema validator."
+                    "raw_text_quote and gt_value are canonically equivalent under schema validator."
                 )
                 continue
         filtered.append(conflict)
@@ -293,16 +331,22 @@ def select_representative_rows(
     raw_text: str,
     max_rows: int = 20,
 ) -> pd.DataFrame:
-    """Select a domain-independent, document-aware stratified subset of GT rows.
-
-    Preserves original ``row_id`` values while greedily optimizing submodular coverage across:
-    1) 3-tier text transformation differences (``verbatim`` / ``surface_norm`` / ``deep_diff``),
-    2) null-pattern signatures,
-    3) structural document regions (tables / visual blocks / prose sections),
-    4) balanced low-cardinality categorical strata (excluding continuous numeric columns and IDs),
-    5) entity diversity weighted by text mention prominence (capturing lead entities for negative analysis), and
-    6) positional dispersion across the table.
-    """
+    (
+        "Select a domain-independent, document-aware stratified subset of GT rows.\n"
+        "\n"
+        "    Preserves original ``row_id`` values while greedily optimizing submodular coverage "
+        "across:\n"
+        "    1) 3-tier text transformation differences (``verbatim`` / ``surface_norm`` / "
+        "``deep_diff``),\n"
+        "    2) null-pattern signatures,\n"
+        "    3) structural document regions (tables / visual blocks / prose sections),\n"
+        "    4) balanced low-cardinality categorical strata (excluding continuous numeric columns "
+        "and IDs),\n"
+        "    5) entity diversity weighted by text mention prominence (capturing lead entities for "
+        "negative analysis), and\n"
+        "    6) positional dispersion across the table.\n"
+        "    "
+    )
     n_rows = len(df_doc_with_id)
     if max_rows <= 0 or n_rows <= max_rows or n_rows == 0:
         return df_doc_with_id
@@ -317,7 +361,9 @@ def select_representative_rows(
     raw_lower = (raw_text or "").lower()
     raw_norm = _normalize_cell_for_match(raw_text or "")
     regions = _extract_document_regions(raw_text or "")
-    region_norms = [(r_name, r_text, _normalize_cell_for_match(r_text)) for r_name, r_text in regions]
+    region_norms = [
+        (r_name, r_text, _normalize_cell_for_match(r_text)) for r_name, r_text in regions
+    ]
 
     row_null_sigs: list[tuple[bool, ...]] = []
     row_values: list[dict[str, str]] = []
@@ -362,7 +408,8 @@ def select_representative_rows(
         row_values.append(vals_map)
         row_match_types.append(m_types)
 
-    # Separate low-cardinality categorical strata from short entity-identifier columns and continuous numbers
+    # Separate low-cardinality categorical strata from short entity-identifier columns and
+    # continuous numbers
     stratum_cols: list[str] = []
     entity_cols: list[str] = []
     stratum_cap = min(max_rows // 2 + 2, max(2, n_rows // 3))
@@ -386,7 +433,8 @@ def select_representative_rows(
             and (non_empty_count[c] == 0 or (numeric_count[c] / non_empty_count[c]) < 0.8)
         ]
 
-    # Link each row to an anchor entity, its text mention frequency, and its best matching document region
+    # Link each row to an anchor entity, its text mention frequency, and its best matching document
+    # region
     row_entity: list[str] = []
     row_mentions: list[int] = []
     row_region: list[str] = []
@@ -503,7 +551,8 @@ def select_representative_rows(
                     else:
                         gain += (1.0 / max(1, len(distinct_by_col[c]))) / (1 + s_cnt)
 
-            # 5. Entity diversity & text prominence (surfaces lead entities with rich distractor context)
+            # 5. Entity diversity & text prominence (surfaces lead entities with rich distractor
+            # context)
             ent = row_entity[idx]
             e_cnt = entity_counts.get(ent, 0)
             if e_cnt == 0:
@@ -580,11 +629,19 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
     id_col = _get_id_column(df_gt)
 
     schema_fields = context.schema_fields
-    keep_cols = [col for col in df_gt.columns if col == id_col or col in schema_fields]
+    gt_keep = (
+        context.get_gt_columns_to_keep(list(df_gt.columns))
+        if hasattr(context, "get_gt_columns_to_keep")
+        else [col for col in df_gt.columns if col in schema_fields]
+    )
+    keep_cols = [col for col in df_gt.columns if col == id_col or col in gt_keep]
+    prompt_cols = [col for col in gt_keep if col != id_col]
     df_gt = df_gt[keep_cols]
 
     # Normalize ID column for matching
-    df_gt[id_col] = df_gt[id_col].apply(lambda x: normalize_document_key(str(x)) if pd.notna(x) else "")
+    df_gt[id_col] = df_gt[id_col].apply(
+        lambda x: normalize_document_key(str(x)) if pd.notna(x) else ""
+    )
 
     row_predictor = dspy.Predict(PositiveRowAnalysis)
     col_predictor = dspy.Predict(PositiveColumnAnalysis)
@@ -598,11 +655,17 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
         for doc_id in target_doc_ids:
             norm_doc_id = normalize_document_key(doc_id)
             force_recompute = force_doc_ids is not None and doc_id in force_doc_ids
-            logger.info(f"Processing positive analysis for document: {norm_doc_id} (force_recompute={force_recompute})")
+            logger.info(
+                f"Processing positive analysis for document: {norm_doc_id} (force_recompute="
+                f"{force_recompute})"
+            )
 
             raw_text = doc_repo.get(norm_doc_id)
             if not raw_text:
-                logger.warning(f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. Skipping.")
+                logger.warning(
+                    f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. "
+                    "Skipping."
+                )
                 continue
 
             df_doc = df_gt[df_gt[id_col] == norm_doc_id].copy()
@@ -615,12 +678,18 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 "positive", "rows", f"{norm_doc_id}.json", iteration=None
             )
 
+            unpacked_in_rows = False
+
             def compute_rows():
+                nonlocal unpacked_in_rows
                 if df_doc.empty:
-                    logger.info(f"No Ground Truth rows found for document {norm_doc_id}. Creating empty RowAnalysis.")
+                    logger.info(
+                        f"No Ground Truth rows found for document {norm_doc_id}. Creating empty "
+                        "RowAnalysis."
+                    )
                     return PositiveRowsOutput(rows=[])
 
-                df_doc_with_id = prepare_prompt_table(df_doc, schema_fields)
+                df_doc_with_id = prepare_prompt_table(df_doc, prompt_cols)
                 gt_table_csv = df_doc_with_id.to_csv(index=False)
                 fresh_text = _unpack_manifests_for_positive(
                     norm_doc_id,
@@ -630,6 +699,7 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     doc_repo,
                     force_recompute=force_recompute,
                 )
+                unpacked_in_rows = True
                 sampled_rows_df = select_representative_rows(
                     df_doc_with_id, fresh_text, max_rows=max_rows
                 )
@@ -657,20 +727,22 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
             )
             raw_text = doc_repo.get(norm_doc_id) or raw_text
 
-            # Step 1.2: Positive Column Analysis (with stratified sampling, row batching & prefix-cache field ordering)
+            # Step 1.2: Positive Column Analysis (with stratified sampling, row batching &
+            # prefix-cache field ordering)
             if df_doc.empty:
                 continue
 
-            df_doc_with_id = prepare_prompt_table(df_doc, schema_fields)
+            df_doc_with_id = prepare_prompt_table(df_doc, prompt_cols)
             gt_table_csv = df_doc_with_id.to_csv(index=False)
-            raw_text = _unpack_manifests_for_positive(
-                norm_doc_id,
-                raw_text,
-                gt_table_csv,
-                context,
-                doc_repo,
-                force_recompute=False,
-            )
+            if not unpacked_in_rows:
+                raw_text = _unpack_manifests_for_positive(
+                    norm_doc_id,
+                    raw_text,
+                    gt_table_csv,
+                    context,
+                    doc_repo,
+                    force_recompute=False,
+                )
             sampled_cols_df = select_representative_rows(
                 df_doc_with_id, raw_text, max_rows=max_rows
             )
@@ -681,7 +753,9 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                 )
 
             raw_batch_size = getattr(context, "row_batch_size", 5)
-            batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+            batch_size = max(
+                1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5
+            )
             raw_col_batch_size = getattr(context, "column_batch_size", 10)
             col_batch_size = max(
                 1,
@@ -703,19 +777,21 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     and str(target_row_df[c].values[0]).strip() != ""
                 ]
                 if not non_empty_cols:
-                    logger.info(f"Row {row_id} in document {norm_doc_id} has no populated fields. Skipping column analysis.")
+                    logger.info(
+                        f"Row {row_id} in document {norm_doc_id} has no populated fields. Skipping "
+                        "column analysis."
+                    )
                     continue
 
                 col_artifact_path = context.artifacts.get_path(
                     "positive", "columns", f"{norm_doc_id}_{row_id}.json", iteration=None
                 )
-                if not force_recompute and context.artifacts.resume and col_artifact_path.exists():
-                    context.artifacts.load_or_compute(
-                        col_artifact_path,
-                        lambda: PositiveColumnsOutput(fields=[]),
-                        PositiveColumnsOutput,
-                        force_recompute=False,
-                    )
+                if (
+                    not force_recompute
+                    and context.artifacts.resume
+                    and is_valid_cached_columns_artifact(col_artifact_path, PositiveColumnsOutput)
+                ):
+                    logger.info(f"Using cached column artifact from {col_artifact_path}")
                 else:
                     pending_positions.append(pos_idx)
 
@@ -778,7 +854,7 @@ def run_positive_analysis(context: RunContext, force_doc_ids: list[str] | None =
                     row_output = PositiveColumnsOutput(fields=fields_by_row[r_id])
                     context.artifacts.load_or_compute(
                         col_artifact_path,
-                        lambda out=row_output: out,
+                        lambda: row_output,
                         PositiveColumnsOutput,
                         force_recompute=True,
                     )

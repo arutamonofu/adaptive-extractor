@@ -4,10 +4,12 @@ This use case orchestrates the entire agent optimization workflow,
 from dataset preparation through optimization to agent persistence.
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import dspy
@@ -68,7 +70,7 @@ class OptimizeAgentRequest:
     signature_class: Any
     gt_path: Path
     split_path: Path
-    student_lm: LMProvider
+    student_lm: Optional[LMProvider]
     num_trials: int
     seed: int
     num_candidates: int
@@ -104,6 +106,16 @@ class OptimizeAgentRequest:
     dataset_root: Optional[Path] = None
     pdf_dir: Optional[Path] = None
     schema_config: Optional[Any] = None
+    optimizer: str = "mipro"
+    distill_max_iterations: int = 4
+    distill_min_improvement: float = 0.005
+    distill_max_tool_demos: int = 3
+    distill_max_extraction_demos: int = 3
+    distill_max_patch_rules: int = 6
+    distill_cache_teacher_traces: bool = True
+    artifacts_dir: Optional[Path] = None
+    save_llm_history: Optional[bool] = None
+    circuit_breaker_config: Optional[Any] = None
 
 
 @dataclass
@@ -117,6 +129,7 @@ class OptimizeAgentResponse:
         trial_count: Number of trials completed.
         error_message: Error message (if failed).
         optimization_config: Configuration used for optimization.
+        history_saved: Whether optimization LLM history was already persisted.
     """
 
     success: bool
@@ -125,6 +138,7 @@ class OptimizeAgentResponse:
     trial_count: int = 0
     error_message: Optional[str] = None
     optimization_config: Optional[Dict[str, Any]] = None
+    history_saved: bool = False
 
 
 class SyntacticOptimizationUseCase:
@@ -168,6 +182,9 @@ class SyntacticOptimizationUseCase:
         self.tracker = tracker
         self.validator = validator
         self.enable_preflight_check = enable_preflight_check
+        self._last_distill_metrics: Optional[Dict[str, float]] = None
+        self._last_distill_iterations: Optional[int] = None
+        self._history_saved_in_run: bool = False
 
         # Only create default validator if explicitly enabled
         if enable_preflight_check and validator is None:
@@ -188,11 +205,22 @@ class SyntacticOptimizationUseCase:
             Response with optimization results.
         """
         try:
+            self._last_distill_metrics = None
+            self._last_distill_iterations = None
+            self._history_saved_in_run = False
             # Get task name from config object (TaskConfig has .name attribute)
             task_name = request.task.config.name
+            eff_optimizer_hdr = (
+                str(getattr(request, "optimizer", "mipro") or "mipro").strip().lower()
+            )
+            budget_label = (
+                f"up to {request.distill_max_iterations} distillation iterations"
+                if eff_optimizer_hdr == "distill"
+                else f"{request.num_trials} trials"
+            )
             logger.info(
                 f"Starting agent optimization for task '{task_name}' "
-                f"with {request.num_trials} trials"
+                f"(optimizer={eff_optimizer_hdr}, {budget_label})"
             )
 
             # Start MLflow run if tracker provided
@@ -232,11 +260,14 @@ class SyntacticOptimizationUseCase:
             logger.info(f"Dataset sizes: train={len(trainset)}, val={len(valset)}")
 
             if request.dry_run:
-                train_val_res = self.validator.validate_dataset(trainset, request.train_split_name)
-                val_val_res = self.validator.validate_dataset(valset, request.val_split_name)
+                validator = self.validator or DataValidator(
+                    gt_repo=self.gt_repo, split_repo=self.split_repo
+                )
+                train_val_res = validator.validate_dataset(trainset, request.train_split_name)
+                val_val_res = validator.validate_dataset(valset, request.val_split_name)
 
-                self.validator.log_validation_result(train_val_res, "Train Dataset Validation")
-                self.validator.log_validation_result(val_val_res, "Validation Dataset Validation")
+                validator.log_validation_result(train_val_res, "Train Dataset Validation")
+                validator.log_validation_result(val_val_res, "Validation Dataset Validation")
 
                 if not train_val_res.success or not val_val_res.success:
                     errors = train_val_res.errors + val_val_res.errors
@@ -245,7 +276,9 @@ class SyntacticOptimizationUseCase:
                         error_msg += f"  {i}. {error}\n"
                     raise UseCaseExecutionError("OptimizeAgent (Dry Run)", error_msg)
 
-                logger.info("✓ Dry run dataset checks completed successfully. All datasets are valid.")
+                logger.info(
+                    "✓ Dry run dataset checks completed successfully. All datasets are valid."
+                )
                 return OptimizeAgentResponse(
                     success=True,
                     agent_path=None,
@@ -268,10 +301,17 @@ class SyntacticOptimizationUseCase:
                 self.tracker.log_params(config)
 
             # Step 6: Run optimization
-            logger.info(
-                f"Running MIPROv2 optimization: {request.num_trials} trials, "
-                f"seed={request.seed}, auto=None (custom params)"
-            )
+            eff_optimizer = str(getattr(request, "optimizer", "mipro") or "mipro").strip().lower()
+            if eff_optimizer == "distill":
+                logger.info(
+                    f"Running syntactic optimization (optimizer={eff_optimizer}, "
+                    f"max_iterations={request.distill_max_iterations}, seed={request.seed})"
+                )
+            else:
+                logger.info(
+                    f"Running syntactic optimization (optimizer={eff_optimizer}, "
+                    f"trials={request.num_trials}, seed={request.seed})"
+                )
             optimized_agent = self._run_optimization(
                 base_agent=base_agent,
                 trainset=trainset,
@@ -280,8 +320,11 @@ class SyntacticOptimizationUseCase:
                 request=request,
             )
 
-            # Step 7: Evaluate on validation set
-            final_metrics = self._evaluate_agent(optimized_agent, valset, metric)
+            # Step 7: Evaluate on validation set (reuse distiller valset evaluation when available)
+            if eff_optimizer == "distill" and self._last_distill_metrics is not None:
+                final_metrics = dict(self._last_distill_metrics)
+            else:
+                final_metrics = self._evaluate_agent(optimized_agent, valset, metric)
 
             logger.info(f"Optimization complete. Final metrics: {final_metrics}")
 
@@ -318,12 +361,18 @@ class SyntacticOptimizationUseCase:
                     logger.warning(f"Failed to clean up checkpoint: {e}")
 
             # Success!
+            trial_count = (
+                self._last_distill_iterations
+                if eff_optimizer == "distill" and self._last_distill_iterations is not None
+                else request.num_trials
+            )
             return OptimizeAgentResponse(
                 success=True,
                 agent_path=agent_path,
                 final_metrics=final_metrics,
-                trial_count=request.num_trials,
+                trial_count=trial_count,
                 optimization_config=config,
+                history_saved=self._history_saved_in_run,
             )
 
         except Exception as e:
@@ -333,6 +382,7 @@ class SyntacticOptimizationUseCase:
                 success=False,
                 error_message=str(e),
                 trial_count=0,
+                history_saved=self._history_saved_in_run,
             )
 
         finally:
@@ -378,39 +428,69 @@ class SyntacticOptimizationUseCase:
         """Create evaluation metric for the task."""
         task_config = request.task.config
         judge_lm = getattr(request, "semantic_judge_lm", None)
-        if judge_lm is None and getattr(request, "config_path", None) is not None:
+        if judge_lm is None:
             try:
-                from ae.core.config.llm_settings import LLMInstanceConfig
+                from ae.core.config.llm_settings import ConfigurableModelSpec, LLMInstanceConfig
                 from ae.core.config.settings import Settings
                 from ae.core.llm.provider import create_lm
 
-                settings = Settings.load(config_path=request.config_path, load_env_file=False)
+                settings = Settings.load(
+                    config_path=getattr(request, "config_path", None),
+                    load_env_file=False,
+                )
                 llm_cfg = getattr(settings, "llm", None) or getattr(
                     getattr(settings, "syntactic_optimization", None), "llm", None
                 )
-                judge_cfg = getattr(llm_cfg, "semantic_judge", None)
+                judge_cfg = None
+                if hasattr(settings, "get_semantic_judge_llm_config"):
+                    cand = settings.get_semantic_judge_llm_config()
+                    if isinstance(cand, LLMInstanceConfig):
+                        judge_cfg = cand
+                if not isinstance(judge_cfg, LLMInstanceConfig):
+                    judge_cfg = getattr(llm_cfg, "semantic_judge", None)
                 student_cfg = getattr(llm_cfg, "student", None)
-                if isinstance(judge_cfg, LLMInstanceConfig) and judge_cfg != student_cfg:
+                has_top_judge = isinstance(
+                    getattr(settings, "semantic_judge", None),
+                    (LLMInstanceConfig, ConfigurableModelSpec),
+                )
+                if isinstance(judge_cfg, LLMInstanceConfig) and (
+                    has_top_judge or judge_cfg != student_cfg
+                ):
                     judge_lm = create_lm(
                         judge_cfg,
                         circuit_breaker_config=getattr(settings, "circuit_breaker", None),
                         enable_circuit_breaker=bool(getattr(settings, "circuit_breaker", None)),
-                        enable_cache=bool(getattr(judge_cfg, "enable_cache", True)),
+                        enable_cache=bool(getattr(judge_cfg, "enable_cache", False)),
                     )
             except Exception as exc:
                 logger.debug(f"Could not resolve semantic_judge from config: {exc}")
 
         if judge_lm is not None:
-            student_lm_adapter = (
-                judge_lm if isinstance(judge_lm, dspy.LM) else DSPyLMAdapter(judge_lm)
-            )
+            student_lm_adapter = self._to_dspy_lm(judge_lm)
         else:
-            student_lm_adapter = DSPyLMAdapter(request.student_lm)
+            student_lm_adapter = self._to_dspy_lm(request.student_lm)
 
-        raw_constraints = getattr(task_config, "field_constraints", None)
-        field_constraints = raw_constraints if isinstance(raw_constraints, dict) else None
-        raw_validators = getattr(task_config, "field_validators", None)
-        field_validators = raw_validators if isinstance(raw_validators, dict) else None
+        task_config = request.task.config
+        schema_cfg = self._resolve_schema_config(request)
+        cfg_source = schema_cfg if schema_cfg is not None else task_config
+
+        def _pick(attr: str, expected_types: Any) -> Any:
+            val = getattr(cfg_source, attr, None)
+            if isinstance(val, expected_types):
+                return val
+            fallback = getattr(task_config, attr, None)
+            return fallback if isinstance(fallback, expected_types) else None
+
+        field_constraints = _pick("field_constraints", dict)
+        field_validators = _pick("field_validators", dict)
+        raw_unit_pairs = _pick("unit_pairs", (list, tuple))
+        unit_pairs = [tuple(p) for p in raw_unit_pairs] if raw_unit_pairs is not None else None
+        field_specs = _pick("fields", dict)
+        raw_dedup = _pick("dedup_key_fields", (list, tuple))
+        dedup_key_fields = list(raw_dedup) if raw_dedup is not None else None
+        field_descriptions = _pick("judge_field_descriptions", dict) or _pick(
+            "field_descriptions", dict
+        )
         return TaskMetric(
             task_config={
                 "compare_fields": task_config.compare_fields,
@@ -418,34 +498,17 @@ class SyntacticOptimizationUseCase:
             },
             float_tolerance=task_config.float_tolerance,
             student_llm=student_lm_adapter,
-            field_descriptions=task_config.field_descriptions,
+            field_descriptions=field_descriptions,
             enable_semantic_judge=request.enable_semantic_judge,
             field_constraints=field_constraints,
             field_validators=field_validators,
+            unit_pairs=unit_pairs,  # type: ignore[arg-type]
+            field_specs=field_specs,
+            dedup_key_fields=dedup_key_fields,
         )
 
-    def _create_base_agent(
-        self, request: OptimizeAgentRequest, signature_class: Any
-    ) -> BaseAgent:
-        """Create the base agent to optimize."""
-        from langchain_core.language_models.chat_models import BaseChatModel
-
-        from ae.core.config.llm_settings import LLMInstanceConfig
-        from ae.extraction.agent import UniversalExtractor
-        from ae.extraction.client import ExtractionClient
-
-        student_lm = request.student_lm
-        client: Optional[Any] = None
-        chat_model: Optional[Any] = None
-        if isinstance(student_lm, ExtractionClient):
-            client = student_lm
-        elif isinstance(student_lm, BaseChatModel):
-            chat_model = student_lm
-        elif isinstance(getattr(student_lm, "_config", None), LLMInstanceConfig):
-            client = ExtractionClient(config=student_lm._config)
-        elif isinstance(getattr(student_lm, "llm_config", None), LLMInstanceConfig):
-            client = ExtractionClient(config=student_lm.llm_config)
-
+    def _resolve_schema_config(self, request: OptimizeAgentRequest) -> Optional[Any]:
+        """Resolve SchemaConfig from request.schema_config or request.task.config."""
         schema_cfg = getattr(request, "schema_config", None)
         if schema_cfg is None:
             from ae.core.schema.config import SchemaConfig
@@ -453,6 +516,200 @@ class SyntacticOptimizationUseCase:
             task_cfg = getattr(getattr(request, "task", None), "config", None)
             if isinstance(task_cfg, SchemaConfig):
                 schema_cfg = task_cfg
+        return schema_cfg
+
+    def _resolve_execution_policies(
+        self, request: OptimizeAgentRequest
+    ) -> Tuple[Optional[Any], bool]:
+        """Resolve circuit_breaker_config and save_llm_history from request or Settings."""
+        cb_cfg = getattr(request, "circuit_breaker_config", None)
+        save_hist = getattr(request, "save_llm_history", None)
+        if cb_cfg is not None and save_hist is not None:
+            return cb_cfg, bool(save_hist)
+
+        try:
+            from ae.core.config.settings import Settings
+
+            settings = Settings.load(
+                config_path=getattr(request, "config_path", None),
+                load_env_file=False,
+            )
+            if cb_cfg is None:
+                cb_cfg = getattr(settings, "circuit_breaker", None)
+            if save_hist is None:
+                syn_cfg = getattr(settings, "syntactic_optimization", None)
+                if syn_cfg is not None and hasattr(syn_cfg, "save_llm_history"):
+                    save_hist = bool(syn_cfg.save_llm_history)
+        except Exception as exc:
+            logger.debug(f"Could not load Settings for execution policies: {exc}")
+
+        return cb_cfg, (True if save_hist is None else bool(save_hist))
+
+    def _build_extraction_client(
+        self,
+        lm: Any,
+        request: OptimizeAgentRequest,
+        *,
+        circuit_breaker_config: Optional[Any],
+        save_llm_history: bool,
+    ) -> Tuple[Optional[Any], Optional[Any]]:
+        """Resolve ExtractionClient or BaseChatModel from an LM wrapper with policy propagation."""
+        from langchain_core.language_models.chat_models import BaseChatModel
+
+        from ae.core.config.llm_settings import LLMInstanceConfig
+        from ae.extraction.client import ExtractionClient
+
+        client: Optional[Any] = None
+        chat_model: Optional[Any] = None
+        if isinstance(lm, ExtractionClient):
+            client = lm
+        elif isinstance(lm, BaseChatModel):
+            chat_model = lm
+        else:
+            llm_cfg = getattr(lm, "_config", None)
+            if not isinstance(llm_cfg, LLMInstanceConfig):
+                llm_cfg = getattr(lm, "llm_config", None)
+            if not isinstance(llm_cfg, LLMInstanceConfig):
+                inner_prov = getattr(lm, "_llm_provider", None) or getattr(lm, "provider", None)
+                llm_cfg = getattr(inner_prov, "_config", None) if inner_prov is not None else None
+            if isinstance(llm_cfg, LLMInstanceConfig):
+                client = ExtractionClient(
+                    config=llm_cfg,
+                    circuit_breaker_config=circuit_breaker_config,
+                    enable_circuit_breaker=circuit_breaker_config is not None,
+                    save_llm_history=save_llm_history,
+                    config_path=getattr(request, "config_path", None),
+                    dataset=getattr(request, "dataset", None),
+                    dataset_root=getattr(request, "dataset_root", None),
+                    pdf_dir=getattr(request, "pdf_dir", None),
+                    ingestion_dir=getattr(request, "ingestion_dir", None),
+                )
+        return client, chat_model
+
+    def _to_dspy_lm(self, lm: Any) -> Any:
+        (
+            "Convert LMProvider, ExtractionClient, BaseChatModel, or dspy.LM to a callable LM "
+            "adapter."
+        )
+        if lm is None:
+            return None
+        if isinstance(lm, dspy.LM):
+            return lm
+        if hasattr(lm, "get_dspy_adapter"):
+            return lm.get_dspy_adapter()
+
+        from langchain_core.language_models.chat_models import BaseChatModel
+
+        if isinstance(lm, BaseChatModel):
+            def _chat_proposer(
+                messages: Optional[List[Dict[str, Any]]] = None,
+                prompt: Optional[str] = None,
+                **_kw: Any,
+            ) -> List[str]:
+                from langchain_core.messages import HumanMessage, SystemMessage
+
+                lc_msgs: List[Any] = []
+                if messages:
+                    for m in messages:
+                        role = str(m.get("role", "user")).lower() if isinstance(m, dict) else "user"
+                        content = m.get("content", "") if isinstance(m, dict) else str(m)
+                        if role == "system":
+                            lc_msgs.append(SystemMessage(content=str(content)))
+                        else:
+                            lc_msgs.append(HumanMessage(content=str(content)))
+                elif prompt is not None:
+                    lc_msgs.append(HumanMessage(content=str(prompt)))
+                res = lm.invoke(lc_msgs)
+                return [str(getattr(res, "content", res) or "")]
+
+            return _chat_proposer
+
+        inner_prov = getattr(lm, "_llm_provider", None)
+        if inner_prov is not None:
+            return DSPyLMAdapter(inner_prov)
+        return DSPyLMAdapter(lm)
+
+    def _build_history_lm(
+        self,
+        lm: Any,
+        client: Optional[Any],
+        history_dir: Path,
+        timestamp: str,
+    ) -> Any:
+        """Combine LMProvider.history and ExtractionClient.history_recorder entries for export."""
+        if lm is None and client is None:
+            return None
+        lm_entries = list(getattr(lm, "history", None) or []) if lm is not None else []
+        client_entries: List[Dict[str, Any]] = []
+        recorder = getattr(client, "history_recorder", None) if client is not None else None
+        if recorder is not None:
+            if getattr(recorder, "is_streaming", False):
+                stream_path = getattr(recorder, "stream_path", None)
+                if client is not None and hasattr(client, "save_history"):
+                    try:
+                        client.save_history(history_dir, timestamp=timestamp)
+                    except Exception as exc:
+                        logger.debug(f"Failed flushing streaming client history: {exc}")
+                if stream_path is not None and Path(stream_path).exists():
+                    try:
+                        for line in Path(stream_path).read_text(encoding="utf-8").splitlines():
+                            line_s = line.strip()
+                            if line_s:
+                                client_entries.append(json.loads(line_s))
+                    except Exception as exc:
+                        logger.debug(f"Failed reading streamed history {stream_path}: {exc}")
+            elif hasattr(recorder, "get_entries"):
+                try:
+                    client_entries = list(recorder.get_entries() or [])
+                except Exception as exc:
+                    logger.debug(f"Failed reading buffered client history: {exc}")
+        if not client_entries:
+            return lm
+        return SimpleNamespace(history=lm_entries + client_entries)
+
+    def _save_run_history(
+        self,
+        *,
+        request: OptimizeAgentRequest,
+        agents_dir: Path,
+        student_client: Optional[Any],
+        teacher_client: Optional[Any],
+    ) -> Optional[Dict[str, int]]:
+        """Persist optimization LLM history once when save_llm_history is enabled."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        history_dir = (
+            request.history_dir
+            or (Path(agents_dir).parent / "logs" / "llm" / "syntactic_optimization")
+        )
+        student_hist = self._build_history_lm(
+            request.student_lm, student_client, history_dir, timestamp
+        )
+        teacher_hist = self._build_history_lm(
+            request.teacher_lm, teacher_client, history_dir, timestamp
+        )
+        counts = save_optimization_history(
+            student_lm=student_hist,
+            teacher_lm=teacher_hist,
+            output_dir=history_dir,
+            timestamp=timestamp,
+        )
+        self._history_saved_in_run = True
+        return counts
+
+    def _create_base_agent(
+        self, request: OptimizeAgentRequest, signature_class: Any
+    ) -> BaseAgent:
+        """Create the base agent to optimize."""
+        from ae.extraction.agent import UniversalExtractor
+
+        cb_cfg, save_hist = self._resolve_execution_policies(request)
+        client, chat_model = self._build_extraction_client(
+            request.student_lm,
+            request,
+            circuit_breaker_config=cb_cfg,
+            save_llm_history=save_hist,
+        )
+        schema_cfg = self._resolve_schema_config(request)
 
         return UniversalExtractor(
             signature_class=signature_class,
@@ -466,6 +723,127 @@ class SyntacticOptimizationUseCase:
             schema_config=schema_cfg,
         )
 
+    def _run_distillation(
+        self,
+        base_agent: BaseAgent,
+        trainset: List[dspy.Example],
+        valset: List[dspy.Example],
+        metric: TaskMetric,
+        request: OptimizeAgentRequest,
+    ) -> BaseAgent:
+        """Run lightweight error-driven Teacher->Student distillation."""
+        from ae.syntactic_optimization.distiller import (
+            DistillationConfig,
+            ErrorDrivenDistiller,
+        )
+
+        agents_dir = (
+            request.agents_dir
+            or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
+            or Path("data/processed/agents")
+        )
+        raw_artifacts_dir = getattr(request, "artifacts_dir", None)
+        artifacts_dir = (
+            Path(raw_artifacts_dir)
+            if raw_artifacts_dir is not None
+            else (Path(agents_dir).parent / "syntactic_optimization" / "distillation")
+        )
+
+        cb_cfg, save_hist = self._resolve_execution_policies(request)
+        schema_cfg = self._resolve_schema_config(request)
+        teacher_agent = None
+        if request.teacher_lm is not None and not request.dry_run:
+            from ae.extraction.agent import UniversalExtractor
+
+            t_client, t_chat = self._build_extraction_client(
+                request.teacher_lm,
+                request,
+                circuit_breaker_config=cb_cfg,
+                save_llm_history=save_hist,
+            )
+
+            if t_client is not None or t_chat is not None:
+                teacher_agent = UniversalExtractor(
+                    signature_class=request.signature_class,
+                    client=t_client,
+                    chat_model=t_chat,
+                    ingestion_dir=getattr(request, "ingestion_dir", None),
+                    config_path=getattr(request, "config_path", None),
+                    pdf_dir=getattr(request, "pdf_dir", None),
+                    dataset=getattr(request, "dataset", None),
+                    dataset_root=getattr(request, "dataset_root", None),
+                    schema_config=schema_cfg,
+                )
+
+        proposer_lm = (
+            self._to_dspy_lm(request.teacher_lm)
+            if request.teacher_lm is not None
+            else self._to_dspy_lm(request.student_lm)
+        )
+        raw_max_iters = getattr(request, "distill_max_iterations", None)
+        raw_min_imp = getattr(request, "distill_min_improvement", None)
+        raw_max_tool = getattr(request, "distill_max_tool_demos", None)
+        raw_max_ext = getattr(request, "distill_max_extraction_demos", None)
+        raw_max_rules = getattr(request, "distill_max_patch_rules", None)
+        raw_cache_traces = getattr(request, "distill_cache_teacher_traces", None)
+        dist_cfg = DistillationConfig(
+            max_iterations=max(1, int(4 if raw_max_iters is None else raw_max_iters)),
+            min_improvement=float(0.005 if raw_min_imp is None else raw_min_imp),
+            max_tool_demos=max(0, int(3 if raw_max_tool is None else raw_max_tool)),
+            max_extraction_demos=max(0, int(3 if raw_max_ext is None else raw_max_ext)),
+            max_patch_rules=max(1, int(6 if raw_max_rules is None else raw_max_rules)),
+            seed=request.seed,
+            cache_teacher_traces=bool(True if raw_cache_traces is None else raw_cache_traces),
+        )
+        distiller = ErrorDrivenDistiller(
+            metric=metric,
+            teacher_agent=teacher_agent,
+            proposer_lm=proposer_lm,
+            config=dist_cfg,
+            schema_config=schema_cfg,
+            artifacts_dir=artifacts_dir,
+            cancel_event=getattr(request, "cancel_event", None),
+        )
+        try:
+            optimized_agent, dist_result = distiller.distill(
+                student_agent=base_agent,
+                trainset=trainset,
+                valset=valset,
+            )
+            self._last_distill_metrics = {
+                "f1": float(dist_result.best_val_score),
+                "validation_examples": len(valset),
+            }
+            raw_iters = getattr(dist_result, "iterations", None)
+            if isinstance(raw_iters, (list, tuple)):
+                self._last_distill_iterations = len(raw_iters)
+            else:
+                raw_acc = getattr(dist_result, "accepted_iterations", None)
+                self._last_distill_iterations = (
+                    int(raw_acc)
+                    if isinstance(raw_acc, int) and not isinstance(raw_acc, bool)
+                    else None
+                )
+            logger.info(
+                f"ErrorDrivenDistiller finished: baseline_val={dist_result.baseline_val_score:.4f},"
+                " "
+                f"best_val={dist_result.best_val_score:.4f}, accepted_iters="
+                f"{dist_result.accepted_iterations}"
+            )
+            return optimized_agent
+        finally:
+            if save_hist:
+                self._save_run_history(
+                    request=request,
+                    agents_dir=Path(agents_dir),
+                    student_client=getattr(base_agent, "_client", None),
+                    teacher_client=(
+                        getattr(teacher_agent, "_client", None)
+                        if teacher_agent is not None
+                        else None
+                    ),
+                )
+
     def _run_optimization(
         self,
         base_agent: BaseAgent,
@@ -474,10 +852,37 @@ class SyntacticOptimizationUseCase:
         metric: TaskMetric,
         request: OptimizeAgentRequest,
     ) -> BaseAgent:
-        """Run the optimization process."""
+        """Run the optimization process (ErrorDrivenDistiller or legacy CheckpointingMIPROv2)."""
+        eff_optimizer = str(getattr(request, "optimizer", "mipro") or "mipro").strip().lower()
+        if eff_optimizer == "distill":
+            return self._run_distillation(
+                base_agent=base_agent,
+                trainset=trainset,
+                valset=valset,
+                metric=metric,
+                request=request,
+            )
+        _, save_hist = self._resolve_execution_policies(request)
+        schema_cfg = self._resolve_schema_config(request)
+        schema_hash = (
+            schema_cfg.get_schema_hash()
+            if schema_cfg is not None and hasattr(schema_cfg, "get_schema_hash")
+            else None
+        )
+        instruction_hash = getattr(request, "instruction_hash", None)
+        if (
+            not instruction_hash
+            and schema_cfg is not None
+            and hasattr(schema_cfg, "get_instruction_hash")
+        ):
+            try:
+                instruction_hash = schema_cfg.get_instruction_hash()
+            except Exception:
+                instruction_hash = None
+
         # Wrap LMs with DSPyLMAdapter for DSPy integration
-        student_lm_adapter = DSPyLMAdapter(request.student_lm)
-        teacher_lm_adapter = DSPyLMAdapter(request.teacher_lm) if request.teacher_lm else None
+        student_lm_adapter = self._to_dspy_lm(request.student_lm)
+        teacher_lm_adapter = self._to_dspy_lm(request.teacher_lm) if request.teacher_lm else None
 
         # Create teacher module for bootstrapping
         teacher_module = TeacherWrapper(
@@ -509,67 +914,24 @@ class SyntacticOptimizationUseCase:
             task_name=request.task.config.name,
             cancel_event=request.cancel_event,
             checkpoint_dir=Path(agents_dir),
+            schema_hash=schema_hash,
+            instruction_hash=instruction_hash,
         )
 
         try:
-            with dspy.context(
-                lm=student_lm_adapter,
-                provide_traceback=True,
-                num_threads=1,
-                async_max_workers=1,
-            ):
-                # Run optimization with explicit valset
-                optimized_agent = teleprompter.compile(
-                    base_agent,
-                    trainset=trainset,
-                    valset=valset,
-                    teacher=teacher_module,
-                    num_trials=request.num_trials,
-                    max_bootstrapped_demos=request.max_bootstrapped_demos,
-                    max_labeled_demos=request.max_labeled_demos,
-                    seed=request.seed,
-                    minibatch=request.minibatch,
-                    minibatch_size=request.minibatch_size,
-                    view_data_batch_size=request.view_data_batch_size,
-                )
-        except Exception as e:
-            logger.warning(f"Teacher LLM is unavailable (error: {e}). Switching to degraded mode...")
             try:
-                logger.info("Attempting degraded mode fallback: using student LLM as teacher...")
-                degraded_teacher_module = TeacherWrapper(
-                    signature_class=request.signature_class,
-                    teacher_lm=student_lm_adapter
-                )
-                degraded_teleprompter = CheckpointingMIPROv2(
-                    metric=metric,
-                    prompt_model=student_lm_adapter,
-                    task_model=student_lm_adapter,
-                    teacher_settings={"lm": student_lm_adapter},
-                    auto=None,
-                    num_candidates=request.num_candidates,
-                    max_bootstrapped_demos=request.max_bootstrapped_demos,
-                    max_labeled_demos=request.max_labeled_demos,
-                    seed=request.seed,
-                    init_temperature=request.init_temperature,
-                    verbose=request.verbose,
-                    metric_threshold=request.metric_threshold,
-                    num_threads=1,
-                    max_errors=request.max_errors,
-                    task_name=request.task.config.name,
-                    cancel_event=request.cancel_event,
-                    checkpoint_dir=Path(agents_dir),
-                )
                 with dspy.context(
                     lm=student_lm_adapter,
                     provide_traceback=True,
                     num_threads=1,
                     async_max_workers=1,
                 ):
-                    optimized_agent = degraded_teleprompter.compile(
+                    # Run optimization with explicit valset
+                    optimized_agent = teleprompter.compile(
                         base_agent,
                         trainset=trainset,
                         valset=valset,
-                        teacher=degraded_teacher_module,
+                        teacher=teacher_module,
                         num_trials=request.num_trials,
                         max_bootstrapped_demos=request.max_bootstrapped_demos,
                         max_labeled_demos=request.max_labeled_demos,
@@ -578,65 +940,113 @@ class SyntacticOptimizationUseCase:
                         minibatch_size=request.minibatch_size,
                         view_data_batch_size=request.view_data_batch_size,
                     )
-            except Exception as e_inner:
+            except Exception as e:
                 logger.warning(
-                    f"Degraded mode fallback with student LLM failed (error: {e_inner}). "
-                    "Switching to zero-shot training / optimization without bootstrapping..."
+                    f"Teacher LLM is unavailable (error: {e}). Switching to degraded mode..."
                 )
-                zero_shot_teleprompter = CheckpointingMIPROv2(
-                    metric=metric,
-                    prompt_model=student_lm_adapter,
-                    task_model=student_lm_adapter,
-                    teacher_settings={"lm": student_lm_adapter},
-                    auto=None,
-                    num_candidates=request.num_candidates,
-                    max_bootstrapped_demos=0,
-                    max_labeled_demos=request.max_labeled_demos,
-                    seed=request.seed,
-                    init_temperature=request.init_temperature,
-                    verbose=request.verbose,
-                    metric_threshold=request.metric_threshold,
-                    num_threads=1,
-                    max_errors=request.max_errors,
-                    task_name=request.task.config.name,
-                    cancel_event=request.cancel_event,
-                    checkpoint_dir=Path(agents_dir),
-                )
-                with dspy.context(
-                    lm=student_lm_adapter,
-                    provide_traceback=True,
-                    num_threads=1,
-                    async_max_workers=1,
-                ):
-                    optimized_agent = zero_shot_teleprompter.compile(
-                        base_agent,
-                        trainset=trainset,
-                        valset=valset,
-                        teacher=None,
-                        num_trials=request.num_trials,
+                try:
+                    logger.info(
+                        "Attempting degraded mode fallback: using student LLM as teacher..."
+                    )
+                    degraded_teacher_module = TeacherWrapper(
+                        signature_class=request.signature_class,
+                        teacher_lm=student_lm_adapter
+                    )
+                    degraded_teleprompter = CheckpointingMIPROv2(
+                        metric=metric,
+                        prompt_model=student_lm_adapter,
+                        task_model=student_lm_adapter,
+                        teacher_settings={"lm": student_lm_adapter},
+                        auto=None,
+                        num_candidates=request.num_candidates,
+                        max_bootstrapped_demos=request.max_bootstrapped_demos,
+                        max_labeled_demos=request.max_labeled_demos,
+                        seed=request.seed,
+                        init_temperature=request.init_temperature,
+                        verbose=request.verbose,
+                        metric_threshold=request.metric_threshold,
+                        num_threads=1,
+                        max_errors=request.max_errors,
+                        task_name=request.task.config.name,
+                        cancel_event=request.cancel_event,
+                        checkpoint_dir=Path(agents_dir),
+                        schema_hash=schema_hash,
+                        instruction_hash=instruction_hash,
+                    )
+                    with dspy.context(
+                        lm=student_lm_adapter,
+                        provide_traceback=True,
+                        num_threads=1,
+                        async_max_workers=1,
+                    ):
+                        optimized_agent = degraded_teleprompter.compile(
+                            base_agent,
+                            trainset=trainset,
+                            valset=valset,
+                            teacher=degraded_teacher_module,
+                            num_trials=request.num_trials,
+                            max_bootstrapped_demos=request.max_bootstrapped_demos,
+                            max_labeled_demos=request.max_labeled_demos,
+                            seed=request.seed,
+                            minibatch=request.minibatch,
+                            minibatch_size=request.minibatch_size,
+                            view_data_batch_size=request.view_data_batch_size,
+                        )
+                except Exception as e_inner:
+                    logger.warning(
+                        f"Degraded mode fallback with student LLM failed (error: {e_inner}). "
+                        "Switching to zero-shot training / optimization without bootstrapping..."
+                    )
+                    zero_shot_teleprompter = CheckpointingMIPROv2(
+                        metric=metric,
+                        prompt_model=student_lm_adapter,
+                        task_model=student_lm_adapter,
+                        teacher_settings={"lm": student_lm_adapter},
+                        auto=None,
+                        num_candidates=request.num_candidates,
                         max_bootstrapped_demos=0,
                         max_labeled_demos=request.max_labeled_demos,
                         seed=request.seed,
-                        minibatch=request.minibatch,
-                        minibatch_size=request.minibatch_size,
-                        view_data_batch_size=request.view_data_batch_size,
+                        init_temperature=request.init_temperature,
+                        verbose=request.verbose,
+                        metric_threshold=request.metric_threshold,
+                        num_threads=1,
+                        max_errors=request.max_errors,
+                        task_name=request.task.config.name,
+                        cancel_event=request.cancel_event,
+                        checkpoint_dir=Path(agents_dir),
+                        schema_hash=schema_hash,
+                        instruction_hash=instruction_hash,
                     )
-
-        # Save LLM history after optimization
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        history_dir = (
-            request.history_dir
-            or (Path(agents_dir).parent / "logs" / "llm" / "syntactic_optimization")
-        )
-        history_counts = save_optimization_history(
-            student_lm=request.student_lm,
-            teacher_lm=request.teacher_lm,
-            output_dir=history_dir,
-            timestamp=timestamp,
-        )
-        logger.info(f"LLM history saved: {history_counts}")
-
-        return optimized_agent
+                    with dspy.context(
+                        lm=student_lm_adapter,
+                        provide_traceback=True,
+                        num_threads=1,
+                        async_max_workers=1,
+                    ):
+                        optimized_agent = zero_shot_teleprompter.compile(
+                            base_agent,
+                            trainset=trainset,
+                            valset=valset,
+                            teacher=None,
+                            num_trials=request.num_trials,
+                            max_bootstrapped_demos=0,
+                            max_labeled_demos=request.max_labeled_demos,
+                            seed=request.seed,
+                            minibatch=request.minibatch,
+                            minibatch_size=request.minibatch_size,
+                            view_data_batch_size=request.view_data_batch_size,
+                        )
+            return optimized_agent
+        finally:
+            if save_hist:
+                history_counts = self._save_run_history(
+                    request=request,
+                    agents_dir=Path(agents_dir),
+                    student_client=getattr(base_agent, "_client", None),
+                    teacher_client=None,
+                )
+                logger.info(f"LLM history saved: {history_counts}")
 
     def _evaluate_agent(
         self, agent: Any, valset: List[dspy.Example], metric: TaskMetric
@@ -670,6 +1080,12 @@ class SyntacticOptimizationUseCase:
     ) -> Path:
         """Save the optimized agent."""
         logger.info("Saving optimized agent...")
+        eff_optimizer = str(getattr(request, "optimizer", "mipro") or "mipro").strip().lower()
+        default_desc = (
+            f"Distilled in up to {request.distill_max_iterations} iterations"
+            if eff_optimizer == "distill"
+            else f"Optimized with {request.num_trials} trials"
+        )
 
         return self.agent_manager.save_agent(
             agent=agent,
@@ -677,7 +1093,7 @@ class SyntacticOptimizationUseCase:
             metrics=metrics,
             config=config,
             model_version=request.model_version,
-            description=request.description or f"Optimized with {request.num_trials} trials",
+            description=request.description or default_desc,
             initial_instruction_file=request.initial_instruction_file,
             instruction_hash=request.instruction_hash,
         )
@@ -686,25 +1102,44 @@ class SyntacticOptimizationUseCase:
         self, request: OptimizeAgentRequest, train_size: int, val_size: int
     ) -> Dict[str, Any]:
         """Build configuration dictionary for logging."""
-        return {
+        eff_optimizer = str(getattr(request, "optimizer", "mipro") or "mipro").strip().lower()
+        base_cfg: Dict[str, Any] = {
             "task_name": request.task.config.name,
-            "num_trials": request.num_trials,
+            "optimizer": eff_optimizer,
             "train_size": train_size,
             "val_size": val_size,
             "train_split": request.train_split_name,
             "val_split": request.val_split_name,
             "model_version": request.model_version,
             "seed": request.seed,
-            "num_candidates": request.num_candidates,
-            "max_bootstrapped_demos": request.max_bootstrapped_demos,
-            "max_labeled_demos": request.max_labeled_demos,
-            "minibatch": request.minibatch,
-            "minibatch_size": request.minibatch_size,
-            "view_data_batch_size": request.view_data_batch_size,
-            "metric_threshold": request.metric_threshold,
-            "init_temperature": request.init_temperature,
             "verbose": request.verbose,
         }
+        if eff_optimizer == "distill":
+            base_cfg.update(
+                {
+                    "distill_max_iterations": request.distill_max_iterations,
+                    "distill_min_improvement": request.distill_min_improvement,
+                    "distill_max_tool_demos": request.distill_max_tool_demos,
+                    "distill_max_extraction_demos": request.distill_max_extraction_demos,
+                    "distill_max_patch_rules": request.distill_max_patch_rules,
+                    "distill_cache_teacher_traces": request.distill_cache_teacher_traces,
+                }
+            )
+            return base_cfg
+        base_cfg.update(
+            {
+                "num_trials": request.num_trials,
+                "num_candidates": request.num_candidates,
+                "max_bootstrapped_demos": request.max_bootstrapped_demos,
+                "max_labeled_demos": request.max_labeled_demos,
+                "minibatch": request.minibatch,
+                "minibatch_size": request.minibatch_size,
+                "view_data_batch_size": request.view_data_batch_size,
+                "metric_threshold": request.metric_threshold,
+                "init_temperature": request.init_temperature,
+            }
+        )
+        return base_cfg
 
     def _run_preflight_check(
         self,

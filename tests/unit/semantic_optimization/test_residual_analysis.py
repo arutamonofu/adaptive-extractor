@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import dspy
@@ -13,7 +14,6 @@ from ae.semantic_optimization.models import (
     CandidateAnalysis,
     FieldAnalysis,
     GapRowAnalysis,
-    NegativeColumnsOutput,
     NegativeFieldResult,
     NegativeRowsOutput,
     PositiveColumnsOutput,
@@ -169,7 +169,10 @@ def _candidate_analysis(row_id: str, cand: str, gt: str) -> CandidateAnalysis:
 
 
 def test_residual_zero_delta_fast_forward_skips_reasoning_llm(tmp_path: Path):
-    """Perfect / >=0.98 F1 extraction (including equivalent canonical SMILES) skips all reasoning LLM calls."""
+    (
+        "Perfect / >=0.98 F1 extraction (including equivalent canonical SMILES) skips all reasoning"
+        " LLM calls."
+    )
     pytest.importorskip("rdkit")
     rows = [
         {
@@ -221,7 +224,10 @@ def test_residual_zero_delta_fast_forward_skips_reasoning_llm(tmp_path: Path):
 
 
 def test_residual_alignment_fallback_on_low_f1(tmp_path: Path):
-    """Documents with F1 < 0.35 or Recall < 0.35 trigger alignment_fallback to full stratified analysis."""
+    (
+        "Documents with F1 < 0.35 or Recall < 0.35 trigger alignment_fallback to full stratified "
+        "analysis."
+    )
     rows = [
         {
             "pdf": "doc_novel",
@@ -248,7 +254,10 @@ def test_residual_alignment_fallback_on_low_f1(tmp_path: Path):
 
 
 def test_residual_cache_input_hash_resume_and_invalidation(tmp_path: Path):
-    """input_hash is persisted for skip/fallback, survives in-place md edits when manifest exists, and invalidates on schema/judge change."""
+    (
+        "input_hash is persisted for skip/fallback, survives in-place md edits when manifest "
+        "exists, and invalidates on schema/judge change."
+    )
     rows = [
         {
             "pdf": "doc_cache",
@@ -293,8 +302,11 @@ def test_residual_cache_input_hash_resume_and_invalidation(tmp_path: Path):
     assert s1.doc_reports[0].input_hash != ""
     assert fake_extractor.forward.call_count == 1
 
-    # Simulate in-place visual unpacking modifying doc_cache.md while manifest_enriched_text.md is unchanged
-    (doc_dir / "doc_cache.md").write_text("Modified in-place with unpacked visual", encoding="utf-8")
+    # Simulate in-place visual unpacking modifying doc_cache.md while manifest_enriched_text.md is
+    # unchanged
+    (doc_dir / "doc_cache.md").write_text(
+        "Modified in-place with unpacked visual", encoding="utf-8"
+    )
     ctx.resume = True
     ctx.artifacts.resume = True
     s2 = run_residual_analysis(ctx)
@@ -326,9 +338,14 @@ def test_residual_cache_input_hash_resume_and_invalidation(tmp_path: Path):
 
 
 def test_residual_targeted_fn_fp_split_and_signature_grouping(tmp_path: Path):
-    """Verify 0-discriminative pair splitting (FP+FN), signature grouping cap (<=3), and unseen GT enum safety."""
-    # 6 GT rows: rows 1-5 have wrong bacteria abbreviation ("S.a." vs "S. aureus") -> 1 mismatch signature (cap 3)
-    # row 6 ("4h") is missed by extractor, while extractor hallucinates "Penicillin" (same MIC/=/µg/mL constants!)
+    (
+        "Verify 0-discriminative pair splitting (FP+FN), signature grouping cap (<=3), and unseen "
+        "GT enum safety."
+    )
+    # 6 GT rows: rows 1-5 have wrong bacteria abbreviation ("S.a." vs "S. aureus") -> 1 mismatch
+    # signature (cap 3)
+    # row 6 ("4h") is missed by extractor, while extractor hallucinates "Penicillin" (same
+    # MIC/=/µg/mL constants!)
     rows = []
     for i in range(1, 6):
         rows.append(
@@ -336,7 +353,9 @@ def test_residual_targeted_fn_fp_split_and_signature_grouping(tmp_path: Path):
                 "pdf": "doc_mixed",
                 "compound_id": f"5{chr(96 + i)}",
                 "smiles": "c1ccccc1",
-                "target_type": "pMIC" if i == 1 else "MIC",  # pMIC outside generated_schema choices=["MIC"]!
+                "target_type": "pMIC"
+                if i == 1
+                else "MIC",  # pMIC outside generated_schema choices=["MIC"]!
                 "target_relation": "=",
                 "target_value": str(10 * i),
                 "target_units": "µg/mL",
@@ -462,7 +481,9 @@ def test_residual_targeted_fn_fp_split_and_signature_grouping(tmp_path: Path):
 
         return _invoke
 
-    with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+    with patch(
+        "ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict
+    ):
         summary = run_residual_analysis(ctx)
 
     assert summary.residual_doc_ids == ["doc_mixed"]
@@ -470,14 +491,16 @@ def test_residual_targeted_fn_fp_split_and_signature_grouping(tmp_path: Path):
     assert "rows" in summary.affected_scopes
     assert "column:bacteria" in summary.affected_scopes
 
-    # Zero-discriminative pair ("Penicillin" vs "4h") must have split into FN (row_6) + FP ("Penicillin")
+    # Zero-discriminative pair ("Penicillin" vs "4h") must have split into FN (row_6) + FP
+    # ("Penicillin")
     assert "ResidualPositiveRowAnalysis" in recorded_calls
     assert "row_6" in recorded_calls["ResidualPositiveRowAnalysis"][0]["missed_gt_rows"]
     assert "ResidualNegativeRowAnalysis" in recorded_calls
     fp_payload = json.loads(recorded_calls["ResidualNegativeRowAnalysis"][0]["false_positive_rows"])
     assert fp_payload[0]["compound_id"] == "Penicillin"
 
-    # 5 identical bacteria mismatch rows must be capped to <= 3 in ResidualColumnAnalysis with occurrence_count_in_doc=5
+    # 5 identical bacteria mismatch rows must be capped to <= 3 in ResidualColumnAnalysis with
+    # occurrence_count_in_doc=5
     assert len(recorded_calls["ResidualColumnAnalysis"]) == 1
     col_payload = json.loads(recorded_calls["ResidualColumnAnalysis"][0]["mismatched_rows_context"])
     assert len(col_payload) == 3
@@ -491,8 +514,13 @@ def test_residual_targeted_fn_fp_split_and_signature_grouping(tmp_path: Path):
     assert ctx.artifacts.get_path("negative", "columns", "doc_mixed_row_1.json").exists()
 
 
-def test_residual_classifies_and_groups_stereo_diff_and_invalidates_on_eval_schema_change(tmp_path: Path):
-    """_classify_field_mismatch preserves stereo_diff reason and eval_schema changes invalidate residual cache."""
+def test_residual_classifies_and_groups_stereo_diff_and_invalidates_on_eval_schema_change(
+    tmp_path: Path,
+):
+    (
+        "_classify_field_mismatch preserves stereo_diff reason and eval_schema changes invalidate "
+        "residual cache."
+    )
     from ae.semantic_optimization.steps.residual_analysis import (
         _classify_field_mismatch,
         _group_mismatch_pairs,
@@ -552,11 +580,14 @@ def test_residual_classifies_and_groups_stereo_diff_and_invalidates_on_eval_sche
     s1 = run_residual_analysis(ctx)
     assert fake_extractor.forward.call_count == 1
 
-    # Updating generated_schema.yaml must invalidate residual cache on resume even when base context.schema is unchanged
+    # Updating generated_schema.yaml must invalidate residual cache on resume even when base
+    # context.schema is unchanged
     sub_dir2 = tmp_path / "gen_schema_2"
     sub_dir2.mkdir(parents=True, exist_ok=True)
     updated_schema = _make_schema(sub_dir2, choices_target_type=["MIC", "IC50"])
-    Path(ctx.generated_schema_path).write_text(updated_schema.read_text(encoding="utf-8"), encoding="utf-8")
+    Path(ctx.generated_schema_path).write_text(
+        updated_schema.read_text(encoding="utf-8"), encoding="utf-8"
+    )
 
     ctx.resume = True
     ctx.artifacts.resume = True
@@ -566,14 +597,26 @@ def test_residual_classifies_and_groups_stereo_diff_and_invalidates_on_eval_sche
 
 
 def test_residual_pu_trigger_and_pot_duplicate_prioritization():
-    """_score_fp_pu_candidates detects high_confidence_unlabeled omissions while separating POT duplicate_of_tp."""
+    (
+        "_score_fp_pu_candidates detects high_confidence_unlabeled omissions while separating POT "
+        "duplicate_of_tp."
+    )
     from types import SimpleNamespace
+
     from ae.semantic_optimization.steps.residual_analysis import (
         _group_fp_rows,
         _score_fp_pu_candidates,
     )
 
-    fields = ["compound_id", "smiles", "target_type", "target_relation", "target_value", "target_units", "bacteria"]
+    fields = [
+        "compound_id",
+        "smiles",
+        "target_type",
+        "target_relation",
+        "target_value",
+        "target_units",
+        "bacteria",
+    ]
     gt_records = [
         SimpleNamespace(
             compound_id="8b",
@@ -595,7 +638,8 @@ def test_residual_pu_trigger_and_pot_duplicate_prioritization():
         ),
     ]
     fp_pairs = [
-        # 1. Distractor control (different anchor, different bacteria, violates choices if constrained)
+        # 1. Distractor control (different anchor, different bacteria, violates choices if
+        # constrained)
         {
             "status": "fp",
             "pred_index": 0,
@@ -625,7 +669,8 @@ def test_residual_pu_trigger_and_pot_duplicate_prioritization():
             ),
             "diagnostic_tag": "duplicate_of_tp",
         },
-        # 3. Genuine PU high_confidence_unlabeled omission (shared compound_id '8b' + MIC + µg/mL, new MRSA strain!)
+        # 3. Genuine PU high_confidence_unlabeled omission (shared compound_id '8b' + MIC + µg/mL,
+        # new MRSA strain!)
         {
             "status": "fp",
             "pred_index": 2,
@@ -655,7 +700,10 @@ def test_residual_pu_trigger_and_pot_duplicate_prioritization():
 
 
 def test_residual_analysis_wraps_workers_in_tier_4a_context(tmp_path: Path):
-    """Residual worker signatures execute inside context.tier_4a_context() when tier_4a_lm is configured."""
+    (
+        "Residual worker signatures execute inside context.tier_4a_context() when tier_4a_lm is "
+        "configured."
+    )
     rows = [
         {
             "pdf": "doc_t4a",
@@ -757,7 +805,10 @@ def test_residual_analysis_wraps_workers_in_tier_4a_context(tmp_path: Path):
         return _invoke
 
     with dspy.context(lm=lm_4b):
-        with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+        with patch(
+            "ae.semantic_optimization.steps.residual_analysis.dspy.Predict",
+            side_effect=fake_predict,
+        ):
             run_residual_analysis(ctx)
         assert dspy.settings.lm is lm_4b
 
@@ -771,7 +822,10 @@ def test_residual_analysis_wraps_workers_in_tier_4a_context(tmp_path: Path):
 
 
 def test_residual_fn_column_analysis_runs_when_tp_present_and_no_mismatches(tmp_path: Path):
-    """Documents with tp_rows > 0, fn_rows > 0, and mismatch_pairs == 0 run PositiveColumnAnalysis on a bounded FN sample."""
+    (
+        "Documents with tp_rows > 0, fn_rows > 0, and mismatch_pairs == 0 run "
+        "PositiveColumnAnalysis on a bounded FN sample."
+    )
     rows = [
         {
             "pdf": "doc_fn_sample",
@@ -833,7 +887,8 @@ def test_residual_fn_column_analysis_runs_when_tp_present_and_no_mismatches(tmp_
     )
     ctx.residual_fn_column_sample_size = 2
 
-    # Rows 1-2 (5a, 5a_ec) are TP; rows 3-5 (5b, 5c, 5d) are FN; 0 mismatch pairs; Recall = 2/5 = 0.40 >= 0.35
+    # Rows 1-2 (5a, 5a_ec) are TP; rows 3-5 (5b, 5c, 5d) are FN; 0 mismatch pairs; Recall = 2/5 =
+    # 0.40 >= 0.35
     fake_extractor = MagicMock()
     fake_extractor.forward.return_value = dspy.Prediction(
         extracted_data={
@@ -895,7 +950,9 @@ def test_residual_fn_column_analysis_runs_when_tp_present_and_no_mismatches(tmp_
 
         return _invoke
 
-    with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+    with patch(
+        "ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict
+    ):
         summary = run_residual_analysis(ctx)
 
     assert summary.residual_doc_ids == ["doc_fn_sample"]
@@ -906,18 +963,146 @@ def test_residual_fn_column_analysis_runs_when_tp_present_and_no_mismatches(tmp_
     assert len(pos_col_calls) == 1
     assert len(pos_col_calls[0]) == 2  # bounded by residual_fn_column_sample_size=2
     assert "rows" in summary.affected_scopes
-    for col in ("compound_id", "smiles", "target_type", "target_relation", "target_value", "target_units", "bacteria"):
+    for col in (
+        "compound_id",
+        "smiles",
+        "target_type",
+        "target_relation",
+        "target_value",
+        "target_units",
+        "bacteria",
+    ):
         assert f"column:{col}" in summary.affected_scopes
     for r_id in pos_col_calls[0]["row_id"].tolist():
         assert ctx.artifacts.get_path("positive", "columns", f"doc_fn_sample_{r_id}.json").exists()
 
-    # Resume must load from cache cleanly even though analyzed_fn_row_ids (3) > fn_col_sample_size (2)
+    # Resume must load from cache cleanly even though analyzed_fn_row_ids (3) > fn_col_sample_size
+    # (2)
     ctx.resume = True
     ctx.artifacts.resume = True
     pos_col_calls.clear()
-    with patch("ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict):
+    with patch(
+        "ae.semantic_optimization.steps.residual_analysis.dspy.Predict", side_effect=fake_predict
+    ):
         resumed = run_residual_analysis(ctx)
     assert resumed.residual_doc_ids == ["doc_fn_sample"]
     assert pos_col_calls == []
+
+
+def test_residual_cache_invalidates_on_v2_flags_judge_model_and_passes_config_path(tmp_path: Path):
+    (
+        "BUG-074 & BUG-075: doc_input_hash includes v2 ExtractionConfig flags and judge model; "
+        "config_path is passed to extractor."
+    )
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from ae.core.config.llm_settings import GeminiInstanceConfig, LLMInstanceConfig
+    from ae.core.config.optimization_settings import ExtractionConfig, SemanticOptimizationConfig
+    from ae.semantic_optimization.client import SemanticOptimizationClient
+
+    rows = [
+        {
+            "pdf": "doc_1",
+            "compound_id": "5a",
+            "smiles": "c1ccccc1",
+            "target_type": "MIC",
+            "target_relation": "=",
+            "target_value": "62.5",
+            "target_units": "µg/mL",
+            "bacteria": "E. coli",
+        }
+    ]
+    ctx = _setup_residual_context(tmp_path, rows, {"doc_1": "Compound 5a MIC 62.5"})
+    custom_cfg = tmp_path / "custom_cfg"
+    custom_cfg.mkdir()
+    ctx.config_path = custom_cfg
+
+    seen_cfg_paths: list[Any] = []
+    fake_ext = MagicMock()
+    fake_ext.forward.return_value = dspy.Prediction(
+        extracted_data={
+            "records": [
+                {
+                    "compound_id": "5a",
+                    "smiles": "c1ccccc1",
+                    "target_type": "MIC",
+                    "target_relation": "=",
+                    "target_value": "62.5",
+                    "target_units": "µg/mL",
+                    "bacteria": "E. coli",
+                }
+            ]
+        }
+    )
+
+    re_client = SemanticOptimizationClient(
+        config=SemanticOptimizationConfig(
+            model={"provider": "gemini", "model": "gemini-3.8-flash"},
+            save_llm_history=False,
+        ),
+        extraction_config=ExtractionConfig(
+            execution={"enable_source_tracking": False},
+            model={"provider": "gemini", "model": "gemini-3.8-flash"},
+        ),
+        config_path=custom_cfg,
+    )
+
+    def _spy_create(signature_class, ingestion_dir=None, config_path=None):
+        seen_cfg_paths.append(config_path)
+        return fake_ext
+
+    re_client.create_validation_extractor = _spy_create  # type: ignore[method-assign]
+    ctx.re_client = re_client
+    ctx.enable_semantic_judge = True
+
+    judge_v1 = LLMInstanceConfig(
+        provider="gemini",
+        model="gemini-3.7-flash",
+        max_retries=1,
+        temperature=0.0,
+        top_p=0.95,
+        enable_cache=False,
+        gemini=GeminiInstanceConfig(api_key=SecretStr("k"), thinking_level="low"),
+    )
+    student_cfg = judge_v1.model_copy(update={"model": "gemini-3.8-flash"})
+    settings_mock = MagicMock()
+    settings_mock.syntactic_optimization.float_tolerance = 0.05
+    settings_mock.llm = SimpleNamespace(student=student_cfg, semantic_judge=judge_v1)
+    settings_mock.semantic_judge = judge_v1
+    settings_mock.get_semantic_judge_llm_config.return_value = judge_v1
+    settings_mock.circuit_breaker = None
+
+    with patch("ae.core.config.settings.Settings.load", return_value=settings_mock), \
+         patch("ae.core.llm.provider.create_lm", return_value=MagicMock()):
+        s1 = run_residual_analysis(ctx)
+        assert fake_ext.forward.call_count == 1
+        assert seen_cfg_paths == [custom_cfg]
+
+        # Resume with unchanged settings -> cache hit
+        ctx.resume = True
+        ctx.artifacts.resume = True
+        run_residual_analysis(ctx)
+        assert fake_ext.forward.call_count == 1
+
+        # Change v2 extraction flag -> cache miss
+        re_client.extraction_config = ExtractionConfig(
+            execution={"enable_source_tracking": True},
+            model={"provider": "gemini", "model": "gemini-3.8-flash"},
+        )
+        s2 = run_residual_analysis(ctx)
+        assert fake_ext.forward.call_count == 2
+        assert s2.doc_reports[0].input_hash != s1.doc_reports[0].input_hash
+
+        # Change judge model with same thinking_level -> cache miss
+        judge_v2 = judge_v1.model_copy(update={"model": "gemini-3.8-pro"})
+        settings_mock.llm = SimpleNamespace(student=student_cfg, semantic_judge=judge_v2)
+        settings_mock.semantic_judge = judge_v2
+        settings_mock.get_semantic_judge_llm_config.return_value = judge_v2
+        s3 = run_residual_analysis(ctx)
+        assert fake_ext.forward.call_count == 3
+        assert s3.doc_reports[0].input_hash != s2.doc_reports[0].input_hash
+
 
 

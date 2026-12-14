@@ -7,11 +7,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-import dspy
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ae.core.config.llm_settings import LLMInstanceConfig
-from ae.core.config.optimization_settings import CircuitBreakerConfig, ExtractionConfig, SemanticOptimizationConfig
+from ae.core.config.optimization_settings import (
+    CircuitBreakerConfig,
+    ExtractionConfig,
+    SemanticOptimizationConfig,
+)
 from ae.core.llm.factory import create_chat_model
 from ae.core.llm.history_logger import (
     ExtractionHistoryCallbackHandler,
@@ -33,6 +36,7 @@ class SemanticOptimizationClient:
         circuit_breaker_config: Optional[CircuitBreakerConfig] = None,
         enable_circuit_breaker: bool = True,
         save_llm_history: Optional[bool] = None,
+        config_path: Optional[Union[str, Path]] = None,
     ) -> None:
         """Initialize SemanticOptimizationClient.
 
@@ -42,13 +46,15 @@ class SemanticOptimizationClient:
             circuit_breaker_config: Optional circuit breaker configuration.
             enable_circuit_breaker: Whether to wrap LLM calls with circuit breaker.
             save_llm_history: Optional override controlling LLM history logging.
+            config_path: Optional configuration directory path for downstream settings.
         """
+        self.config_path: Optional[Path] = Path(config_path) if config_path else None
+        self.re_config: Optional[SemanticOptimizationConfig] = None
         if isinstance(config, SemanticOptimizationConfig):
             self.re_config = config
             self.llm_config = config.get_llm_config()
             default_save_history = bool(config.save_llm_history)
         else:
-            self.re_config = None
             self.llm_config = config
             default_save_history = True
 
@@ -67,7 +73,13 @@ class SemanticOptimizationClient:
         self._history_recorder: Optional[LLMHistoryRecorder] = (
             LLMHistoryRecorder() if self.save_llm_history else None
         )
+        self._billing_recorder: LLMHistoryRecorder = (
+            self._history_recorder
+            if self._history_recorder is not None
+            else LLMHistoryRecorder(max_in_memory_entries=1)
+        )
         self._callback_handler: Optional[ExtractionHistoryCallbackHandler] = None
+        self._billing_callback_handler: Optional[ExtractionHistoryCallbackHandler] = None
 
     @classmethod
     def from_settings(cls, settings: Any) -> "SemanticOptimizationClient":
@@ -76,6 +88,7 @@ class SemanticOptimizationClient:
             config=settings.semantic_optimization,
             extraction_config=settings.extraction,
             circuit_breaker_config=settings.circuit_breaker,
+            config_path=getattr(settings, "config_path", None),
         )
 
     @property
@@ -107,13 +120,22 @@ class SemanticOptimizationClient:
             self._callback_handler = ExtractionHistoryCallbackHandler(self._history_recorder)
         return self._callback_handler
 
+    def _get_effective_callback_handler(self) -> ExtractionHistoryCallbackHandler:
+        """Return active callback handler for disk logging or lightweight billing tracking."""
+        if self.save_llm_history and self._history_recorder is not None:
+            if self._callback_handler is None:
+                self._callback_handler = ExtractionHistoryCallbackHandler(self._history_recorder)
+            return self._callback_handler
+        if self._billing_callback_handler is None:
+            self._billing_callback_handler = ExtractionHistoryCallbackHandler(
+                self._billing_recorder
+            )
+        return self._billing_callback_handler
+
     def _record_lm_provider_entry(self, entry: Dict[str, Any]) -> None:
-        if self._history_recorder is not None:
-            self._history_recorder.record(entry)
+        self._billing_recorder.record(entry)
 
     def _attach_lm_provider_hook(self, provider: Any) -> None:
-        if not self.save_llm_history or self._history_recorder is None:
-            return
         if hasattr(provider, "set_history_hook") and callable(provider.set_history_hook):
             provider.set_history_hook(self._record_lm_provider_entry)
             self._lm_provider_hooked = True
@@ -125,11 +147,8 @@ class SemanticOptimizationClient:
                 f"Initializing SemanticOptimization ChatModel: {self.llm_config.model} "
                 f"(provider={self.llm_config.provider})"
             )
-            handler = self.get_callback_handler()
-            if handler is not None:
-                self._chat_model = create_chat_model(self.llm_config, callbacks=[handler])
-            else:
-                self._chat_model = create_chat_model(self.llm_config)
+            handler = self._get_effective_callback_handler()
+            self._chat_model = create_chat_model(self.llm_config, callbacks=[handler])
         return self._chat_model
 
     def get_lm_provider(self) -> LMProvider:
@@ -154,17 +173,25 @@ class SemanticOptimizationClient:
             self._dspy_adapter = DSPyLMAdapter(self.get_lm_provider())
         return self._dspy_adapter
 
-    def get_validation_client(self) -> ExtractionClient:
-        """Get or initialize ExtractionClient for validation F1 evaluation in SemanticOptimizationGraph."""
+    def get_validation_client(
+        self,
+        config_path: Optional[Union[str, Path]] = None,
+    ) -> ExtractionClient:
+        (
+            "Get or initialize ExtractionClient for validation F1 evaluation in "
+            "SemanticOptimizationGraph."
+        )
+        resolved_cfg = Path(config_path) if config_path else self.config_path
         if self._validation_client is None:
             if self.extraction_config is not None:
                 self._validation_client = ExtractionClient(
                     config=self.extraction_config,
                     circuit_breaker_config=self.circuit_breaker_config,
+                    config_path=resolved_cfg,
                 )
             else:
                 from ae.core.config.settings import Settings
-                settings = Settings.load(load_env_file=True)
+                settings = Settings.load(config_path=resolved_cfg, load_env_file=True)
                 self._validation_client = ExtractionClient.from_settings(settings)
         return self._validation_client
 
@@ -177,13 +204,39 @@ class SemanticOptimizationClient:
         """Create a UniversalExtractor configured with the extraction validation client."""
         from ae.extraction.agent import UniversalExtractor
 
-        val_client = self.get_validation_client()
+        resolved_cfg = Path(config_path) if config_path else self.config_path
+        val_client = self.get_validation_client(config_path=resolved_cfg)
         return UniversalExtractor(
             signature_class,
             client=val_client,
             ingestion_dir=ingestion_dir,
-            config_path=config_path,
+            config_path=resolved_cfg,
         )
+
+    def get_cost_summary(self) -> Dict[str, float]:
+        """Aggregate USD costs across RE reasoning, LangChain chat calls, and validation client."""
+        re_cost = float(self._billing_recorder.get_cost_summary().get("cost_usd_total", 0.0) or 0.0)
+        if self._lm_provider is not None and not self._lm_provider_hooked:
+            re_cost += float(getattr(self._lm_provider, "cumulative_cost", 0.0) or 0.0)
+
+        val_cost = 0.0
+        if self._validation_client is not None:
+            val_sum_fn = getattr(self._validation_client, "get_cost_summary", None)
+            if callable(val_sum_fn):
+                val_cost = float((val_sum_fn() or {}).get("cost_usd_total", 0.0) or 0.0)
+            else:
+                val_rec = getattr(self._validation_client, "history_recorder", None)
+                if val_rec is not None:
+                    val_cost = float(val_rec.get_cost_summary().get("cost_usd_total", 0.0) or 0.0)
+                val_lm = getattr(self._validation_client, "_lm_provider", None)
+                if val_lm is not None and val_rec is None:
+                    val_cost += float(getattr(val_lm, "cumulative_cost", 0.0) or 0.0)
+
+        return {
+            "re_cost_usd": round(re_cost, 8),
+            "validation_cost_usd": round(val_cost, 8),
+            "cost_usd_total": round(re_cost + val_cost, 8),
+        }
 
     def save_history(
         self,
@@ -204,7 +257,9 @@ class SemanticOptimizationClient:
             ):
                 extra_entries = list(self._lm_provider.history)
             output_path = output_dir / f"re_{timestamp}.json"
-            total_saved += self._history_recorder.save_json(output_path, extra_entries=extra_entries)
+            total_saved += self._history_recorder.save_json(
+                output_path, extra_entries=extra_entries
+            )
 
         if self._validation_client is not None:
             try:

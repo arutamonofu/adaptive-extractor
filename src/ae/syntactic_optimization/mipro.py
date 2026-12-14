@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional
 
 from dspy.teleprompt import MIPROv2
 
+from ae.core.utils import atomic_write_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,6 +31,8 @@ class CheckpointingMIPROv2(MIPROv2):
         task_name: str = "unknown",
         cancel_event: Optional[Any] = None,
         checkpoint_dir: Optional[Path] = None,
+        schema_hash: Optional[str] = None,
+        instruction_hash: Optional[str] = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -37,19 +41,60 @@ class CheckpointingMIPROv2(MIPROv2):
         self.checkpoint_dir = (
             Path(checkpoint_dir) if checkpoint_dir else Path("data/processed/agents")
         )
+        self.schema_hash = schema_hash
+        self.instruction_hash = instruction_hash
 
-    def _save_checkpoint(self, program: Any, score: float, params: Optional[Dict[str, Any]] = None) -> None:
+    def _build_checkpoint_metadata(self, seed: Optional[int] = None) -> Dict[str, Any]:
+        """Build compatibility metadata stored alongside checkpoint state."""
+        eff_seed = seed if seed is not None else getattr(self, "seed", None)
+        return {
+            "task_name": getattr(self, "task_name", "unknown"),
+            "schema_hash": getattr(self, "schema_hash", None),
+            "instruction_hash": getattr(self, "instruction_hash", None),
+            "seed": eff_seed,
+            "num_candidates": getattr(self, "num_candidates", None),
+        }
+
+    def _is_checkpoint_compatible(
+        self, checkpoint_data: Dict[str, Any], seed: int
+    ) -> tuple[bool, str]:
+        """Verify that a saved checkpoint matches current experiment parameters."""
+        if not isinstance(checkpoint_data, dict):
+            return False, "invalid checkpoint payload"
+        ckpt_meta = checkpoint_data.get("metadata")
+        if not isinstance(ckpt_meta, dict):
+            if (
+                getattr(self, "schema_hash", None) is not None
+                or getattr(self, "instruction_hash", None) is not None
+            ):
+                return False, "checkpoint missing compatibility metadata"
+            return True, ""
+        expected = self._build_checkpoint_metadata(seed=seed)
+        for key in ("task_name", "schema_hash", "instruction_hash", "seed", "num_candidates"):
+            exp_val = expected.get(key)
+            got_val = ckpt_meta.get(key)
+            if (exp_val is not None or got_val is not None) and exp_val != got_val:
+                return False, f"{key} mismatch (checkpoint={got_val!r}, current={exp_val!r})"
+        return True, ""
+
+    def _save_checkpoint(
+        self,
+        program: Any,
+        score: float,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        seed: Optional[int] = None,
+    ) -> None:
         checkpoint_path = self.checkpoint_dir / f"{self.task_name}_checkpoint.json"
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            import json
             checkpoint_data = {
                 "score": score,
                 "program": program.dump_state(),
                 "params": params,
+                "metadata": self._build_checkpoint_metadata(seed=seed),
             }
-            with open(checkpoint_path, "w", encoding="utf-8") as f:
-                json.dump(checkpoint_data, f, indent=2, ensure_ascii=False)
+            atomic_write_json(checkpoint_path, checkpoint_data, indent=2, ensure_ascii=False)
             logger.info(f"Saved checkpoint to {checkpoint_path} with score {score:.4f}")
         except Exception as e:
             logger.error(f"Failed to save checkpoint: {e}")
@@ -82,22 +127,31 @@ class CheckpointingMIPROv2(MIPROv2):
         optuna.logging.set_verbosity(optuna.logging.WARNING)
         logger.info("==> STEP 3: FINDING OPTIMAL PROMPT PARAMETERS <==")
         logger.info(
-            "We will evaluate the program over a series of trials with different combinations of instructions and few-shot examples to find the optimal combination using Bayesian Optimization.\n"
+            "We will evaluate the program over a series of trials with different combinations of "
+            "instructions and few-shot examples to find the optimal combination using Bayesian "
+            "Optimization.\n"
         )
 
         # Compute the adjusted total trials that we will run (including full evals)
         run_additional_full_eval_at_end = 1 if num_trials % minibatch_full_eval_steps != 0 else 0
         adjusted_num_trials = int(
-            (num_trials + num_trials // minibatch_full_eval_steps + 1 + run_additional_full_eval_at_end)
+            (
+                num_trials
+                + num_trials // minibatch_full_eval_steps
+                + 1
+                + run_additional_full_eval_at_end
+            )
             if minibatch
             else num_trials
         )
         logger.info(f"== Trial {1} / {adjusted_num_trials} - Full Evaluation of Default Program ==")
 
-        default_score = eval_candidate_program(len(valset), valset, program, evaluate, self.rng).score
+        default_score = eval_candidate_program(
+            len(valset), valset, program, evaluate, self.rng
+        ).score
         logger.info(f"Default program score: {default_score}\n")
 
-        trial_logs = {}
+        trial_logs: Dict[int, Dict[str, Any]] = {}
         trial_logs[1] = {}
         trial_logs[1]["full_eval_program_path"] = save_candidate_program(program, self.log_dir, -1)
         trial_logs[1]["full_eval_score"] = default_score
@@ -108,27 +162,36 @@ class CheckpointingMIPROv2(MIPROv2):
         best_score = default_score
         best_program = program.deepcopy()
 
-        # Resume from checkpoint if it exists
+        # Resume from checkpoint if it exists and is compatible with current run
         checkpoint_path = self.checkpoint_dir / f"{self.task_name}_checkpoint.json"
         resumed_params = None
         if checkpoint_path.exists():
             try:
                 with open(checkpoint_path, "r", encoding="utf-8") as f:
                     checkpoint_data = json.load(f)
-                resumed_score = checkpoint_data.get("score")
-                if resumed_score is not None and resumed_score > best_score:
-                    best_score = resumed_score
-                    best_program = program.deepcopy()
-                    best_program.load_state(checkpoint_data.get("program"))
-                    resumed_params = checkpoint_data.get("params")
-                    logger.info(f"Resumed from checkpoint: best score is now {best_score:.4f}")
+                compatible, incompat_reason = self._is_checkpoint_compatible(
+                    checkpoint_data, seed
+                )
+                if not compatible:
+                    logger.warning(
+                        f"Ignoring incompatible checkpoint {checkpoint_path}: {incompat_reason}"
+                    )
+                else:
+                    resumed_score = checkpoint_data.get("score")
+                    if resumed_score is not None and resumed_score > best_score:
+                        candidate_resumed = program.deepcopy()
+                        candidate_resumed.load_state(checkpoint_data.get("program"))
+                        best_score = resumed_score
+                        best_program = candidate_resumed
+                        resumed_params = checkpoint_data.get("params")
+                        logger.info(f"Resumed from checkpoint: best score is now {best_score:.4f}")
             except Exception as e:
                 logger.error(f"Failed to load checkpoint: {e}")
 
         total_eval_calls = len(valset)
         score_data = [{"score": best_score, "program": best_program.deepcopy(), "full_eval": True}]
         param_score_dict = defaultdict(list)
-        fully_evaled_param_combos = {}
+        fully_evaled_param_combos: Dict[Any, Any] = {}
 
         GREEN = "\033[92m"
         ENDC = "\033[0m"
@@ -169,7 +232,9 @@ class CheckpointingMIPROv2(MIPROv2):
 
             # Evaluate the candidate program (on minibatch if minibatch=True)
             batch_size = minibatch_size if minibatch else len(valset)
-            score = eval_candidate_program(batch_size, valset, candidate_program, evaluate, self.rng).score
+            score = eval_candidate_program(
+                batch_size, valset, candidate_program, evaluate, self.rng
+            ).score
             total_eval_calls += batch_size
 
             # Update best score and program
@@ -177,11 +242,15 @@ class CheckpointingMIPROv2(MIPROv2):
                 best_score = score
                 best_program = candidate_program.deepcopy()
                 logger.info(f"{GREEN}Best full score so far!{ENDC} Score: {score}")
-                self._save_checkpoint(best_program, best_score, trial.params)
+                self._save_checkpoint(best_program, best_score, trial.params, seed=seed)
 
             # Log evaluation results
             score_data.append(
-                {"score": score, "program": candidate_program, "full_eval": batch_size >= len(valset)}
+                {
+                    "score": score,
+                    "program": candidate_program,
+                    "full_eval": batch_size >= len(valset),
+                }
             )  # score, prog, full_eval
             if minibatch:
                 self._log_minibatch_eval(
@@ -219,7 +288,8 @@ class CheckpointingMIPROv2(MIPROv2):
 
             # If minibatch, perform full evaluation at intervals (and at the very end)
             if minibatch and (
-                (trial_num % (minibatch_full_eval_steps + 1) == 0) or (trial_num == (adjusted_num_trials - 1))
+                (trial_num % (minibatch_full_eval_steps + 1) == 0)
+                or (trial_num == (adjusted_num_trials - 1))
             ):
                 old_best = best_score
                 best_score, best_program, total_eval_calls = self._perform_full_evaluation(
@@ -239,7 +309,13 @@ class CheckpointingMIPROv2(MIPROv2):
                     demo_candidates,
                 )
                 if best_score > old_best:
-                    self._save_checkpoint(best_program, best_score, trial.params)
+                    winning_params = trial.params
+                    study_trials = getattr(study, "trials", None)
+                    if isinstance(study_trials, (list, tuple)) and study_trials:
+                        last_params = getattr(study_trials[-1], "params", None)
+                        if isinstance(last_params, dict):
+                            winning_params = last_params
+                    self._save_checkpoint(best_program, best_score, winning_params, seed=seed)
 
             return score
 
@@ -248,12 +324,17 @@ class CheckpointingMIPROv2(MIPROv2):
 
         default_params = {f"{i}_predictor_instruction": 0 for i in range(len(program.predictors()))}
         if demo_candidates:
-            default_params.update({f"{i}_predictor_demos": 0 for i in range(len(program.predictors()))})
+            default_params.update(
+                {f"{i}_predictor_demos": 0 for i in range(len(program.predictors()))}
+            )
 
-        # Add default run as a baseline in optuna (TODO: figure out how to weight this by # of samples evaluated on)
+        # Add default run as a baseline in optuna (TODO: figure out how to weight this by # of
+        # samples evaluated on)
         trial = optuna.trial.create_trial(
             params=default_params,
-            distributions=self._get_param_distributions(program, instruction_candidates, demo_candidates),
+            distributions=self._get_param_distributions(
+                program, instruction_candidates, demo_candidates
+            ),
             value=default_score,
         )
         study.add_trial(trial)
@@ -263,7 +344,9 @@ class CheckpointingMIPROv2(MIPROv2):
             try:
                 resumed_trial = optuna.trial.create_trial(
                     params=resumed_params,
-                    distributions=self._get_param_distributions(program, instruction_candidates, demo_candidates),
+                    distributions=self._get_param_distributions(
+                        program, instruction_candidates, demo_candidates
+                    ),
                     value=best_score,
                 )
                 study.add_trial(resumed_trial)
@@ -274,7 +357,9 @@ class CheckpointingMIPROv2(MIPROv2):
         try:
             study.optimize(objective, n_trials=num_trials)
         except GracefulExit:
-            logger.info("Gracefully interrupted MIPROv2 optimization. Returning best program found so far.")
+            logger.info(
+                "Gracefully interrupted MIPROv2 optimization. Returning best program found so far."
+            )
 
         # Attach logs to best program
         if best_program is not None and self.track_stats:
@@ -285,9 +370,12 @@ class CheckpointingMIPROv2(MIPROv2):
             sorted_candidate_programs = sorted(score_data, key=lambda x: x["score"], reverse=True)
             # Attach all minibatch programs
             best_program.mb_candidate_programs = [
-                score_data for score_data in sorted_candidate_programs if not score_data["full_eval"]
+                score_data
+                for score_data in sorted_candidate_programs
+                if not score_data["full_eval"]
             ]
-            # Attach all programs that were evaluated on the full trainset, in descending order of score
+            # Attach all programs that were evaluated on the full trainset, in descending order of
+            # score
             best_program.candidate_programs = [
                 score_data for score_data in sorted_candidate_programs if score_data["full_eval"]
             ]

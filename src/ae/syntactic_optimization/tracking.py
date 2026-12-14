@@ -413,8 +413,8 @@ class ExperimentTracker:
             dspy_model: The DSPy model/program to log.
         """
         if hasattr(dspy_model, "save"):
-            import tempfile
             import os
+            import tempfile
             temp_path = None
             try:
                 with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from ae.core.storage import DataSplitRepository, GroundTruthRepository
 from ae.core.utils import normalize_document_key
@@ -91,18 +92,23 @@ class DataValidator:
     def _validate_single_split(
         self,
         split_name: str,
-        split_ids: Set[str],
+        split_ids: Iterable[str],
         gt_doc_ids: Set[str],
         main_split_ids: Set[str],
         all_split_ids: Set[str],
         is_main_split: bool,
         result: ValidationResult,
+        *,
+        is_required: bool = True,
+        raw_count: Optional[int] = None,
     ) -> None:
         """Validate a single split."""
-        normalized_split_ids = [self._normalize_split_id(doc_id) for doc_id in split_ids]
+        split_id_list = list(split_ids)
+        normalized_split_ids = [self._normalize_split_id(doc_id) for doc_id in split_id_list]
         split_ids_set = set(normalized_split_ids)
 
-        if len(split_ids) != len(split_ids_set):
+        observed_count = raw_count if raw_count is not None else len(split_id_list)
+        if observed_count != len(split_ids_set):
             result.add_warning(f"Split '{split_name}' contains duplicate IDs")
 
         if is_main_split:
@@ -117,31 +123,53 @@ class DataValidator:
 
         missing_in_gt = split_ids_set - gt_doc_ids
         if missing_in_gt:
-            result.add_error(
+            msg = (
                 f"Split '{split_name}' contains {len(missing_in_gt)} document(s) "
                 f"not found in ground truth: {sorted(missing_in_gt)[:5]}..."
             )
+            if is_required:
+                result.add_error(msg)
+            else:
+                result.add_warning(msg)
 
-        result.stats[f"{split_name}_size"] = len(split_ids)
+        result.stats[f"{split_name}_size"] = len(split_ids_set)
         result.stats[f"{split_name}_with_gt"] = len(split_ids_set & gt_doc_ids)
 
     def _validate_split_sizes(
         self,
         result: ValidationResult,
+        required_splits: Optional[List[str]] = None,
     ) -> None:
-        """Validate train and validation split sizes."""
-        train_size = result.stats.get("train_size", 0)
-        val_size = result.stats.get("val_size", 0)
+        """Validate required split sizes."""
+        req = required_splits or ["train", "val"]
+        train_split = req[0] if len(req) >= 1 else "train"
+        val_split = req[1] if len(req) >= 2 else "val"
 
+        train_size = result.stats.get(f"{train_split}_size", 0)
         if train_size == 0:
-            result.add_error("Training split is empty")
-        if val_size == 0:
-            result.add_error("Validation split is empty")
-        elif val_size < 3:
-            result.add_warning(
-                f"Validation split is very small ({val_size} examples). "
-                f"Recommend at least 3-5 examples for reliable evaluation."
+            result.add_error(
+                "Training split is empty"
+                if train_split == "train"
+                else f"Training split '{train_split}' is empty"
             )
+
+        if len(req) >= 2:
+            val_size = result.stats.get(f"{val_split}_size", 0)
+            if val_size == 0:
+                result.add_error(
+                    "Validation split is empty"
+                    if val_split == "val"
+                    else f"Validation split '{val_split}' is empty"
+                )
+            elif val_size < 3:
+                result.add_warning(
+                    f"Validation split is very small ({val_size} examples). "
+                    f"Recommend at least 3-5 examples for reliable evaluation."
+                )
+
+        for extra_split in req[2:]:
+            if result.stats.get(f"{extra_split}_size", 0) == 0:
+                result.add_error(f"Required split '{extra_split}' is empty")
 
     def validate_splits(
         self,
@@ -159,16 +187,26 @@ class DataValidator:
             return result
 
         try:
-            gt_doc_ids = set(gt_data.keys())
+            gt_doc_ids = {self._normalize_split_id(str(k)) for k in gt_data.keys()}
             result.stats["ground_truth_docs"] = len(gt_doc_ids)
 
             splits = self.split_repo.load_all_splits(split_path)
+            raw_split_counts: Dict[str, int] = {}
+            try:
+                raw_json = json.loads(split_path.read_text(encoding="utf-8"))
+                if isinstance(raw_json, dict):
+                    for k, v in raw_json.items():
+                        if isinstance(v, list):
+                            raw_split_counts[str(k)] = len(v)
+            except Exception:
+                pass
             result.stats["total_splits"] = len(splits)
 
             if not self._check_required_splits(splits, required_splits, split_path, result):
                 return result
 
-            main_splits = ["train", "val", "test"]
+            required_set = set(required_splits)
+            main_splits = {"train", "val", "test"} | required_set
             all_split_ids: Set[str] = set()
             main_split_ids: Set[str] = set()
 
@@ -182,6 +220,8 @@ class DataValidator:
                     all_split_ids=all_split_ids,
                     is_main_split=is_main_split,
                     result=result,
+                    is_required=split_name in required_set,
+                    raw_count=raw_split_counts.get(split_name),
                 )
 
             unused_docs = gt_doc_ids - all_split_ids
@@ -191,7 +231,7 @@ class DataValidator:
                     f"{sorted(unused_docs)[:5]}..."
                 )
 
-            self._validate_split_sizes(result)
+            self._validate_split_sizes(result, required_splits=required_splits)
             result.stats["total_docs_in_splits"] = len(all_split_ids)
             result.stats["unused_gt_docs"] = len(unused_docs)
 

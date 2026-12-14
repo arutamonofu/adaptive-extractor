@@ -22,7 +22,10 @@ from ae.core.storage.documents import DocumentRepository
 from ae.core.utils import normalize_document_key
 from ae.extraction.agent import UniversalExtractor
 from ae.ingestion.parsers.gemini.stages.render_markdown import has_unparsed_visuals
-from ae.semantic_optimization.context import RunContext
+from ae.semantic_optimization.context import (
+    RunContext,
+    build_extraction_judge_fingerprint,
+)
 from ae.semantic_optimization.hitl import _get_id_column
 from ae.semantic_optimization.models import (
     FieldAnalysis,
@@ -326,7 +329,9 @@ def _score_fp_pu_candidates(
         pop_cats = [f for f in cat_fields if pred_dict[f] is not None]
         if pop_cats:
             cat_hits = sum(
-                1 for f in pop_cats if _normalize_cell_for_match(pred_dict[f]) in gt_vals_by_field[f]
+                1
+                for f in pop_cats
+                if _normalize_cell_for_match(pred_dict[f]) in gt_vals_by_field[f]
             )
             cat_ratio = cat_hits / len(pop_cats)
         else:
@@ -393,7 +398,9 @@ def _group_fp_rows(
         pu_tag = p.get("pu_status") or p.get("diagnostic_tag") or ""
         buckets.setdefault((pu_tag, null_sig, val_sig), []).append((d, p))
 
-    def _bucket_sort_key(item: tuple[tuple[Any, ...], list[tuple[dict[str, Any], dict[str, Any]]]]) -> tuple[int, float]:
+    def _bucket_sort_key(
+        item: tuple[tuple[Any, ...], list[tuple[dict[str, Any], dict[str, Any]]]],
+    ) -> tuple[int, float]:
         (pu_tag, _, _), group = item
         if pu_tag == "high_confidence_unlabeled":
             rank = 0
@@ -520,7 +527,7 @@ def _save_merged_positive_columns(
 
     out = PositiveColumnsOutput(fields=merged)
     context.artifacts.load_or_compute(
-        path, lambda o=out: o, PositiveColumnsOutput, force_recompute=True
+        path, lambda: out, PositiveColumnsOutput, force_recompute=True
     )
 
 
@@ -568,7 +575,7 @@ def _save_merged_negative_columns(
 
     out = NegativeColumnsOutput(fields=merged)
     context.artifacts.load_or_compute(
-        path, lambda o=out: o, NegativeColumnsOutput, force_recompute=True
+        path, lambda: out, NegativeColumnsOutput, force_recompute=True
     )
 
 
@@ -584,6 +591,44 @@ def _resolve_generated_prompt_path(context: RunContext) -> Path:
 def _resolve_student_llm(context: RunContext, enable_judge: bool) -> Optional[Any]:
     if not enable_judge:
         return None
+    try:
+        from ae.core.config.llm_settings import ConfigurableModelSpec, LLMInstanceConfig
+        from ae.core.llm.provider import DSPyLMAdapter, create_lm
+
+        raw_cfg = getattr(context, "config_path", None)
+        cfg_path = raw_cfg if isinstance(raw_cfg, (str, Path)) else None
+        settings = Settings.load(config_path=cfg_path, load_env_file=False)
+        judge_cfg = None
+        if hasattr(settings, "get_semantic_judge_llm_config"):
+            cand = settings.get_semantic_judge_llm_config()
+            if isinstance(cand, LLMInstanceConfig):
+                judge_cfg = cand
+        llm_cfg = getattr(settings, "llm", None) or getattr(
+            getattr(settings, "syntactic_optimization", None), "llm", None
+        )
+        if not isinstance(judge_cfg, LLMInstanceConfig):
+            judge_cfg = getattr(llm_cfg, "semantic_judge", None)
+        student_cfg = getattr(llm_cfg, "student", None)
+        has_top_judge = isinstance(
+            getattr(settings, "semantic_judge", None),
+            (LLMInstanceConfig, ConfigurableModelSpec),
+        )
+        if isinstance(judge_cfg, LLMInstanceConfig) and (
+            has_top_judge or judge_cfg != student_cfg
+        ):
+            cb_cfg = getattr(settings, "circuit_breaker", None)
+            judge_lm = create_lm(
+                judge_cfg,
+                circuit_breaker_config=cb_cfg,
+                enable_circuit_breaker=bool(cb_cfg is not None),
+                enable_cache=bool(getattr(judge_cfg, "enable_cache", False)),
+            )
+            adapter = DSPyLMAdapter(judge_lm)
+            adapter._is_independent_semantic_judge = True
+            return adapter
+    except Exception as exc:
+        logger.debug(f"Could not resolve independent semantic_judge in residual analysis: {exc}")
+
     re_client = getattr(context, "re_client", None)
     if re_client is not None and hasattr(re_client, "get_validation_client"):
         try:
@@ -607,7 +652,9 @@ def run_residual_analysis(
 
     prompt_path = _resolve_generated_prompt_path(context)
     if not prompt_path.exists() or not prompt_path.read_text(encoding="utf-8").strip():
-        logger.info("No generated_instruction.txt found for residual mode; falling back to full analysis.")
+        logger.info(
+            "No generated_instruction.txt found for residual mode; falling back to full analysis."
+        )
         summary.fallback_doc_ids.extend(target_doc_ids)
         return summary
 
@@ -637,22 +684,29 @@ def run_residual_analysis(
     else:
         gt_row_converter = getattr(extract_task, "row_converter", None)
 
+    raw_cfg = getattr(context, "config_path", None)
+    cfg_path = raw_cfg if isinstance(raw_cfg, (str, Path)) else None
     re_client = getattr(context, "re_client", None)
     if re_client is not None and hasattr(re_client, "create_validation_extractor"):
         import inspect
 
         try:
-            if "ingestion_dir" in inspect.signature(re_client.create_validation_extractor).parameters:
-                extractor = re_client.create_validation_extractor(
-                    extract_task.signature, ingestion_dir=context.ingestion_dir
-                )
-            else:
-                extractor = re_client.create_validation_extractor(extract_task.signature)
+            sig_params = inspect.signature(re_client.create_validation_extractor).parameters
+            val_ext_kwargs: dict[str, Any] = {}
+            if "ingestion_dir" in sig_params:
+                val_ext_kwargs["ingestion_dir"] = context.ingestion_dir
+            if "config_path" in sig_params and cfg_path is not None:
+                val_ext_kwargs["config_path"] = Path(cfg_path)
+            extractor = re_client.create_validation_extractor(
+                extract_task.signature, **val_ext_kwargs
+            )
         except (TypeError, ValueError):
             extractor = re_client.create_validation_extractor(extract_task.signature)
     else:
         extractor = UniversalExtractor(
-            extract_task.signature, ingestion_dir=context.ingestion_dir
+            extract_task.signature,
+            ingestion_dir=context.ingestion_dir,
+            config_path=Path(cfg_path) if cfg_path is not None else None,
         )
 
     enable_judge = bool(getattr(context, "enable_semantic_judge", True))
@@ -673,8 +727,6 @@ def run_residual_analysis(
     descriptions = extract_task.config.judge_field_descriptions or {
         name: spec.description for name, spec in extract_task.config.fields.items()
     }
-    raw_cfg = getattr(context, "config_path", None)
-    cfg_path = raw_cfg if isinstance(raw_cfg, (str, Path)) else None
     try:
         settings = Settings.load(config_path=cfg_path, load_env_file=False)
         flt_tol = getattr(
@@ -692,7 +744,8 @@ def run_residual_analysis(
         )
     elif enable_judge:
         logger.warning(
-            "Residual evaluation: enable_semantic_judge=True, but student_llm could not be resolved; "
+            "Residual evaluation: enable_semantic_judge=True, but student_llm could not be "
+            "resolved; "
             "falling back to strict matching."
         )
     else:
@@ -734,7 +787,9 @@ def run_residual_analysis(
     max_fn_rows = int(getattr(context, "residual_max_fn_rows", 8))
     max_fp_rows = int(getattr(context, "residual_max_fp_rows", 10))
     raw_batch_size = getattr(context, "row_batch_size", 5)
-    batch_size = max(1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5)
+    batch_size = max(
+        1, raw_batch_size if isinstance(raw_batch_size, int) and raw_batch_size >= 1 else 5
+    )
     raw_col_batch_size = getattr(context, "column_batch_size", 10)
     col_batch_size = max(
         1,
@@ -753,6 +808,35 @@ def run_residual_analysis(
     res_col_pred = dspy.Predict(ResidualColumnAnalysis)
     pos_col_pred = dspy.Predict(PositiveColumnAnalysis)
 
+    def _read_independent_judge_cost(lm_adapter: Any) -> float:
+        if lm_adapter is None or not getattr(lm_adapter, "_is_independent_semantic_judge", False):
+            return 0.0
+        for obj in (getattr(lm_adapter, "provider", None), lm_adapter):
+            if obj is None:
+                continue
+            raw = getattr(obj, "cumulative_cost", None)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+        return 0.0
+
+    judge_cost_start = _read_independent_judge_cost(student_llm)
+    judge_cost_recorded = 0.0
+
+    def _flush_independent_judge_cost() -> None:
+        nonlocal judge_cost_recorded
+        cur = _read_independent_judge_cost(student_llm)
+        total_delta = max(0.0, cur - judge_cost_start)
+        incremental = max(0.0, total_delta - judge_cost_recorded)
+        if incremental > 0.0:
+            prev = getattr(context, "_residual_judge_cost_usd", 0.0)
+            base = (
+                float(prev)
+                if isinstance(prev, (int, float)) and not isinstance(prev, bool)
+                else 0.0
+            )
+            context._residual_judge_cost_usd = round(base + incremental, 8)
+            judge_cost_recorded = total_delta
+
     for doc_id in target_doc_ids:
         norm_doc_id = normalize_document_key(doc_id)
         report_path = context.artifacts.get_path(
@@ -762,7 +846,8 @@ def run_residual_analysis(
         raw_text = doc_repo.get(norm_doc_id)
         if not raw_text:
             logger.warning(
-                f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. Skipping."
+                f"Parsed text for document {norm_doc_id} not found in {context.ingestion_dir}. "
+                "Skipping."
             )
             continue
 
@@ -770,39 +855,8 @@ def run_residual_analysis(
         df_doc_with_id = prepare_prompt_table(df_doc, schema_fields)
         gt_table_csv = df_doc_with_id.to_csv(index=False)
 
-        def _safe_prim(v: Any, default: Any = None) -> Any:
-            return v if isinstance(v, (str, int, float, bool, type(None))) else default
-
         canonical_text = doc_repo.get_canonical_manifest_text(norm_doc_id) or raw_text
-        ext_model_id = ""
-        agent_thinking_level = None
-        structured_output_batch_size = 0
-        judge_thinking_level = None
-        re_client = getattr(context, "re_client", None)
-        ext_cfg = getattr(re_client, "extraction_config", None) if re_client is not None else None
-        if ext_cfg is not None:
-            ext_model_id = str(getattr(ext_cfg, "model", ""))
-            agent_thinking_level = _safe_prim(getattr(ext_cfg, "agent_thinking_level", None))
-            structured_output_batch_size = _safe_prim(
-                getattr(ext_cfg, "structured_output_batch_size", 0), 0
-            )
-            ext_model_spec = getattr(ext_cfg, "model", None)
-            judge_thinking_level = _safe_prim(
-                getattr(getattr(ext_model_spec, "gemini", None), "thinking_level", None)
-            )
-        try:
-            llm_cfg_opt = getattr(settings, "llm", None) or getattr(
-                getattr(settings, "syntactic_optimization", None), "llm", None
-            )
-            judge_cfg_opt = getattr(llm_cfg_opt, "semantic_judge", None)
-            student_cfg_opt = getattr(llm_cfg_opt, "student", None)
-            if judge_cfg_opt is not None and judge_cfg_opt != student_cfg_opt:
-                judge_thinking_level = _safe_prim(
-                    getattr(getattr(judge_cfg_opt, "gemini", None), "thinking_level", None),
-                    judge_thinking_level,
-                )
-        except Exception:
-            pass
+        fp = build_extraction_judge_fingerprint(context, settings=settings)
 
         doc_input_hash = hashlib.sha256(
             json.dumps(
@@ -814,7 +868,6 @@ def run_residual_analysis(
                         f"{context.schema or ''}\n{eval_schema_text}".encode("utf-8")
                     ).hexdigest(),
                     "enable_judge": bool(enable_judge),
-                    "ext_model": ext_model_id,
                     "fallback_thresh": float(fallback_thresh),
                     "skip_f1": float(skip_f1),
                     "min_col_f1": float(min_col_f1),
@@ -823,9 +876,7 @@ def run_residual_analysis(
                     "max_fp_rows": int(max_fp_rows),
                     "row_batch_size": int(batch_size),
                     "column_batch_size": int(col_batch_size),
-                    "agent_thinking_level": agent_thinking_level,
-                    "structured_output_batch_size": structured_output_batch_size,
-                    "judge_thinking_level": judge_thinking_level,
+                    **fp,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -849,11 +900,13 @@ def run_residual_analysis(
                         summary.residual_doc_ids.append(doc_id)
                         summary.affected_scopes.update(cached_report.affected_scopes)
                     logger.info(
-                        f"Loaded cached residual report for {norm_doc_id} (mode={cached_report.mode})"
+                        f"Loaded cached residual report for {norm_doc_id} (mode="
+                        f"{cached_report.mode})"
                     )
                     continue
                 logger.info(
-                    f"Residual report cache stale for {norm_doc_id} (input hash changed); recomputing."
+                    f"Residual report cache stale for {norm_doc_id} (input hash changed); "
+                    "recomputing."
                 )
             except Exception as exc:
                 logger.warning(f"Failed to load cached residual report {report_path}: {exc}")
@@ -877,7 +930,8 @@ def run_residual_analysis(
             pred = extractor.forward(document_text=eval_text)
         except Exception as exc:
             logger.warning(
-                f"Extractor failed on train document {norm_doc_id} ({exc}); falling back to full analysis."
+                f"Extractor failed on train document {norm_doc_id} ({exc}); falling back to full "
+                "analysis."
             )
             fallback_report = ResidualDocReport(
                 doc_id=norm_doc_id,
@@ -887,7 +941,7 @@ def run_residual_analysis(
                 input_hash=doc_input_hash,
             )
             context.artifacts.load_or_compute(
-                report_path, lambda r=fallback_report: r, ResidualDocReport, force_recompute=True
+                report_path, lambda: fallback_report, ResidualDocReport, force_recompute=True
             )
             summary.doc_reports.append(fallback_report)
             summary.fallback_doc_ids.append(doc_id)
@@ -902,6 +956,7 @@ def run_residual_analysis(
             task_name=context.task_name,
             field_equivalence_fn=_equiv_fn,
         )
+        _flush_independent_judge_cost()
         doc_f1 = float(eval_res["f1"])
         doc_prec = float(eval_res["precision"])
         doc_rec = float(eval_res["recall"])
@@ -963,7 +1018,7 @@ def run_residual_analysis(
                 input_hash=doc_input_hash,
             )
             context.artifacts.load_or_compute(
-                report_path, lambda r=fallback_report: r, ResidualDocReport, force_recompute=True
+                report_path, lambda: fallback_report, ResidualDocReport, force_recompute=True
             )
             summary.doc_reports.append(fallback_report)
             summary.fallback_doc_ids.append(doc_id)
@@ -983,7 +1038,8 @@ def run_residual_analysis(
             logger.info(
                 f"Zero-Delta Fast-Forward for {norm_doc_id}: F1={doc_f1:.3f}, "
                 f"min_col_F1={min_observed_col_f1:.3f} "
-                f"(TP={len(tp_pairs)}, FN={len(fn_pairs)}, FP={len(fp_pairs)}, Mismatch={len(mismatch_pairs)}). "
+                f"(TP={len(tp_pairs)}, FN={len(fn_pairs)}, FP={len(fp_pairs)}, Mismatch="
+                f"{len(mismatch_pairs)}). "
                 "Skipping reasoning LLM calls."
             )
             skip_report = ResidualDocReport(
@@ -1007,7 +1063,7 @@ def run_residual_analysis(
                 input_hash=doc_input_hash,
             )
             context.artifacts.load_or_compute(
-                report_path, lambda r=skip_report: r, ResidualDocReport, force_recompute=True
+                report_path, lambda: skip_report, ResidualDocReport, force_recompute=True
             )
             summary.doc_reports.append(skip_report)
             summary.zero_delta_doc_ids.append(doc_id)
@@ -1016,7 +1072,8 @@ def run_residual_analysis(
         # Targeted Residual Analysis
         logger.info(
             f"Residual Analysis for {norm_doc_id}: F1={doc_f1:.3f}, Recall={doc_rec:.3f} | "
-            f"TP={len(tp_pairs)}, FN={len(fn_pairs)}, FP={len(fp_pairs)}, Mismatch={len(mismatch_pairs)}"
+            f"TP={len(tp_pairs)}, FN={len(fn_pairs)}, FP={len(fp_pairs)}, Mismatch="
+            f"{len(mismatch_pairs)}"
         )
         if (fn_pairs or mismatch_pairs) and has_unparsed_visuals(raw_text):
             raw_text = prepare_document_visuals(
@@ -1055,11 +1112,14 @@ def run_residual_analysis(
                     if p.get("gt_index") is not None and 0 <= p["gt_index"] < len(gt_row_ids)
                 ][:2]
                 contrast_tp_df = df_doc_with_id[df_doc_with_id["row_id"].isin(tp_row_ids)].copy()
-                contrast_csv = contrast_tp_df.to_csv(index=False) if not contrast_tp_df.empty else ""
+                contrast_csv = (
+                    contrast_tp_df.to_csv(index=False) if not contrast_tp_df.empty else ""
+                )
 
                 if not sampled_fn_df.empty:
                     logger.info(
-                        f"Calling ResidualPositiveRowAnalysis for {norm_doc_id} on {len(sampled_fn_df)} FN row(s)"
+                        f"Calling ResidualPositiveRowAnalysis for {norm_doc_id} on "
+                        f"{len(sampled_fn_df)} FN row(s)"
                     )
                     pos_row_resp = res_pos_row_pred(
                         extraction_schema=context.schema,
@@ -1074,7 +1134,7 @@ def run_residual_analysis(
                     )
                     context.artifacts.load_or_compute(
                         pos_row_path,
-                        lambda out=pos_row_resp.analysis: out,
+                        lambda: pos_row_resp.analysis,
                         PositiveRowsOutput,
                         force_recompute=True,
                     )
@@ -1110,7 +1170,10 @@ def run_residual_analysis(
                             if c != "row_id"
                             and pd.notna(row_slice[c].values[0])
                             and str(row_slice[c].values[0]).strip() != ""
-                            and (not restrict_to_mismatched or c.lower().strip() in mismatched_col_names)
+                            and (
+                                not restrict_to_mismatched
+                                or c.lower().strip() in mismatched_col_names
+                            )
                         ]
                         if pop_cols:
                             non_empty_fn_indices.append(pos_i)
@@ -1175,7 +1238,8 @@ def run_residual_analysis(
                 )
                 if grouped_fps:
                     logger.info(
-                        f"Calling ResidualNegativeRowAnalysis for {norm_doc_id} on {len(grouped_fps)} grouped FP(s)"
+                        f"Calling ResidualNegativeRowAnalysis for {norm_doc_id} on "
+                        f"{len(grouped_fps)} grouped FP(s)"
                     )
                     neg_row_resp = res_neg_row_pred(
                         extraction_schema=context.schema,
@@ -1189,7 +1253,7 @@ def run_residual_analysis(
                     )
                     context.artifacts.load_or_compute(
                         neg_row_path,
-                        lambda out=neg_row_resp.analysis: out,
+                        lambda: neg_row_resp.analysis,
                         NegativeRowsOutput,
                         force_recompute=True,
                     )
@@ -1342,10 +1406,11 @@ def run_residual_analysis(
             input_hash=doc_input_hash,
         )
         context.artifacts.load_or_compute(
-            report_path, lambda r=doc_report: r, ResidualDocReport, force_recompute=True
+            report_path, lambda: doc_report, ResidualDocReport, force_recompute=True
         )
         summary.doc_reports.append(doc_report)
         summary.residual_doc_ids.append(doc_id)
         summary.affected_scopes.update(doc_scopes)
 
+    _flush_independent_judge_cost()
     return summary

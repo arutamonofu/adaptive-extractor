@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -20,7 +19,12 @@ from typing import Any, Callable, Dict, List, Optional, Set
 import pandas as pd
 
 from ae.core.storage.documents import DocumentRepository
-from ae.core.utils import normalize_document_key
+from ae.core.utils import (
+    atomic_write_json,
+    atomic_write_text,
+    get_doc_file_lock,
+    normalize_document_key,
+)
 from ae.ingestion.parsers.gemini.stages.render_markdown import extract_unparsed_visual_ids
 from ae.semantic_optimization.models import (
     ExpertRuling,
@@ -59,7 +63,9 @@ def _get_id_column(df: pd.DataFrame) -> str:
     # Fallback to the first column
     if len(df.columns) > 0:
         return df.columns[0]
-    raise ValueError(f"No valid document ID column found in DataFrame with columns: {list(df.columns)}")
+    raise ValueError(
+        f"No valid document ID column found in DataFrame with columns: {list(df.columns)}"
+    )
 
 
 class GTEditor:
@@ -72,10 +78,16 @@ class GTEditor:
 
         if not self.corrected_gt_path.exists() or not resume:
             if self.source_gt_path.exists():
-                shutil.copyfile(self.source_gt_path, self.corrected_gt_path)
-                logger.info(f"Initialized corrected GT from {self.source_gt_path} -> {self.corrected_gt_path}")
+                atomic_write_text(
+                    self.corrected_gt_path,
+                    self.source_gt_path.read_text(encoding="utf-8"),
+                )
+                logger.info(
+                    f"Initialized corrected GT from {self.source_gt_path} -> "
+                    f"{self.corrected_gt_path}"
+                )
             else:
-                self.corrected_gt_path.write_text("doi\n", encoding="utf-8")
+                atomic_write_text(self.corrected_gt_path, "doi\n")
                 logger.info(f"Created fallback empty corrected GT at {self.corrected_gt_path}")
         else:
             logger.info(f"Resuming with existing corrected GT at {self.corrected_gt_path}")
@@ -93,7 +105,7 @@ class GTEditor:
 
     def _save_df(self) -> None:
         df_to_save = self._df.drop(columns=["_re_row_id"], errors="ignore")
-        df_to_save.to_csv(self.corrected_gt_path, index=False)
+        atomic_write_text(self.corrected_gt_path, df_to_save.to_csv(index=False))
         logger.info(f"Saved updated Ground Truth table to {self.corrected_gt_path}")
 
     def _ensure_doc_row_ids(self, norm_doc: str) -> None:
@@ -155,7 +167,9 @@ class GTEditor:
                     pass
         return None
 
-    def update_cell(self, doc_id: str, row_id_or_index: str | int, field_name: str, new_value: Any) -> bool:
+    def update_cell(
+        self, doc_id: str, row_id_or_index: str | int, field_name: str, new_value: Any
+    ) -> bool:
         """Update a specific field for a given document and row."""
         id_col = _get_id_column(self._df)
         norm_doc = normalize_document_key(doc_id)
@@ -174,7 +188,8 @@ class GTEditor:
         target_idx = self._resolve_target_idx(doc_id, row_id_or_index)
         if target_idx is None:
             logger.warning(
-                f"Target row {row_id_or_index} could not be resolved for document {doc_id} (valid indices: 0..{len(doc_indices)-1})"
+                f"Target row {row_id_or_index} could not be resolved for document {doc_id} (valid "
+                f"indices: 0..{len(doc_indices)-1})"
             )
             return False
 
@@ -195,7 +210,8 @@ class GTEditor:
         target_idx = self._resolve_target_idx(doc_id, row_id_or_index)
         if target_idx is None:
             logger.warning(
-                f"Target row {row_id_or_index} could not be resolved for document {doc_id} (valid indices: 0..{len(doc_indices)-1})"
+                f"Target row {row_id_or_index} could not be resolved for document {doc_id} (valid "
+                f"indices: 0..{len(doc_indices)-1})"
             )
             return False
 
@@ -238,9 +254,15 @@ class GTEditor:
 class MarkdownEditor:
     """Manages reading, visual inspection, and in-place patching of ingested .md files."""
 
-    def __init__(self, ingestion_dir: Path, pdf_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        ingestion_dir: Path,
+        pdf_dir: Optional[Path] = None,
+        config_path: Optional[Path] = None,
+    ):
         self.ingestion_dir = Path(ingestion_dir)
         self.pdf_dir = Path(pdf_dir) if pdf_dir else None
+        self.config_path = Path(config_path) if config_path else None
         self.doc_repo = DocumentRepository(ingestion_dir=self.ingestion_dir)
 
     def get_md_path(self, doc_id: str) -> Optional[Path]:
@@ -255,31 +277,43 @@ class MarkdownEditor:
             return []
         return extract_unparsed_visual_ids(text)
 
-    def _patch_file_with_backup(self, file_path: Path, old_value: str, new_value: str, doc_id: str) -> None:
-        """Apply substring replacement or append patch block to file_path, backing up original as .md.bak."""
-        bak_path = file_path.with_suffix(".md.bak")
-        if not bak_path.exists():
-            shutil.copyfile(file_path, bak_path)
-            logger.info(f"Created backup of ingested markdown: {bak_path}")
+    def _patch_file_with_backup(
+        self, file_path: Path, old_value: str, new_value: str, doc_id: str
+    ) -> None:
+        (
+            "Apply substring replacement or append patch block to file_path,"
+            " backing up original as .md.bak."
+        )
+        with get_doc_file_lock(file_path):
+            content = file_path.read_text(encoding="utf-8")
+            bak_path = file_path.with_suffix(".md.bak")
+            if not bak_path.exists():
+                atomic_write_text(bak_path, content)
+                logger.info(f"Created backup of ingested markdown: {bak_path}")
 
-        content = file_path.read_text(encoding="utf-8")
-        header_match = re.match(r"^(<!--\s*document_id:[^>]*-->\s*\n*)", content)
-        header = header_match.group(1) if header_match else ""
-        body = content[len(header):]
+            header_match = re.match(r"^(<!--\s*document_id:[^>]*-->\s*\n*)", content)
+            header = header_match.group(1) if header_match else ""
+            body = content[len(header) :]
 
-        if old_value and len(old_value.strip()) >= 3 and old_value in body:
-            updated = header + body.replace(old_value, new_value, 1)
-        else:
-            logger.warning(
-                f"Target value '{old_value}' not found or too short in {doc_id} body ({file_path.name}). "
-                "Appending patch block instead of in-place replace."
-            )
-            updated = content.rstrip() + f"\n\n<!-- Ingestion Patch: {new_value} -->\n{new_value}\n"
+            if old_value and len(old_value.strip()) >= 3 and old_value in body:
+                updated = header + body.replace(old_value, new_value, 1)
+            else:
+                logger.warning(
+                    f"Target value '{old_value}' not found or too short in {doc_id} body ("
+                    f"{file_path.name}). "
+                    "Appending patch block instead of in-place replace."
+                )
+                updated = (
+                    content.rstrip() + f"\n\n<!-- Ingestion Patch: {new_value} -->\n{new_value}\n"
+                )
 
-        file_path.write_text(updated, encoding="utf-8")
+            atomic_write_text(file_path, updated)
 
     def patch_markdown(self, doc_id: str, old_value: str, new_value: str) -> bool:
-        """Replace old_value with new_value in doc.md (and Stage 02 manifest if present), backing up as .md.bak."""
+        (
+            "Replace old_value with new_value in doc.md (and Stage 02 manifest if present),"
+            " backing up as .md.bak."
+        )
         norm_key = normalize_document_key(doc_id)
         md_path = self.get_md_path(norm_key)
         if not md_path or not md_path.exists():
@@ -303,7 +337,8 @@ class MarkdownEditor:
             from ae.ingestion.service import VisualParsingService
             from ae.ingestion.tool import make_visual_parsing_tool
 
-            settings = Settings.load(load_env_file=True)
+            cfg_path = self.config_path if isinstance(self.config_path, (str, Path)) else None
+            settings = Settings.load(config_path=cfg_path, load_env_file=True)
             service = VisualParsingService(
                 config=settings.ingestion,
                 pdf_dir=self.pdf_dir or settings.paths.pdf_dir,
@@ -455,12 +490,18 @@ _baseline_conflict_topics_overlap = _conflict_topics_overlap
 class RulingsStore:
     """Persists human expert decisions and ignored examples."""
 
-    def __init__(self, storage_path: Path):
+    def __init__(self, storage_path: Path, load_existing: bool = True):
         self.storage_path = Path(storage_path)
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         self.rulings: Dict[str, ExpertRuling] = {}
         self.ignored_examples: Set[str] = set()  # set of f"{doc_id}:{row_id}:{field_name}"
-        self._load()
+        if load_existing:
+            self._load()
+        elif self.storage_path.exists():
+            try:
+                self.storage_path.unlink()
+            except OSError:
+                pass
 
     def _load(self) -> None:
         if self.storage_path.exists():
@@ -479,7 +520,7 @@ class RulingsStore:
             "rulings": [r.model_dump() for r in self.rulings.values()],
             "ignored_examples": sorted(list(self.ignored_examples)),
         }
-        self.storage_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(self.storage_path, data, ensure_ascii=False, indent=2)
         logger.info(f"Saved {len(self.rulings)} expert rulings to {self.storage_path}")
 
     def add_ruling(self, ruling: ExpertRuling) -> None:
@@ -493,7 +534,10 @@ class RulingsStore:
         return self.rulings.get(conflict_id)
 
     def find_matching_ruling(self, conflict: REConflict) -> Optional[ExpertRuling]:
-        """Find an existing ruling matching by exact conflict_id, semantic identity, or ignored status."""
+        (
+            "Find an existing ruling matching by exact conflict_id, semantic identity, or ignored "
+            "status."
+        )
         if conflict.conflict_id in self.rulings:
             return self.rulings[conflict.conflict_id]
 
@@ -531,9 +575,11 @@ class RulingsStore:
                 and ruling.action_type == "KEEP_BASELINE"
                 and not (_extract_topic_tokens(ruling.decision_text) - _generic_keep_tokens)
             )
-            if (
-                ruling.scope == conflict.scope
-                and ruling.action_type in ("KEEP_BASELINE", "OVERRIDE_BASELINE", "GENERALIZE", "ADD_CONDITION")
+            if ruling.scope == conflict.scope and ruling.action_type in (
+                "KEEP_BASELINE",
+                "OVERRIDE_BASELINE",
+                "GENERALIZE",
+                "ADD_CONDITION",
             ):
                 if (
                     conflict.conflict_type == "BASELINE_POLICY_CONFLICT"
@@ -567,12 +613,16 @@ class RulingsStore:
             if (
                 ruling.scope == conflict.scope
                 and ruling.conflict_type == conflict.conflict_type
-                and ((norm_doc and r_doc == norm_doc) or (not norm_doc and not r_doc and ruling.row_id == conflict.row_id and bool(ruling.row_id)))
                 and (
-                    ruling.row_id == conflict.row_id
-                    or not conflict.row_id
-                    or not ruling.row_id
+                    (norm_doc and r_doc == norm_doc)
+                    or (
+                        not norm_doc
+                        and not r_doc
+                        and ruling.row_id == conflict.row_id
+                        and bool(ruling.row_id)
+                    )
                 )
+                and (ruling.row_id == conflict.row_id or not conflict.row_id or not ruling.row_id)
                 and _conflict_topics_overlap(conflict, ruling)
             ):
                 return ruling
@@ -724,7 +774,9 @@ def classify_conflict_priority(conflict: REConflict) -> tuple[int, int, Priority
         sub_rank = 1
         default_tier = "P3"
 
-    tier: PriorityTier = conflict.priority if conflict.priority in _PRIORITY_TIER_RANK else default_tier
+    tier: PriorityTier = (
+        conflict.priority if conflict.priority in _PRIORITY_TIER_RANK else default_tier
+    )
     return (_PRIORITY_TIER_RANK[tier], sub_rank, tier)
 
 
@@ -736,9 +788,8 @@ def sort_conflicts_by_priority(conflicts: List[REConflict]) -> List[REConflict]:
         if c.conflict_id not in seen_ids:
             seen_ids.add(c.conflict_id)
             _, _, tier = classify_conflict_priority(c)
-            if c.priority is None:
-                c = c.model_copy(update={"priority": tier})
-            unique_conflicts.append(c)
+            item = c.model_copy(update={"priority": tier}) if c.priority is None else c
+            unique_conflicts.append(item)
 
     return sorted(unique_conflicts, key=classify_conflict_priority)
 
@@ -754,22 +805,37 @@ class InteractiveConflictResolver:
         interactive: bool = True,
         input_fn: Optional[Callable[[str], str]] = None,
         artifacts: Optional[Any] = None,
+        hitl_mode: Optional[str] = None,
     ):
         self.gt_editor = gt_editor
         self.rulings_store = rulings_store
         self.md_editor = md_editor
-        self.interactive = interactive
+        if hitl_mode in ("auto", "interactive"):
+            self.hitl_mode = hitl_mode
+            self.interactive = hitl_mode == "interactive"
+        else:
+            self.interactive = bool(interactive)
+            self.hitl_mode = "interactive" if self.interactive else "auto"
+        # RunContext/CLI always pass hitl_mode="auto" in non-interactive runs; legacy
+        # callers passing only interactive=False retain options[0] auto-pick behavior.
+        self._block_mutating_actions: bool = hitl_mode == "auto"
         self.input_fn = input_fn or input
         self.artifacts = artifacts
+        self.human_interventions: int = 0
 
     def patch_positive_cell_artifact(
         self, doc_id: str, row_id: str, field_name: str, new_value: Any
     ) -> bool:
-        """In-place update of ground_truth in cached positive column JSON artifact to avoid full LLM recompute."""
+        (
+            "In-place update of ground_truth in cached positive column JSON artifact to avoid full "
+            "LLM recompute."
+        )
         if self.artifacts is None:
             return False
         norm_doc = normalize_document_key(doc_id)
-        col_path = self.artifacts.get_path("positive", "columns", f"{norm_doc}_{row_id}.json", iteration=None)
+        col_path = self.artifacts.get_path(
+            "positive", "columns", f"{norm_doc}_{row_id}.json", iteration=None
+        )
         if not col_path.exists():
             return False
         try:
@@ -780,15 +846,24 @@ class InteractiveConflictResolver:
                 if f_entry.get("field_name", "").lower().strip() == field_lower:
                     f_entry["ground_truth"] = str(new_value)
                     f_entry["Suspected_Ingestion_Or_GT_Issue"] = "None"
-                    if str(f_entry.get("Transformation_description", "")).startswith("No valid transformation"):
-                        f_entry["Transformation_description"] = "Direct extraction / Ground truth value corrected"
+                    if str(f_entry.get("Transformation_description", "")).startswith(
+                        "No valid transformation"
+                    ):
+                        f_entry["Transformation_description"] = (
+                            "Direct extraction / Ground truth value corrected"
+                        )
                     updated = True
             if updated:
-                col_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                logger.info(f"Patched positive column artifact in-place: {col_path} [{field_name}] -> {new_value}")
+                atomic_write_json(col_path, data, ensure_ascii=False, indent=2)
+                logger.info(
+                    f"Patched positive column artifact in-place: {col_path} [{field_name}] -> "
+                    f"{new_value}"
+                )
 
             # Also synchronize negative column artifact to prevent contradictory candidate rules
-            neg_col_path = self.artifacts.get_path("negative", "columns", f"{norm_doc}_{row_id}.json", iteration=None)
+            neg_col_path = self.artifacts.get_path(
+                "negative", "columns", f"{norm_doc}_{row_id}.json", iteration=None
+            )
             if neg_col_path.exists():
                 try:
                     neg_data = json.loads(neg_col_path.read_text(encoding="utf-8"))
@@ -796,16 +871,21 @@ class InteractiveConflictResolver:
                     for f_res in neg_data.get("fields", []):
                         if f_res.get("field_name", "").lower().strip() == field_lower:
                             f_res["candidates"] = [
-                                c for c in f_res.get("candidates", [])
-                                if str(c.get("candidate_value", "")).strip() != str(new_value).strip()
+                                c
+                                for c in f_res.get("candidates", [])
+                                if str(c.get("candidate_value", "")).strip()
+                                != str(new_value).strip()
                             ]
                             for c in f_res["candidates"]:
                                 c["ground_truth"] = str(new_value)
                             neg_updated = True
                     if neg_updated:
-                        neg_col_path.write_text(json.dumps(neg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                        atomic_write_json(neg_col_path, neg_data, ensure_ascii=False, indent=2)
                 except Exception as neg_err:
-                    logger.debug(f"Failed to patch negative column artifact in-place {neg_col_path}: {neg_err}")
+                    logger.debug(
+                        f"Failed to patch negative column artifact in-place {neg_col_path}: "
+                        f"{neg_err}"
+                    )
 
             return updated
         except Exception as e:
@@ -824,13 +904,16 @@ class InteractiveConflictResolver:
                 data = json.loads(row_path.read_text(encoding="utf-8"))
                 rows = [r for r in data.get("rows", []) if r.get("row_id") != row_id]
                 data["rows"] = rows
-                row_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                atomic_write_json(row_path, data, ensure_ascii=False, indent=2)
             except Exception as e:
                 logger.warning(f"Failed to update positive row artifact {row_path}: {e}")
         return True
 
     def resolve_batch(self, conflicts: List[REConflict]) -> BatchResolutionResult:
-        """Resolve a unified batch of conflicts across rows and all columns in P0-P3 priority order."""
+        (
+            "Resolve a unified batch of conflicts across rows and all columns in P0-P3 priority "
+            "order."
+        )
         result = BatchResolutionResult()
         if not conflicts:
             return result
@@ -881,13 +964,37 @@ class InteractiveConflictResolver:
         if self.md_editor:
             unparsed_visuals = self.md_editor.get_unparsed_visuals_summary(conflict.document_id)
 
-        if not self.interactive:
-            default_action = conflict.options[0].action_type if conflict.options else "GENERALIZE"
-            raw_default_text = (
-                conflict.options[0].proposed_rule_or_value
-                if conflict.options
-                else conflict.explanation
-            )
+        if not self.interactive or self.hitl_mode == "auto":
+            if getattr(self, "_block_mutating_actions", False):
+                # In auto mode (0 HITL), skip GT/.md mutating actions
+                mutating_actions = {
+                    "PATCH_GT_CELL",
+                    "PATCH_GT_DROP_ROW",
+                    "PATCH_GT_ADD_ROW",
+                    "PATCH_INGESTED_MD",
+                    "UNPACK_VISUAL_IN_MD",
+                }
+                safe_options = [
+                    opt
+                    for opt in (conflict.options or [])
+                    if opt.action_type not in mutating_actions
+                ]
+                chosen_opt = safe_options[0] if safe_options else None
+                default_action = chosen_opt.action_type if chosen_opt else "IGNORE_CASE"
+                raw_default_text = (
+                    chosen_opt.proposed_rule_or_value
+                    if chosen_opt
+                    else conflict.explanation
+                )
+            else:
+                default_action = (
+                    conflict.options[0].action_type if conflict.options else "GENERALIZE"
+                )
+                raw_default_text = (
+                    conflict.options[0].proposed_rule_or_value
+                    if conflict.options
+                    else conflict.explanation
+                )
             field_name = (
                 conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
             )
@@ -915,7 +1022,11 @@ class InteractiveConflictResolver:
                 )
             else:
                 default_text = raw_default_text
-            if default_action in ("IGNORE_INGESTION_DEFECT", "IGNORE_CASE") and conflict.document_id and conflict.row_id:
+            if (
+                default_action in ("IGNORE_INGESTION_DEFECT", "IGNORE_CASE")
+                and conflict.document_id
+                and conflict.row_id
+            ):
                 self.rulings_store.mark_ignored(conflict.document_id, conflict.row_id, field_name)
             ruling = ExpertRuling(
                 conflict_id=conflict.conflict_id,
@@ -935,24 +1046,31 @@ class InteractiveConflictResolver:
         diag_suffix = f" [{conflict.diagnostic_tag}]" if conflict.diagnostic_tag else ""
         print("\n" + "=" * 70)
         print(f"⚠️  CONFLICT DETECTED [{tier_label}] [{conflict.conflict_type}]{diag_suffix}")
-        print(f"Scope: {conflict.scope} | Document: {conflict.document_id} | Row: {conflict.row_id}")
+        print(
+            f"Scope: {conflict.scope} | Document: {conflict.document_id} | Row: {conflict.row_id}"
+        )
         print("-" * 70)
         print(f"Explanation: {conflict.explanation}")
         if conflict.raw_text_quote:
-            print(f"Ingested Text Quote (.md): \"{conflict.raw_text_quote}\"")
+            print(f'Ingested Text Quote (.md): "{conflict.raw_text_quote}"')
         if conflict.gt_value:
-            print(f"Ground Truth Value (GT):  \"{conflict.gt_value}\"")
+            print(f'Ground Truth Value (GT):  "{conflict.gt_value}"')
         if conflict.conflicting_value_or_rule:
             print(f"Target of Conflict:        {conflict.conflicting_value_or_rule}")
         if unparsed_visuals:
-            print(f"💡 Notice: Found unparsed visuals in {conflict.document_id}.md: {unparsed_visuals}")
+            print(
+                f"💡 Notice: Found unparsed visuals in {conflict.document_id}.md: "
+                f"{unparsed_visuals}"
+            )
         print("-" * 70)
         print("Choose an action:")
 
         options: list[ResolutionOption] = list(conflict.options)
 
         # 1. Option to patch GT cell (if error in GT)
-        if not any(opt.action_type == "PATCH_GT_CELL" for opt in options) and conflict.scope.startswith("column:"):
+        if not any(
+            opt.action_type == "PATCH_GT_CELL" for opt in options
+        ) and conflict.scope.startswith("column:"):
             options.append(
                 ResolutionOption(
                     action_type="PATCH_GT_CELL",
@@ -966,18 +1084,28 @@ class InteractiveConflictResolver:
             options.append(
                 ResolutionOption(
                     action_type="PATCH_INGESTED_MD",
-                    label=f"Patch Ingested Markdown (GT is correct, fix OCR/VLM error in {conflict.document_id}.md)",
+                    label=(
+                        "Patch Ingested Markdown (GT is correct, fix OCR/VLM error in "
+                        f"{conflict.document_id}.md)"
+                    ),
                     proposed_rule_or_value=conflict.gt_value or "",
                 )
             )
 
         # 3. Option to unpack visual in .md (if visual stubs exist)
-        if unparsed_visuals and not any(opt.action_type == "UNPACK_VISUAL_IN_MD" for opt in options):
+        if unparsed_visuals and not any(
+            opt.action_type == "UNPACK_VISUAL_IN_MD" for opt in options
+        ):
             options.append(
                 ResolutionOption(
                     action_type="UNPACK_VISUAL_IN_MD",
-                    label=f"Unpack Visual in {conflict.document_id}.md (data is in unparsed visual manifest)",
-                    proposed_rule_or_value=unparsed_visuals[0] if len(unparsed_visuals) == 1 else "",
+                    label=(
+                        f"Unpack Visual in {conflict.document_id}.md (data is in unparsed visual "
+                        "manifest)"
+                    ),
+                    proposed_rule_or_value=unparsed_visuals[0]
+                    if len(unparsed_visuals) == 1
+                    else "",
                 )
             )
 
@@ -986,13 +1114,18 @@ class InteractiveConflictResolver:
             options.append(
                 ResolutionOption(
                     action_type="IGNORE_INGESTION_DEFECT",
-                    label="Ignore Ingestion Defect (GT is correct, but .md is corrupted; skip from rule synthesis)",
+                    label=(
+                        "Ignore Ingestion Defect (GT is correct, but .md is corrupted; skip from "
+                        "rule synthesis)"
+                    ),
                     proposed_rule_or_value="Skip corrupted ingestion example",
                 )
             )
 
         # 5. Drop GT row (only valid for concrete existing rows)
-        if not any(opt.action_type == "PATCH_GT_DROP_ROW" for opt in options) and conflict.row_id.startswith("row_"):
+        if not any(
+            opt.action_type == "PATCH_GT_DROP_ROW" for opt in options
+        ) and conflict.row_id.startswith("row_"):
             options.append(
                 ResolutionOption(
                     action_type="PATCH_GT_DROP_ROW",
@@ -1002,7 +1135,9 @@ class InteractiveConflictResolver:
             )
 
         # 6. Add Missing GT Row (if GT omission suspected)
-        if conflict.conflict_type == "SUSPECTED_GT_OMISSION" and not any(opt.action_type == "PATCH_GT_ADD_ROW" for opt in options):
+        if conflict.conflict_type == "SUSPECTED_GT_OMISSION" and not any(
+            opt.action_type == "PATCH_GT_ADD_ROW" for opt in options
+        ):
             options.append(
                 ResolutionOption(
                     action_type="PATCH_GT_ADD_ROW",
@@ -1013,7 +1148,9 @@ class InteractiveConflictResolver:
 
         # 6. Baseline Policy Conflict options (Override vs Keep Baseline)
         if conflict.conflict_type == "BASELINE_POLICY_CONFLICT":
-            explanation_rule = conflict.explanation if _is_descriptive_rule_text(conflict.explanation) else ""
+            explanation_rule = (
+                conflict.explanation if _is_descriptive_rule_text(conflict.explanation) else ""
+            )
             if not any(opt.action_type == "OVERRIDE_BASELINE" for opt in options):
                 override_rule = (
                     conflict.gt_value
@@ -1023,7 +1160,10 @@ class InteractiveConflictResolver:
                 options.append(
                     ResolutionOption(
                         action_type="OVERRIDE_BASELINE",
-                        label="Override Baseline Prompt (trust Ground Truth markup over baseline draft)",
+                        label=(
+                            "Override Baseline Prompt (trust Ground Truth markup over baseline "
+                            "draft)"
+                        ),
                         proposed_rule_or_value=override_rule,
                     )
                 )
@@ -1042,7 +1182,10 @@ class InteractiveConflictResolver:
                 options.append(
                     ResolutionOption(
                         action_type="KEEP_BASELINE",
-                        label="Keep Baseline Prompt Rule (trust baseline draft; treat GT deviation as exception)",
+                        label=(
+                            "Keep Baseline Prompt Rule (trust baseline draft;"
+                            " treat GT deviation as exception)"
+                        ),
                         proposed_rule_or_value=keep_rule,
                     )
                 )
@@ -1107,14 +1250,16 @@ class InteractiveConflictResolver:
                     new_value=val_to_set,
                 )
                 decision_text = f"Corrected GT [{field_name}] to '{val_to_set}'"
-                # Patch artifact in-place if available; only require full doc recompute if in-place patch unavailable
+                # Patch artifact in-place if available; only require full doc recompute if in-place
+                # patch unavailable
                 patched_in_place = self.patch_positive_cell_artifact(
                     conflict.document_id, conflict.row_id, field_name, val_to_set
                 )
                 needs_recompute_positive = not patched_in_place
             else:
                 logger.warning(
-                    f"Skipped PATCH_GT_CELL for {conflict.document_id}:{conflict.row_id}:{field_name}: empty value."
+                    f"Skipped PATCH_GT_CELL for {conflict.document_id}:{conflict.row_id}:"
+                    f"{field_name}: empty value."
                 )
                 decision_text = f"Skipped empty GT patch for [{field_name}]"
                 needs_recompute_positive = False
@@ -1126,7 +1271,8 @@ class InteractiveConflictResolver:
 
             old_val = ""
             if conflict.conflicting_value_or_rule and (
-                not conflict.raw_text_quote or conflict.conflicting_value_or_rule in conflict.raw_text_quote
+                not conflict.raw_text_quote
+                or conflict.conflicting_value_or_rule in conflict.raw_text_quote
             ):
                 old_val = conflict.conflicting_value_or_rule
             elif conflict.raw_text_quote:
@@ -1154,8 +1300,12 @@ class InteractiveConflictResolver:
         elif selected_opt.action_type == "UNPACK_VISUAL_IN_MD":
             vis_input = selected_opt.proposed_rule_or_value
             if not vis_input:
-                avail_str = f" (available: {', '.join(unparsed_visuals)})" if unparsed_visuals else ""
-                vis_input = self.input_fn(f"Enter visual ID(s) to unpack (e.g. Table_1){avail_str}: ").strip()
+                avail_str = (
+                    f" (available: {', '.join(unparsed_visuals)})" if unparsed_visuals else ""
+                )
+                vis_input = self.input_fn(
+                    f"Enter visual ID(s) to unpack (e.g. Table_1){avail_str}: "
+                ).strip()
             vis_ids = [v.strip() for v in vis_input.split(",") if v.strip()]
             if not vis_ids and unparsed_visuals:
                 vis_ids = [unparsed_visuals[0]]
@@ -1169,16 +1319,24 @@ class InteractiveConflictResolver:
                 conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else ""
             )
             self.rulings_store.mark_ignored(conflict.document_id, conflict.row_id, field_name)
-            decision_text = f"Ignored ingestion/GT case {conflict.document_id}:{conflict.row_id}:{field_name}"
+            decision_text = (
+                f"Ignored ingestion/GT case {conflict.document_id}:{conflict.row_id}:{field_name}"
+            )
 
         elif selected_opt.action_type == "PATCH_GT_DROP_ROW":
             self.gt_editor.drop_row(doc_id=conflict.document_id, row_id_or_index=conflict.row_id)
             decision_text = f"Dropped row {conflict.row_id} for doc {conflict.document_id}"
             id_col = _get_id_column(self.gt_editor.df)
             norm_doc = normalize_document_key(conflict.document_id)
-            doc_rows_left = len(self.gt_editor.df[self.gt_editor.df[id_col].astype(str).apply(normalize_document_key) == norm_doc])
+            doc_rows_left = len(
+                self.gt_editor.df[
+                    self.gt_editor.df[id_col].astype(str).apply(normalize_document_key) == norm_doc
+                ]
+            )
             if doc_rows_left == 0:
-                patched_in_place = self.patch_drop_row_artifact(conflict.document_id, conflict.row_id)
+                patched_in_place = self.patch_drop_row_artifact(
+                    conflict.document_id, conflict.row_id
+                )
                 needs_recompute_positive = not patched_in_place
             else:
                 needs_recompute_positive = True
@@ -1191,7 +1349,7 @@ class InteractiveConflictResolver:
                 except Exception:
                     pass
             if not row_data and self.interactive:
-                entered = self.input_fn("Enter row data as JSON (e.g. {\"field\": \"val\"}): ").strip()
+                entered = self.input_fn('Enter row data as JSON (e.g. {"field": "val"}): ').strip()
                 if entered:
                     try:
                         row_data = json.loads(entered)
@@ -1199,7 +1357,9 @@ class InteractiveConflictResolver:
                         print(f"Warning: could not parse row JSON '{entered}': {e}")
             if row_data:
                 self.gt_editor.add_row(doc_id=conflict.document_id, row_dict=row_data)
-                decision_text = f"Added valid row from gap for doc {conflict.document_id}: {row_data}"
+                decision_text = (
+                    f"Added valid row from gap for doc {conflict.document_id}: {row_data}"
+                )
             else:
                 decision_text = f"Added valid row from gap for doc {conflict.document_id}"
             needs_recompute_positive = True
@@ -1234,12 +1394,15 @@ class InteractiveConflictResolver:
                 else ""
             )
             decision_text = (
-                f"Keep authoritative baseline prompt rule (ignore conflicting GT deviation): {rule_detail}"
+                "Keep authoritative baseline prompt rule (ignore conflicting GT deviation): "
+                f"{rule_detail}"
                 if rule_detail
                 else "Keep authoritative baseline prompt rule (ignore conflicting GT deviation)"
             )
 
-        elif selected_opt.action_type == "ADD_CONDITION" and not selected_opt.proposed_rule_or_value:
+        elif (
+            selected_opt.action_type == "ADD_CONDITION" and not selected_opt.proposed_rule_or_value
+        ):
             custom_rule = self.input_fn("Enter custom rule instruction text: ").strip()
             decision_text = custom_rule or "Custom conditional rule applied"
 
@@ -1254,6 +1417,7 @@ class InteractiveConflictResolver:
             field_name=conflict.scope.split("column:", 1)[1] if "column:" in conflict.scope else "",
         )
         self.rulings_store.add_ruling(ruling)
+        self.human_interventions += 1
         print("✓ Decision saved.")
         print("=" * 70 + "\n")
         return ruling, needs_recompute_positive

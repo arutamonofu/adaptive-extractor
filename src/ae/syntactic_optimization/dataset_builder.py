@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import logging
 import random
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import dspy
-import pandas as pd
 
 from ae.core.exceptions import DataValidationError, UseCaseExecutionError
 from ae.core.storage import (
@@ -19,51 +17,6 @@ from ae.core.storage import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def get_global_snapshot(df: pd.DataFrame, top_k: int = 10, tail_n: int = 5) -> Dict[str, Any]:
-    """
-    Generate a representative snapshot of the ground truth dataset to provide
-    a 'Baseline Reality' context to the LLM and prevent false generalizations.
-    
-    Args:
-        df: Ground Truth DataFrame.
-        top_k: Number of most frequent categorical values to include.
-        tail_n: Number of random rare categorical values to include.
-        
-    Returns:
-        A dictionary profiling each column.
-    """
-    snapshot = {}
-    for col in df.columns:
-        series = df[col].dropna()
-        if series.empty:
-            continue
-            
-        if pd.api.types.is_numeric_dtype(series):
-            snapshot[col] = {
-                "type": "numeric",
-                "min": float(series.min()),
-                "max": float(series.max()),
-                "median": float(series.median())
-            }
-        else:
-            # Treat as categorical/string
-            series_str = series.astype(str)
-            counts = series_str.value_counts()
-            top = counts.head(top_k).index.tolist()
-            
-            remaining = list(set(series_str.unique()) - set(top))
-            # Sort remaining for reproducibility before sampling
-            remaining.sort()
-            tail = random.sample(remaining, min(tail_n, len(remaining))) if remaining else []
-            
-            snapshot[col] = {
-                "type": "categorical",
-                "values": top + tail
-            }
-            
-    return snapshot
 
 
 class DatasetBuilder:
@@ -93,9 +46,11 @@ class DatasetBuilder:
     ) -> List[dspy.Example]:
         """Build dataset from a data split."""
         try:
-            allowed_ids = list(self.split_repo.load_split(
-                split_path, split_name, normalize_keys=True
-            ))
+            allowed_ids = sorted(
+                self.split_repo.load_split(
+                    split_path, split_name, normalize_keys=True
+                )
+            )
 
             return self.build_from_ids(
                 task=task,
@@ -133,6 +88,7 @@ class DatasetBuilder:
                 return []
 
             if limit is not None and len(candidates) > limit:
+                candidates = sorted(candidates)
                 rng = random.Random(seed)
                 rng.shuffle(candidates)
                 candidates = candidates[:limit]
@@ -188,7 +144,9 @@ class DatasetBuilder:
                     logger.debug(f"Skipping empty document: {doc_id}")
                     continue
 
-                if isinstance(doc_text, str) and not doc_text.startswith(f"<!-- document_id: {doc_id} -->"):
+                if isinstance(doc_text, str) and not doc_text.startswith(
+                    f"<!-- document_id: {doc_id} -->"
+                ):
                     doc_text = f"<!-- document_id: {doc_id} -->\n\n" + doc_text
 
                 example = dspy.Example(
@@ -261,7 +219,10 @@ class DatasetBuilder:
 
         total_text_length = sum(len(ex.document_text) for ex in dataset)
         total_records = sum(
-            len(getattr(ex.extracted_data, "records", getattr(ex.extracted_data, "experiments", []))) for ex in dataset
+            len(
+                getattr(ex.extracted_data, "records", getattr(ex.extracted_data, "experiments", []))
+            )
+            for ex in dataset
         )
 
         return {

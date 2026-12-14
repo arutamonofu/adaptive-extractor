@@ -71,13 +71,20 @@ class TestSyntacticOptimizationUseCase:
         }
 
     def test_use_case_executes_with_mocked_optimization(
-        self, tmp_path: Path, optimization_test_setup, nanozyme_test_instruction_path: Path, tmp_nanozymes_task_yaml: Path
+        self,
+        tmp_path: Path,
+        optimization_test_setup,
+        nanozyme_test_instruction_path: Path,
+        tmp_nanozymes_task_yaml: Path,
     ):
         """Test SyntacticOptimizationUseCase executes successfully with mocked optimization."""
-        from ae.core.storage import AgentRepository, GroundTruthRepository
         from ae.core.schema import load_schema_complete
+        from ae.core.storage import AgentRepository, GroundTruthRepository
         from ae.extraction.manager import AgentManager
-        from ae.syntactic_optimization.use_case import OptimizeAgentRequest, SyntacticOptimizationUseCase
+        from ae.syntactic_optimization.use_case import (
+            OptimizeAgentRequest,
+            SyntacticOptimizationUseCase,
+        )
 
         # Load task config directly using load_schema_complete
         registered_task = load_schema_complete(
@@ -175,15 +182,22 @@ class TestSyntacticOptimizationUseCase:
             assert "f1" in response.final_metrics
 
     def test_use_case_handles_empty_validation_set(
-        self, tmp_path: Path, optimization_test_setup, nanozyme_test_instruction_path: Path, tmp_nanozymes_task_yaml: Path
+        self,
+        tmp_path: Path,
+        optimization_test_setup,
+        nanozyme_test_instruction_path: Path,
+        tmp_nanozymes_task_yaml: Path,
     ):
         """Test SyntacticOptimizationUseCase handles empty validation set gracefully."""
-        from ae.core.storage import AgentRepository, DocumentRepository, GroundTruthRepository
         from ae.core.schema import load_schema_complete
+        from ae.core.storage import AgentRepository, DocumentRepository, GroundTruthRepository
         from ae.extraction.manager import AgentManager
-        from ae.syntactic_optimization.dataset_builder import DatasetBuilder
         from ae.syntactic_optimization.data_validator import DataValidator
-        from ae.syntactic_optimization.use_case import OptimizeAgentRequest, SyntacticOptimizationUseCase
+        from ae.syntactic_optimization.dataset_builder import DatasetBuilder
+        from ae.syntactic_optimization.use_case import (
+            OptimizeAgentRequest,
+            SyntacticOptimizationUseCase,
+        )
 
         # Load task config directly using load_schema_complete
         task = load_schema_complete(
@@ -254,7 +268,10 @@ class TestSyntacticOptimizationUseCase:
         # Verify response indicates failure
         assert response.success is False
         assert response.error_message is not None
-        assert "Validation set is empty" in response.error_message or "empty" in response.error_message.lower()
+        assert (
+            "Validation set is empty" in response.error_message
+            or "empty" in response.error_message.lower()
+        )
 
 
 @pytest.mark.integration

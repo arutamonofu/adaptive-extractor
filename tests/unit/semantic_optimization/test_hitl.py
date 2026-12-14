@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -56,7 +57,9 @@ def test_gt_editor_lifecycle(gt_test_files):
     assert corrected_gt.exists()
     assert len(editor.df) == 3
 
-    success = editor.update_cell(doc_id="paper_1", row_id_or_index="row_1", field_name="formula", new_value="Fe2O3")
+    success = editor.update_cell(
+        doc_id="paper_1", row_id_or_index="row_1", field_name="formula", new_value="Fe2O3"
+    )
     assert success is True
     df_disk = pd.read_csv(corrected_gt)
     assert df_disk.loc[0, "formula"] == "Fe2O3"
@@ -98,7 +101,9 @@ def test_markdown_editor_patch_and_backup(ingestion_test_env):
     assert "Fe2O3" in paper1_file.read_text(encoding="utf-8")
 
 
-def test_conflict_resolver_interactive_patch_ingested_md(gt_test_files, ingestion_test_env, tmp_path: Path):
+def test_conflict_resolver_interactive_patch_ingested_md(
+    gt_test_files, ingestion_test_env, tmp_path: Path
+):
     source_gt, corrected_gt = gt_test_files
     editor = GTEditor(source_gt_path=source_gt, corrected_gt_path=corrected_gt)
     md_editor = MarkdownEditor(ingestion_dir=ingestion_test_env)
@@ -119,7 +124,6 @@ def test_conflict_resolver_interactive_patch_ingested_md(gt_test_files, ingestio
 
     # Simulate user choosing PATCH_INGESTED_MD option
     # We provide input_fn: find option index for PATCH_INGESTED_MD
-    selected_option_index = None
 
     def mock_input(prompt: str) -> str:
         # Resolver prints options then asks "Select option [1-N]: "
@@ -146,7 +150,9 @@ def test_conflict_resolver_interactive_patch_ingested_md(gt_test_files, ingestio
     assert "Fe2O3" in md_text
 
 
-def test_conflict_resolver_ignore_ingestion_defect(gt_test_files, ingestion_test_env, tmp_path: Path):
+def test_conflict_resolver_ignore_ingestion_defect(
+    gt_test_files, ingestion_test_env, tmp_path: Path
+):
     source_gt, corrected_gt = gt_test_files
     editor = GTEditor(source_gt_path=source_gt, corrected_gt_path=corrected_gt)
     md_editor = MarkdownEditor(ingestion_dir=ingestion_test_env)
@@ -165,7 +171,8 @@ def test_conflict_resolver_ignore_ingestion_defect(gt_test_files, ingestion_test
         options=[],
     )
 
-    # Option 4 is IGNORE_INGESTION_DEFECT (1=PATCH_GT_CELL, 2=PATCH_INGESTED_MD, 3=UNPACK_VISUAL_IN_MD, 4=IGNORE_INGESTION_DEFECT)
+    # Option 4 is IGNORE_INGESTION_DEFECT (1=PATCH_GT_CELL, 2=PATCH_INGESTED_MD,
+    # 3=UNPACK_VISUAL_IN_MD, 4=IGNORE_INGESTION_DEFECT)
     resolver = InteractiveConflictResolver(
         gt_editor=editor,
         rulings_store=store,
@@ -180,7 +187,9 @@ def test_conflict_resolver_ignore_ingestion_defect(gt_test_files, ingestion_test
     assert store.is_ignored("paper_1", "row_1", "temperature") is True
 
 
-def test_resolve_batch_digest_and_baseline_conflict(gt_test_files, ingestion_test_env, tmp_path: Path):
+def test_resolve_batch_digest_and_baseline_conflict(
+    gt_test_files, ingestion_test_env, tmp_path: Path
+):
     from ae.semantic_optimization.context import ArtifactManager
 
     source_gt, corrected_gt = gt_test_files
@@ -189,7 +198,8 @@ def test_resolve_batch_digest_and_baseline_conflict(gt_test_files, ingestion_tes
     store = RulingsStore(storage_path=tmp_path / "rulings_batch.json")
     artifacts = ArtifactManager(tmp_path / "art", resume=True)
 
-    # Pre-populate a positive column artifact so in-place patching can succeed without needing LLM rerun
+    # Pre-populate a positive column artifact so in-place patching can succeed without needing LLM
+    # rerun
     pos_col_path = artifacts.get_path("positive", "columns", "paper_1_row_1.json", iteration=None)
     pos_col_path.parent.mkdir(parents=True, exist_ok=True)
     pos_col_path.write_text(
@@ -234,7 +244,8 @@ def test_resolve_batch_digest_and_baseline_conflict(gt_test_files, ingestion_tes
     )
 
     # For conflict_baseline (sorted 1st due to priority): option 5 is OVERRIDE_BASELINE
-    # (options: 1=PATCH_INGESTED_MD, 2=UNPACK_VISUAL_IN_MD, 3=IGNORE_INGESTION_DEFECT, 4=PATCH_GT_DROP_ROW, 5=OVERRIDE_BASELINE, 6=KEEP_BASELINE, 7=ADD_CONDITION)
+    # (options: 1=PATCH_INGESTED_MD, 2=UNPACK_VISUAL_IN_MD, 3=IGNORE_INGESTION_DEFECT,
+    # 4=PATCH_GT_DROP_ROW, 5=OVERRIDE_BASELINE, 6=KEEP_BASELINE, 7=ADD_CONDITION)
     # For conflict_gt_cell (sorted 2nd): option 1 is PATCH_GT_CELL
     answers = iter(["5", "1"])
 
@@ -283,7 +294,9 @@ def test_markdown_editor_single_occurrence_replace(ingestion_test_env):
     paper1_file = ingestion_test_env / "paper_1.md"
     paper1_file.write_text("repeat_pattern and repeat_pattern", encoding="utf-8")
 
-    success = md_editor.patch_markdown("paper_1", old_value="repeat_pattern", new_value="single_replaced")
+    success = md_editor.patch_markdown(
+        "paper_1", old_value="repeat_pattern", new_value="single_replaced"
+    )
     assert success is True
     patched_content = paper1_file.read_text(encoding="utf-8")
     assert patched_content == "single_replaced and repeat_pattern"
@@ -358,7 +371,9 @@ def test_rulings_store_format_rulings_for_prompt_filtering(tmp_path: Path):
     assert "PATCH_INGESTED_MD" in full_prompt
 
 
-def test_conflict_resolver_options_for_omissions_and_rows(gt_test_files, ingestion_test_env, tmp_path: Path, capsys):
+def test_conflict_resolver_options_for_omissions_and_rows(
+    gt_test_files, ingestion_test_env, tmp_path: Path, capsys
+):
     source_gt, corrected_gt = gt_test_files
     editor = GTEditor(source_gt_path=source_gt, corrected_gt_path=corrected_gt)
     md_editor = MarkdownEditor(ingestion_dir=ingestion_test_env)
@@ -439,7 +454,10 @@ def test_gt_editor_multi_row_drop_without_index_shift(tmp_path: Path):
 
 
 def test_rulings_store_semantic_dedup_across_changed_conflict_ids(gt_test_files, tmp_path: Path):
-    """Conflicts already covered by rulings/ignored_examples must not re-prompt even if LLM emits a new conflict_id."""
+    (
+        "Conflicts already covered by rulings/"
+        "ignored_examples must not re-prompt even if LLM emits a new conflict_id."
+    )
     source_gt, corrected_gt = gt_test_files
     editor = GTEditor(source_gt_path=source_gt, corrected_gt_path=corrected_gt)
     store = RulingsStore(storage_path=tmp_path / "rulings_semantic.json")
@@ -496,7 +514,9 @@ def test_rulings_store_semantic_dedup_across_changed_conflict_ids(gt_test_files,
         gt_editor=editor,
         rulings_store=store,
         interactive=True,
-        input_fn=lambda _: (_ for _ in ()).throw(AssertionError("Must not prompt for already resolved conflicts")),
+        input_fn=lambda _: (_ for _ in ()).throw(
+            AssertionError("Must not prompt for already resolved conflicts")
+        ),
     )
     batch_res = resolver.resolve_batch([reemitted_baseline, reemitted_ignored])
     assert len(batch_res.rulings) == 2
@@ -504,8 +524,13 @@ def test_rulings_store_semantic_dedup_across_changed_conflict_ids(gt_test_files,
     assert batch_res.needs_doc_recompute is False
 
 
-def test_rulings_store_baseline_conflict_topic_isolation_across_documents(gt_test_files, tmp_path: Path):
-    """A BASELINE_POLICY_CONFLICT ruling for Kekule formatting must NOT suppress a different Markush conflict on another doc."""
+def test_rulings_store_baseline_conflict_topic_isolation_across_documents(
+    gt_test_files, tmp_path: Path
+):
+    (
+        "A BASELINE_POLICY_CONFLICT ruling for Kekule formatting must NOT suppress a different "
+        "Markush conflict on another doc."
+    )
     source_gt, corrected_gt = gt_test_files
     GTEditor(source_gt_path=source_gt, corrected_gt_path=corrected_gt)
     store = RulingsStore(storage_path=tmp_path / "rulings_topics.json")
@@ -605,7 +630,9 @@ def test_is_descriptive_rule_text():
     assert _is_descriptive_rule_text("µM") is False
     assert _is_descriptive_rule_text("short") is False
     assert _is_descriptive_rule_text(None) is False
-    assert _is_descriptive_rule_text("Preserve verbatim decimal precision from source table") is True
+    assert (
+        _is_descriptive_rule_text("Preserve verbatim decimal precision from source table") is True
+    )
 
 
 def test_keep_baseline_rejects_numeric_literal_in_decision_text(gt_test_files, tmp_path: Path):
@@ -727,7 +754,10 @@ def test_rulings_store_extended_dedup_generalize_and_ignore_case(gt_test_files, 
 
 
 def test_hitl_p0_p3_priority_sorting_and_pot_tags():
-    """sort_conflicts_by_priority orders P0 (baseline/duplicate_of_tp/cross-doc) -> P1 (GT/PU) -> P2 (ingestion) -> P3."""
+    (
+        "sort_conflicts_by_priority orders P0 (baseline/duplicate_of_tp/cross-doc) -> P1 (GT/"
+        "PU) -> P2 (ingestion) -> P3."
+    )
     from ae.semantic_optimization.hitl import classify_conflict_priority, sort_conflicts_by_priority
 
     c_p3 = REConflict(
