@@ -16,7 +16,7 @@
 | `scripts/` | Tracked | Вспомогательные утилиты, работа с CSV и патчи DSPy. |
 | `docs/` | Tracked | Документация проекта: `architecture.md`, `guide.md`, `methodology.md`, `journal.md`, `literature.md`. |
 | `research/` | Git + Local | Исследовательский блок: центр экспериментов и GT-аудитов (`experiments/`), ноутбуки (`notebooks/`) и PDF-библиотека (`references/`, локально). Тяжёлые логи (`_runtime/`, `logs/`, `raw/`) исключены в `.gitignore`. |
-| `data/` | Gitignored | Корпуса по доменам (`datasets/<domain>/`) и рабочие/экспериментальные данные (`raw/`, `interim/`, `processed/`, `experiments/`). |
+| `data/` | Gitignored | Dataset-центричные корпуса и артефакты: `datasets/<dataset>/`, `interim/<dataset>/`, `processed/<dataset>/`. |
 
 > [!IMPORTANT]
 > **Правило чистого корня:** в корне репозитория запрещено создавать временные CSV, `temp/`, `backups/`, лог-файлы и дампы БД. Повседневные логи и MLflow пишутся в буфер `research/experiments/_runtime/`, а оформленные эксперименты — в `research/experiments/YYYY-MM-DD_<slug>/`.
@@ -45,7 +45,7 @@ research/experiments/
 **Порядок работы с экспериментом:**
 1. Повседневные запуски пишут логи в `research/experiments/_runtime/logs/llm/` и метрики в `research/experiments/_runtime/mlflow.db`.
 2. Удачные и значимые прогоны переносятся в `research/experiments/YYYY-MM-DD_<slug>/` с фиксацией `metrics.json`, `config_snapshot/`, `result/` и отчёта `report.md`; брошенные запуски из `_runtime/` удаляются.
-3. После сохранения карточки эксперимента рабочую папку `data/interim/semantic_optimization/` можно безопасно очищать.
+3. После сохранения карточки эксперимента рабочую папку `data/interim/<dataset>/semantic_optimization/` можно безопасно очищать.
 
 ### Шаблон `research/experiments/YYYY-MM-DD_<slug>/report.md`
 

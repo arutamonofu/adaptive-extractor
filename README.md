@@ -56,7 +56,7 @@ adaptive-extractor/
 ├── scripts/         # CLI-обёртки, патчи DSPy и утилиты работы с GT
 ├── docs/            # Документация, методология, журнал R&D и литобзор
 ├── research/        # Эксперименты (experiments/), ноутбуки (notebooks/) и PDF-библиотека (references/)
-└── data/            # Локальные датасеты (datasets/) и рабочие данные пайплайна
+└── data/            # Локальные датасеты (datasets/<dataset>/, interim/<dataset>/, processed/<dataset>/)
 ```
 
 ## Документация

@@ -51,7 +51,7 @@ Table 1. Antibacterial activity of benzimidazole derivatives 4a-4l
 
 ### Артефакты ингестии и кэширование
 
-Класс [`ArtifactManager`](../src/ae/ingestion/parsers/gemini/artifacts.py) сохраняет результаты в `data/interim/ingestion/{doc_id}/` (или `data/interim/<dataset>/ingestion/{doc_id}/` при `--dataset`) по стадиям (`01_parse_text/`, `02_manifest_visuals/`, `03_segment_and_crop_visuals_elements/`, `04_parse_visuals/` или изолированный `execution.parse_visuals_subdir`, а также `debug/`). Для каждой стадии пишется версионированный файл `.stage_meta.json` с отпечатком конфигурации и схемы, который инвалидирует устаревший кэш при смене параметров, сохраняя совместимость со старыми кэшами без метаданных. Повторный запуск поддерживает выборочный сброс через `--from-stage` и обратную совместимость с legacy-каталогом `atoms/`.
+Класс [`ArtifactManager`](../src/ae/ingestion/parsers/gemini/artifacts.py) сохраняет результаты в `data/interim/<dataset>/ingestion/{doc_id}/` (по умолчанию `<dataset>` задаётся в `paths.dataset`, либо переопределяется через `--dataset`) по стадиям (`01_parse_text/`, `02_manifest_visuals/`, `03_segment_and_crop_visuals_elements/`, `04_parse_visuals/` или изолированный `execution.parse_visuals_subdir`, а также `debug/`). Для каждой стадии пишется версионированный файл `.stage_meta.json` с отпечатком конфигурации и схемы, который инвалидирует устаревший кэш при смене параметров, сохраняя совместимость со старыми кэшами без метаданных. Повторный запуск поддерживает выборочный сброс через `--from-stage`.
 
 ### Инструмент `parse_visuals`
 
@@ -161,7 +161,7 @@ flowchart TD
 | Pure Bootstrapped | B > 0 | 0 | Только трассы рассуждений, сгенерированные Teacher LLM |
 | Hybrid | B > 0 | L > B | До B трасс с рассуждениями + сырые эталоны до L |
 
-Обученный агент сохраняется через [`AgentManager`](../src/ae/extraction/manager.py) в `data/processed/agents/` (включая поле `_ae_distillation` при работе через `ErrorDrivenDistiller`).
+Обученный агент сохраняется через [`AgentManager`](../src/ae/extraction/manager.py) в `data/processed/<dataset>/agents/` (включая поле `_ae_distillation` при работе через `ErrorDrivenDistiller`).
 
 ---
 

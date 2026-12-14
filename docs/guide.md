@@ -62,15 +62,15 @@ python scripts/patch_dspy_none_type.py
 
 ## 2. Подготовка данных и справочник CLI
 
-Перед запуском убедитесь, что пути в [`config/core.yaml`](../config/core.yaml) согласованы с файлами в `data/raw/`:
-1. **PDF-статьи:** каталог `paths.pdf_dir` (по умолчанию `data/raw/pdf/`).
-2. **Ground Truth CSV** *(для оптимизации)*: файл `paths.ground_truth_file`; колонка идентификатора (`pdf`, `filename`, `source`, `doi` или `document`) должна совпадать со stem-именем PDF.
-3. **Разбиение на выборки (`splits.json`):** ключи `train`, `val`, `test`. Порядок ID в `train` сохраняется — первые `initial_docs` статей попадают в Anchor-итерацию.
-4. **Схема (`config/schema.yaml`)** и **стартовый промпт (`config/baseline_instruction.txt`)**.
+Перед запуском убедитесь, что пути в [`config/core.yaml`](../config/core.yaml) согласованы с активным датасетом `data/datasets/<dataset>/` (по умолчанию `paths.dataset: "benzimidazole_antibiotics"`):
+1. **PDF-статьи:** каталог `paths.pdf_dir` (по умолчанию `data/datasets/benzimidazole_antibiotics/pdf/`).
+2. **Ground Truth CSV** *(для оптимизации)*: файл `paths.ground_truth_file` (по умолчанию `data/datasets/benzimidazole_antibiotics/ground_truth/ground_truth.csv`); колонка идентификатора (`pdf`, `filename`, `source`, `doi` или `document`) должна совпадать со stem-именем PDF.
+3. **Разбиение на выборки (`splits.json`):** файл `paths.splits_file` (по умолчанию `data/datasets/benzimidazole_antibiotics/sampling/splits.json`), ключи `train`, `val`, `test`. Порядок ID в `train` сохраняется — первые `initial_docs` статей попадают в Anchor-итерацию.
+4. **Схема (`config/schema.yaml`)** и **стартовый промпт (`config/baseline_instruction.txt`)** *(опционально переопределяются внутри `data/datasets/<dataset>/`)*.
 
 ### Сводная таблица CLI-команд
 
-Все 5 точек входа объявлены в [`pyproject.toml`](../pyproject.toml) и поддерживают `--config <DIR>` (по умолчанию `config/`), а также изоляцию датасетов через `--dataset <NAME>` (читает `data/datasets/<NAME>/`, пишет в `data/interim/<NAME>/` и `data/processed/<NAME>/`) или `--dataset-root <DIR>` (при отсутствии обоих флагов сохраняется полная обратная совместимость со стандартными путями [`config/core.yaml`](../config/core.yaml)):
+Все 5 точек входа объявлены в [`pyproject.toml`](../pyproject.toml) и поддерживают `--config <DIR>` (по умолчанию `config/`), а также переключение активного датасета через `--dataset <NAME>` (читает `data/datasets/<NAME>/`, пишет в `data/interim/<NAME>/` и `data/processed/<NAME>/`) или `--dataset-root <DIR>` (при отсутствии обоих флагов используется датасет `paths.dataset` из [`config/core.yaml`](../config/core.yaml)):
 
 | Команда | Скрипт-обёртка | Основные флаги | Назначение |
 | :--- | :--- | :--- | :--- |
@@ -107,7 +107,7 @@ ae-optimize-semantic run --resume --hitl-mode auto   # 0 HITL, без право
 ae-optimize-semantic run --steps positive,consolidation
 ae-optimize-semantic status
 ```
-Результаты сохраняются в `data/interim/semantic_optimization/` (`generated_instruction.txt`, `generated_schema.yaml` с `field.description` от **CPSE**, `expert_rulings.json` в `interactive` или `auto_resolutions.json` в `auto`, `ground_truth_corrected.csv`, `iterations/` с `iteration_metrics.json`, включающим `human_interventions`, `cost_usd_total` и `cost_usd_per_doc`).
+Результаты сохраняются в `data/interim/<dataset>/semantic_optimization/` (`generated_instruction.txt`, `generated_schema.yaml` с `field.description` от **CPSE**, `expert_rulings.json` в `interactive` или `auto_resolutions.json` в `auto`, `ground_truth_corrected.csv`, `iterations/` с `iteration_metrics.json`, включающим `human_interventions`, `cost_usd_total` и `cost_usd_per_doc`).
 
 #### 3. Синтаксическая оптимизация *(опционально)* (`ae-optimize-syntactic`)
 ```bash
@@ -115,17 +115,17 @@ ae-optimize-syntactic --dry-run
 ae-optimize-syntactic --optimizer distill --run-name "benzimidazole_v2"
 ae-optimize-syntactic --optimizer mipro --no-mlflow   # legacy DSPy MIPROv2
 ```
-Артефакты дистилляции сохраняются в `data/interim/syntactic_optimization/` (`distillation_report.json` с `cost_usd_total`, `distilled_schema.yaml`, `teacher_traces.json`), а готовый агент с `_ae_distillation` записывается в `data/processed/agents/`.
+Артефакты дистилляции сохраняются в `data/processed/<dataset>/syntactic_optimization/distillation/` (`distillation_report.json` с `cost_usd_total`, `distilled_schema.yaml`, `teacher_traces.json`), а готовый агент с `_ae_distillation` записывается в `data/processed/<dataset>/agents/`.
 
 > [!TIP]
-> Шаг нужен для адаптации правил и демонстраций под более лёгкого `Student` (`ErrorDrivenDistiller` за 3–5 итераций) или legacy-поиска `MIPROv2`. Чтобы стартовать с инструкции этапа 2, укажите `paths.baseline_prompt_file: "data/interim/semantic_optimization/generated_instruction.txt"` в [`config/core.yaml`](../config/core.yaml). При `ae-extract` система автоматически подхватывает `generated_prompt_file` и совместимый `generated_schema_file` (если совпадает хэш базовой схемы у загружаемого агента).
+> Шаг нужен для адаптации правил и демонстраций под более лёгкого `Student` (`ErrorDrivenDistiller` за 3–5 итераций) или legacy-поиска `MIPROv2`. Чтобы стартовать с инструкции этапа 2, укажите `paths.baseline_prompt_file: "data/interim/<dataset>/semantic_optimization/generated_instruction.txt"` в [`config/core.yaml`](../config/core.yaml). При `ae-extract` система автоматически подхватывает `generated_prompt_file` и совместимый `generated_schema_file` (если совпадает хэш базовой схемы у загружаемого агента).
 
 #### 4. Пакетная экстракция (`ae-extract`)
 ```bash
-ae-extract --agent data/processed/agents/agent_20261103_201253.json --split test --dry-run
-ae-extract --agent data/processed/agents/agent_20261103_201253.json --split test
+ae-extract --agent data/processed/benzimidazole_antibiotics/agents/agent_20261103_201253.json --split test --dry-run
+ae-extract --agent data/processed/benzimidazole_antibiotics/agents/agent_20261103_201253.json --split test
 ```
-Итоговые JSON по каждой статье записываются в `data/processed/extracted/{doc_id}.json` (включая метаданные `source_tracking`, без транзиентного `source_evidence` в самих записях), а сводка расходов (`cost_usd_total`, `cost_usd_per_doc`) — в `run_summary.json`.
+Итоговые JSON по каждой статье записываются в `data/processed/<dataset>/extracted/{doc_id}.json` (включая метаданные `source_tracking`, без транзиентного `source_evidence` в самих записях), а сводка расходов (`cost_usd_total`, `cost_usd_per_doc`) — в `run_summary.json`.
 
 #### 5. Оценка и слепой Selective HITL арбитраж (`ae-evaluate`)
 ```bash
@@ -233,7 +233,7 @@ tools:
 ## 5. Логи, MLflow, скрипты и тесты
 
 - **Логи LLM-вызовов:** пишутся в `research/experiments/_runtime/logs/llm/{semantic_optimization,syntactic_optimization,extraction}/` с расходом токенов и стоимостью.
-- **Отладочные оверлеи ингестии:** bounding box'ы и сводки сохраняются в `data/interim/ingestion/{doc_id}/debug/`.
+- **Отладочные оверлеи ингестии:** bounding box'ы и сводки сохраняются в `data/interim/<dataset>/ingestion/{doc_id}/debug/`.
 - **Дашборд MLflow** (логи `ae-optimize-syntactic` пишутся в `research/experiments/_runtime/mlflow.db`):
   ```bash
   mlflow ui --backend-store-uri sqlite:///research/experiments/_runtime/mlflow.db --port 5000
