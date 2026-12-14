@@ -20,7 +20,7 @@
 | 2026-11-22 | `2026-11-22_exp05_model_routing` | 3 сем. / `benzimidazole` *(EXP-05)* | Поузловой подбор моделей (треки 5.1–5.6) и маршрутная таблица | Вспомогательные узлы → `glm-5.3`; основной стек сохранён | [report](2026-11-22_exp05_model_routing/report.md) · [metrics](2026-11-22_exp05_model_routing/metrics.json) |
 | 2026-12-06 | `2026-12-06_freeze_product_v1_live_eval` | 3 сем. / `benzimidazole` *(freeze-product-v1)* | Живая проверка `n=4` (`val` + unseen `test`) и prefix cache | `smoke_val` Sem-F1 = **0.9768**; `unseen_test` = **0.9956**; cache **44.4%** | [report](2026-12-06_freeze_product_v1_live_eval/report.md) · [metrics](2026-12-06_freeze_product_v1_live_eval/metrics.json) |
 
-Решения `EXP-01..04` внедрены в `src/` и `config/` (ADR-006..010 в [`docs/journal.md`](../../docs/journal.md)); рекомендации `EXP-05` оставлены как резервная маршрутная карта без изменения `config/*.yaml`.
+Решения `EXP-01..04` внедрены в `src/` и `config/` (`ADR-006..010`), а в релизе `v2` (`ADR-011..014`) также активированы независимый `semantic_judge: google/gemma-4-31b-it` из `EXP-03` ([`config/core.yaml`](../../config/core.yaml)) и маршрутизация вспомогательных стадий `classify` / `decompose` на `z-ai/glm-5.3-flash` из `EXP-05` ([`config/ingestion.yaml`](../../config/ingestion.yaml)) — см. [`docs/journal.md`](../../docs/journal.md).
 
 ## Аудиты GT и граница хранения
 

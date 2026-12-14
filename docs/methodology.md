@@ -106,8 +106,8 @@ research/experiments/
 | Роль | Назначение в системе | Ключевые критерии и бенчмарки | Актуальный выбор |
 | :--- | :--- | :--- | :--- |
 | **Teacher LLM** *(анализ и синтез правил)* | Контрастивный анализ GT, дедукция правил и генерация инструкций | Глубина рассуждений (GPQA Diamond, CritPt), понимание кода и схем (SciCode, LiveCodeBench), длинный контекст (AA-LCR), низкие галлюцинации (AA-Omniscience), планирование (GDPval-AA) | `qwen/qwen3.5-397b-a17b` (OpenRouter) |
-| **Student LLM** *(массовое извлечение и VLM)* | Выполнение инструкций, вызов тулов, JSON-вывод, OCSR | Следование инструкциям (IFBench), длинный контекст (AA-LCR), фактологическая надёжность (AA-Omniscience), работа с инструментами (τ²-Bench Telecom), базовое reasoning (HLE) | `gemini-3.8-flash` (Google Gemini API) |
-| **SemanticJudge** *(семантическая сверка)* | Разрешение спорных пар в `RecordMatcher` | Скорость, согласие с эталоном (`κ ≥ 0.90`), 0% ложноположительных с валидаторами | `gemini-3.8-flash` (в коде) / `google/gemma-4-31b-it` (валидирован в `EXP-03`) |
+| **Student LLM** *(массовое извлечение и VLM)* | Выполнение инструкций, вызов тулов, JSON-вывод, OCSR | Следование инструкциям (IFBench), длинный контекст (AA-LCR), фактологическая надёжность (AA-Omniscience), работа с инструментами (τ²-Bench Telecom), базовое reasoning (HLE) | `gemini-3.8-flash` (Google Gemini API; `classify`/`decompose` → `z-ai/glm-5.3-flash`) |
+| **SemanticJudge** *(семантическая сверка)* | Разрешение спорных пар в `RecordMatcher` | Скорость, согласие с эталоном (`κ ≥ 0.90`), 0% ложноположительных с валидаторами, независимость от Student/Teacher | `google/gemma-4-31b-it` (OpenRouter, независимый слот `semantic_judge` в `config/core.yaml`) |
 
 Для мультимодальной экстракции структур (OCSR) выбор уровня `thinking_level` (`low`/`medium`, запрет `high` и отказ от семейства `Lite`) обоснован эмпирически в отчёте [`2026-10-29_ocsr_gemini_benchmarks`](../research/experiments/2026-10-29_ocsr_gemini_benchmarks/report.md).
 
@@ -127,7 +127,10 @@ research/experiments/
 - **Пороги мощности:** при `ALPHA = 0.05`, `POWER = 0.80` и минимально детектируемом эффекте `DELTA = 0.03` по F1 число повторных прогонов `R` подбирается так, чтобы доля seed-шума была ниже `SEED_THRESHOLD = 0.10` (10%), после чего вычисляется минимальное число статей `N`.
 - **Множественное сравнение пайплайнов** (применено на 4 группах 2-го семестра): непараметрический **критерий Фридмана**, затем попарные **критерии Уилкоксона** с поправкой **Холма — Бонферрони** (`p_Holm < 0.05`).
 
-### 5.4. Расчёт гиперпараметров `MIPROv2` (`num_candidates`, `num_trials`)
+### 5.4. Расчёт гиперпараметров legacy `MIPROv2` (`num_candidates`, `num_trials`)
+
+> [!NOTE]
+> Начиная с `v2`, движком по умолчанию в `ae-optimize-syntactic` является лёгкий контрастивный дистиллятор `ErrorDrivenDistiller` (`--optimizer distill`, 3–5 итераций `Teacher_OK & Student_FAIL` с Pareto-приёмкой). Приведённый ниже расчёт гиперпараметров применяется при выборе legacy-режима `--optimizer mipro`.
 
 Реализация: [`hyperparameters_analysis.ipynb`](../research/notebooks/hyperparameters_analysis.ipynb).
 
@@ -135,9 +138,9 @@ research/experiments/
 2. **Точка насыщения (Фаза B, модель собирателя купонов):** по 500 Монте-Карло симуляциям строится кривая открытия кластеров; при пороге предельной полезности 0.10 насыщение наступает при N_instr = 11.
 3. **Бюджет Optuna TPE:** размер пространства K = N_instr × N_demo, число триалов задаётся как `T = min(round(K * 0.30), 60)` (~30% покрытия, не более 60 запусков). По этому правилу настроены параметры [`config/syntactic_optimization.yaml`](../config/syntactic_optimization.yaml) (`num_candidates: 9`, `num_trials: 27` при 3 вариантах наборов демонстраций).
 
-### 5.5. Протокол аудита расхождений разметки (`GT Audit`)
+### 5.5. Протокол аудита расхождений разметки (`GT Audit` и `Selective HITL`)
 
-При отладке нового домена расхождения между экстрактором и эталоном протоколируются в [`research/experiments/gt_audits/`](../research/experiments/gt_audits/README.md) по единой 12-колоночной CSV-схеме (`domain, iteration, split, doc_id, discrepancy_type, field, scope_detail, gt_value, extracted_value, verdict_code, verdict_raw, resolution_and_notes`). Каждый кейс по исходному PDF получает одно из четырёх решений:
+При отладке нового домена и на финальном контроле `ae-evaluate` расхождения между экстрактором и эталоном протоколируются в [`research/experiments/gt_audits/`](../research/experiments/gt_audits/README.md) по единой 12-колоночной CSV-схеме (`domain, iteration, split, doc_id, discrepancy_type, field, scope_detail, gt_value, extracted_value, verdict_code, verdict_raw, resolution_and_notes`). Для слепого финального арбитража на `test` используется 3-ступенчатый каскад **`Strict → LLM Judge → Selective HITL`**: `ae-evaluate --export-audit-queue` выгружает слепую очередь кейсов (`judge_no`, выборка `judge_yes_soft`, опционально `unmatched_row`), а `--apply-audit-verdicts` поверх `--report-json` пересчитывает `Audited F1` и `judge_agreement_rate`. Каждый кейс по исходному PDF получает одно из четырёх решений:
 1. **`gt_error` / `gt_corrected`** — ошибка ручной разметки (артефакт автозаполнения, перепутанная строка/штамм, нецелевой прекурсор) → исправляется в GT.
 2. **`extractor_error`** — пропуск, галлюцинация или нарушение контракта экстрактором → устраняется в промпте, тулах или графе.
 3. **`both_valid` / `gt_kept`** — эквивалентные записи (5/6-NH таутомерия бензимидазолов, сокращённое vs раскрытое по сноске название) → закрываются канонизаторами/валидаторами или батчевым `SemanticJudge`.
