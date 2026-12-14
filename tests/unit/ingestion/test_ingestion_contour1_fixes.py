@@ -1445,3 +1445,153 @@ def test_bug059_mixed_results_with_bottom_refs_and_microscopy_guard():
         detect_visual_parse_silent_error(TableParseResult(content=""), "mixed")
         == "empty_table_content"
     )
+
+
+def test_guard_multiline_reference_styles_and_non_boilerplate_negatives():
+    """Verify multi-line reference styles skip silent_omission while real prose/NMR never skips."""
+    # 1. Bentham-style standalone [N] wrapped citations without DOIs + short trailing page
+    bentham_refs = "\n".join(
+        [
+            "44    Letters in Drug Design & Discovery, 2015, Vol. 12, No. 1",
+            "Beulah et al.",
+            "[11]",
+            "Richter, J. E. Long-term management of gastroesophageal reflux",
+            "disease and its complications. Am. J. Gastroenterol. 1997, 92(4",
+            "suppl), 30s-34s.",
+            "[12]",
+            "Sondhi, S. M.; Rajvanshi, S.; Johar, M.; Bharti, N.; Azam, A.;",
+            "Singh, A. K. Anti-inflammatory, analgesic and antiamoebic activity",
+            "evaluation of pyrimido[1,6-a]benzimidazole derivatives.",
+            "Eur. J. Med. Chem., 2002, 37, 835.",
+            "[13]",
+            "Grassmann, S.; Sadek, B.; Ligneau, X.; Elz, S.; Ganellin, C. R.",
+            "Progress in the proxifan class: heterocyclic congeners.",
+            "Eur. J. Pharm. Sci., 2002, 15, 367.",
+            "[14]",
+            "Labanauskas, L. K.; Brukstus, A. B.; Gaidelis, P. G.;",
+            "Dauksas, V. K. J. Pharm. Chem., 2000, 34, 353.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(bentham_refs) is True
+    assert detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text=bentham_refs) is None
+
+    bentham_tail = "\n".join(
+        [
+            "Design, Synthesis and Biological Evaluation",
+            "Letters in Drug Design & Discovery, 2015, Vol. 12, No. 1    45",
+            "[48]",
+            "Wahlgren, C. G.; Addison, A. W. Synthesis of some benzimidazole",
+            "chelating agents. J. Heterocyclic. Chem., 1989, 26, 541–543.",
+            "[49]",
+            "NCCLS, Methods for Dilution Antimicrobial susceptibility tests,",
+            "5th ed, Approved Standard M7-A5, NCCLS, Villanova, PA, 2000.",
+            "Received: March 20, 2014",
+            "Revised: May 08, 2014",
+            "Accepted: July 25, 2014",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(bentham_tail) is True
+    assert detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text=bentham_tail) is None
+
+    # 2. ACS-style (N) wrapped citations with Unicode minus (\u2212) and (13C/1H NMR) in title
+    acs_refs = "\n".join(
+        [
+            "(4) Jiang, S.; Su, S. J.; Chen, M.; Peng, F.; Zhou, Q.; Liu, T. T.;",
+            "Antibacterial Activities of Novel Dithiocarbamate Derivatives.",
+            "J. Agric. Food Chem. 2020, 68, 5641\u22125647.",
+            "(5) Troeman, D. P. R.; Van Hout, D.; Kluytmans, J. A. J. W.",
+            "Antimicrobial Approaches in Staphylococcus aureus Infections.",
+            "J. Antimicrob. Chemother. 2019, 74, 281\u2212294.",
+            "(6) Ouaket, A.; Chraka, A.; Raissouni, I.; Berrada, M.; Knouzi, N.",
+            "Synthesis, spectroscopic (13C/1H NMR, FT-IR) investigations.",
+            "J. Mol. Struct. 2022, 1259, 132729.",
+            "(7) Hobson, C.; Chan, A. N.; Wright, G. D. The Antibiotic Resistome.",
+            "Chem. Rev. 2021, 121, 3464\u22123494.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(acs_refs) is True
+    assert detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text=acs_refs) is None
+
+    # 3. Zero-width spaces in DOIs + trailing Acknowledgements/Competing interests/Open Access
+    nature_refs_with_footer = "\n".join(
+        [
+            "17",
+            "Scientific Reports | (2022) 12:16988 |",
+            "30. Bansal, Y. & Silakari, O. Multifunctional compounds. "
+            "Eur. J. Med. Chem. 76, 31–42.",
+            "https://\u200bdoi.\u200borg/\u200b10.\u200b1016/j.\u200b"
+            "ejmech.\u200b2014.\u200b01.\u200b060 (2014).",
+            "31. Sangani, C. B. et al. Design, synthesis and molecular modeling.",
+            "Eur. J. Med. Chem. 76, 549–557. "
+            "https://\u200bdoi.\u200borg/\u200b10.\u200b1016/j.\u200b"
+            "ejmech.\u200b2014.\u200b01.\u200b018 (2014).",
+            "32. Bremner, J. B. et al. Dual action-based approaches.",
+            "Curr. Med. Chem. 14, 1459–1477 (2007).",
+            "33. Castagnolo, D. et al. Synthesis and SAR study.",
+            "Bioorg. Med. Chem. 16, 8587–8591 (2008).",
+            "Acknowledgements",
+            "Authors are thankful for financial support to project PN-III-P4-IDPCE-2020-0371.",
+            "Competing interests",
+            "The authors declare no competing interests.",
+            "Open Access This article is licensed under a "
+            "Creative Commons Attribution 4.0 License.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(nature_refs_with_footer) is True
+
+    # 4. Unnumbered author-year references
+    author_year_refs = "\n".join(
+        [
+            "Hecker L, Gokhale V, Chawla R (2019) Indoline derivatives.",
+            "Patent Application US20190135746.",
+            "Ibrahim MA, Koorbanally NA, Islam MS (2014) Anti-oxidative activity.",
+            "Acta Pharm 64(3):311–324. https://doi.org/10.2478/acph-2014-0025",
+            "Iqbal S, Khan MA, Javaid K, Sadiq R (2017) New carbazole triazoles.",
+            "Bioorg Chem 74:72–81. https://doi.org/10.1016/j.bioorg.2017.07.006",
+            "Kallberg M, Wang H, Wang S, Xu J (2012) Protein structure modeling.",
+            "Nat Protoc 7(8):1511–1522. https://doi.org/10.1038/nprot.2012.085",
+            "Kocyigit UM, Budak Y, Celik I (2017) Synthesis and inhibition profiles.",
+            "Eur J Med Chem 136:123–135. https://doi.org/10.1016/j.ejmech.2017.01.001",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(author_year_refs) is True
+
+    # 5. Negatives: short prose page with journal banner + numbered section heading
+    short_content_with_banner = "\n".join(
+        [
+            "Antibiotics 2021, 10, 1002",
+            "2 of 29",
+            "In order to highlight the structures of the heterocycles in the discussed compounds,",
+            "we colored the benzimidazole nucleus with blue and the pyrazole with green.",
+            "2. Synthesis, Antimicrobial Activities of Benzimidazole Compounds.",
+            "Benzimidazole chalcones 2a–2n were synthesized from 2-acetylbenzimidazole 1.",
+            "All compounds showed antimicrobial activity against E. coli and S. aureus [55].",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(short_content_with_banner) is False
+    assert (
+        detect_parse_text_silent_error(
+            "<!-- omitted -->", pdf_page_text=short_content_with_banner
+        )
+        is not None
+    )
+
+    # 6. Negatives: NMR characterization at top + References at bottom
+    nmr_then_refs = "\n".join(
+        [
+            "4.2.26. (S)-1-(3-Cyano-1H-indol-2-yl)-3-(1-phenylethyl)urea (39)",
+            "To a stirred solution of 2-amino-1H-indole-3-carbonitrile in THF, NaH was added.",
+            "1H-NMR (400 MHz, CDCl3): delta 10.87 (s, 1H), 8.93 (s, 1H), 7.49-7.37 (m, 5H).",
+            "13C-NMR (100 MHz, CDCl3): delta 167.14, 153.20, 138.70.",
+            "References",
+            "[1] Jennings AR, Son DY. Tetrahedron 71 (2015) 3990–3999.",
+            "[2] Rana NK, Unhale R. Tetrahedron Lett. 53 (2012) 2121–2124.",
+            "[3] Lafzi F, Kilic H. Synth. Commun. 47 (2017) 100–110.",
+            "[4] Gimeno MC, Herrera RP. Cryst. Growth Des. 16 (2016) 5091–5099.",
+        ]
+    )
+    assert _is_likely_reference_or_boilerplate_page(nmr_then_refs) is False
+    assert (
+        detect_parse_text_silent_error("<!-- omitted -->", pdf_page_text=nmr_then_refs)
+        is not None
+    )

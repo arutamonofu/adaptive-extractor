@@ -22,10 +22,16 @@ _TABLE_TAG_CLOSE_RE = re.compile(r"</table>", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.DOTALL | re.IGNORECASE)
 
 
+_INVIS_CHARS_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
+
 _BOILERPLATE_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s+)?(?:\d+(?:\.\d+)*\.?\s+)?(?:"
-    r"references|bibliography|acknowledg?ments?|author\s+contributions|"
-    r"competing\s+interests?|conflicts?\s+of\s+interest|notes\s+and\s+references"
+    r"^(?:[■●•▪▫◆◇*]\s*)?(?:#{1,6}\s+)?(?:\d+(?:\.\d+)*\.?\s+)?(?:"
+    r"references|bibliography|notes\s+and\s+references|"
+    r"acknowledg(?:e)?ments?|author\s+contributions?|"
+    r"authors['’]?\s+contributions?|credit\s+authorship\s+contribution\s+statement|"
+    r"competing\s+interests?|declaration\s+of\s+competing\s+interests?|"
+    r"conflicts?\s+of\s+interest(?:\s+statement)?|funding(?:\s+(?:information|statement|sources?))?|"
+    r"data\s+availability(?:\s+statement)?|ethics\s+(?:statement|approval|declarations?)"
     r")\s*[:.]?\s*$",
     re.IGNORECASE,
 )
@@ -37,65 +43,150 @@ _SUBSTANTIVE_HEADING_RE = re.compile(
     r")\b[:.]?\s*$",
     re.IGNORECASE,
 )
+_REF_PREFIX_RE = re.compile(
+    r"^(?:\[\d{1,4}\](?:\s|$)|\(\d{1,4}\)(?:\s|$)|\d{1,4}\.(?:\s+[A-Z(\[]|$)|"
+    r"\d{1,4}\s+(?:\([a-z]\)\s+)?[A-Z](?:\.|[a-zA-Z'\u2019-]+(?:\s+[A-Z]{1,4}[.,]|,))|"
+    r"\([a-z]\)\s+[A-Z])"
+)
+_DOI_PMID_RE = re.compile(
+    r"(?:\bPMID\s*:|\b(?:https?://)?(?:dx\.)?doi\.org/|\bdoi\s*:\s*10\.|"
+    r"\[CrossRef\]|\[PubMed\]|\[Google\s+Scholar\])",
+    re.IGNORECASE,
+)
+_JOURNAL_YEAR_RE = re.compile(
+    r"(?:"
+    r"\b(?:19|20)\d{2}[;,]\s*(?:[A-Za-z]{3,9}(?:\s+\d{1,2})?[;,]\s*)?\d+"
+    r"(?:\s*\([^)]+\))?[,:]\s*[A-Za-z]?\d+(?:\s*[-–—−e]\s*[A-Za-z]?\d+)?\b"
+    r"|\b\d+\s*\((?:19|20)\d{2}\)\s*[A-Za-z]?\d+(?:\s*[-–—−e]\s*[A-Za-z]?\d+)?\b"
+    r"|\b\d{1,4}\s*[,:]\s*[A-Za-z]?\d{1,6}\s*[-–—−]\s*[A-Za-z]?\d{1,6}"
+    r"[^.\n]{0,16}\((?:19|20)\d{2}\)"
+    r"|\b\d{1,4}(?:\s*\([^)]+\))?\s*:\s*[A-Za-z]?\d{1,6}\s*[-–—−]\s*[A-Za-z]?\d{1,6}\b"
+    r"|[A-Z][a-zA-Z.&-]+\.,?\s+(?:19|20)\d{2}[;,]\s*\d+(?:\([^)]*\))?(?:,|$)"
+    r")"
+)
+_AUTHOR_LIST_RE = re.compile(
+    r"(?:"
+    r"\b[A-Z]\.(?:\s*[A-Z]\.)?.*,\s*[A-Z]\."
+    r"|(?:^|,\s*)[A-Z][a-zA-Z'\u2019-]+\s+[A-Z]{1,3}"
+    r"(?:,\s*[A-Z][a-zA-Z'\u2019-]+\s+[A-Z]{1,3}|\s*\((?:19|20)\d{2}\))"
+    r")"
+)
+_PAGE_META_RE = re.compile(
+    r"^(?:received|revised|accepted|published|available\s+online|"
+    r"page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|©)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_bib_line(ln: str) -> bool:
+    return bool(
+        _REF_PREFIX_RE.match(ln)
+        or _DOI_PMID_RE.search(ln)
+        or _JOURNAL_YEAR_RE.search(ln)
+        or _AUTHOR_LIST_RE.search(ln)
+        or ln.count(";") >= 2
+        or _PAGE_META_RE.match(ln)
+    )
+
+
+def _is_short_top_header(idx: int, ln: str) -> bool:
+    if idx >= 2:
+        return False
+    return (
+        ln.isdigit()
+        or bool(_PAGE_META_RE.match(ln))
+        or (len(ln) <= 90 and len(ln.split()) <= 10 and not ln.endswith("."))
+    )
 
 
 def _is_likely_reference_or_boilerplate_page(raw_pdf_text: str) -> bool:
-    lines = [ln.strip() for ln in raw_pdf_text.splitlines() if ln.strip()]
-    doi_pmid_re = re.compile(
-        r"(?:\bPMID\s*:|\b(?:https?://)?(?:dx\.)?doi\.org/|\bdoi\s*:\s*10\.)",
-        re.IGNORECASE,
-    )
-    journal_year_re = re.compile(
-        r"\b(?:19|20)\d{2}[;,]\s*\d+(?:\([^)]+\))?[,:]\s*\d+\s*[-–—]\s*\d+"
-    )
-    ref_prefix_re = re.compile(r"^(?:\[\d+\]|\d+\.\s+[A-Z]|\([a-z]\)\s+[A-Z])")
+    cleaned = _INVIS_CHARS_RE.sub("", raw_pdf_text)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return False
 
-    def _is_substantive_prose_line(ln: str) -> bool:
-        if (
-            ref_prefix_re.match(ln)
-            or doi_pmid_re.search(ln)
-            or journal_year_re.search(ln)
-            or ln.count(";") >= 2
-        ):
-            return False
-        return len(re.findall(r"[A-Za-z]{2,}", ln)) >= 6
+    # Never skip a page containing a substantive section heading.
+    if any(_SUBSTANTIVE_HEADING_RE.match(ln) for ln in lines):
+        return False
 
-    if lines:
-        bp_indices = [idx for idx, ln in enumerate(lines[:3]) if _BOILERPLATE_HEADING_RE.match(ln)]
-        if bp_indices:
-            first_bp = bp_indices[0]
-            has_substantive_after = any(
-                _SUBSTANTIVE_HEADING_RE.match(ln) for ln in lines[first_bp + 1 :]
-            )
-            if not has_substantive_after:
-                return True
-            return False
-        late_bp_indices = [
-            idx for idx, ln in enumerate(lines[3:], start=3) if _BOILERPLATE_HEADING_RE.match(ln)
-        ]
-        if late_bp_indices:
-            before_lines = lines[: late_bp_indices[0]]
-            if (
-                sum(1 for ln in before_lines if _is_substantive_prose_line(ln)) >= 2
-                or len(before_lines) >= 4
-            ):
-                return False
-
-    if len(lines) >= 6:
-        if any(_SUBSTANTIVE_HEADING_RE.match(ln) for ln in lines):
-            return False
-        ref_lines = sum(1 for ln in lines if ref_prefix_re.match(ln))
-        substantive_prose_lines = sum(1 for ln in lines if _is_substantive_prose_line(ln))
-        if ref_lines / len(lines) >= 0.50 and substantive_prose_lines < 4:
+    # Rule 1: Page starts with a boilerplate heading (allowing up to 2 short running-header lines).
+    bp_indices = [idx for idx, ln in enumerate(lines) if _BOILERPLATE_HEADING_RE.match(ln)]
+    if bp_indices:
+        first_bp = bp_indices[0]
+        if all(_is_short_top_header(i, ln) for i, ln in enumerate(lines[:first_bp])):
             return True
+        # Otherwise, check whether everything BEFORE the trailing boilerplate heading is
+        # itself a pure reference list (e.g., References followed by Acknowledgements).
+        # If lines[:first_bp] is narrative prose/methods, it will have no citation density
+        # and cleanly return False below.
+        body_lines = lines[:first_bp]
+    else:
+        body_lines = lines
 
-        doi_pmid_hits = sum(1 for ln in lines if doi_pmid_re.search(ln))
-        journal_year_hits = sum(1 for ln in lines if journal_year_re.search(ln))
-        ref_density = (ref_lines + doi_pmid_hits + journal_year_hits) / len(lines)
-        if substantive_prose_lines < 4 and ref_density >= 0.35 and (
-            doi_pmid_hits >= 5 or (ref_lines >= 4 and (doi_pmid_hits + journal_year_hits) >= 3)
-        ):
-            return True
+    if not body_lines:
+        return False
+
+    # Ignore top-line running journal banners (e.g. "Antibiotics 2021, 10, 1002") when
+    # counting bibliographic signals so a content page with a journal banner isn't misread.
+    start_idx = 0
+    while (
+        start_idx < 2
+        and start_idx < len(body_lines) - 1
+        and not _REF_PREFIX_RE.match(body_lines[start_idx])
+        and _is_short_top_header(start_idx, body_lines[start_idx])
+    ):
+        start_idx += 1
+    content_lines = body_lines[start_idx:]
+    if not content_lines:
+        return False
+
+    ref_starts = sum(1 for ln in content_lines if _REF_PREFIX_RE.match(ln))
+    doi_hits = sum(1 for ln in content_lines if _DOI_PMID_RE.search(ln))
+    jy_hits = sum(1 for ln in content_lines if _JOURNAL_YEAR_RE.search(ln))
+    auth_hits = sum(
+        1 for ln in content_lines if _AUTHOR_LIST_RE.search(ln) or ln.count(";") >= 2
+    )
+
+    # Leading non-bibliographic text before the first citation must be at most a wrapped
+    # tail of the previous page's last reference (<= 4 lines and <= 45 words).
+    first_bib_idx = next((i for i, ln in enumerate(content_lines) if _is_bib_line(ln)), None)
+    if first_bib_idx is None:
+        return False
+    pre_lines = content_lines[:first_bib_idx]
+    if len(pre_lines) > 4 or sum(len(ln.split()) for ln in pre_lines) > 45:
+        return False
+
+    # Continuity invariant: no long contiguous prose block (> 80 words) without a bib signal.
+    max_gap_words = 0
+    cur_gap_words = 0
+    for ln in content_lines:
+        if _is_bib_line(ln):
+            cur_gap_words = 0
+        else:
+            cur_gap_words += len(ln.split())
+            if cur_gap_words > max_gap_words:
+                max_gap_words = cur_gap_words
+    if max_gap_words > 80:
+        return False
+
+    # Rule 2a: Standard multi-entry numbered bibliography page.
+    if ref_starts >= 3 and (jy_hits + doi_hits) >= 1 and (jy_hits + doi_hits + auth_hits) >= 3:
+        return True
+    # Rule 2b: Short trailing bibliography page (e.g., final 2 references + dates).
+    if (
+        ref_starts >= 2
+        and (jy_hits + doi_hits) >= 1
+        and len(content_lines) <= 20
+        and max_gap_words <= 45
+    ):
+        return True
+    # Rule 2c: Unnumbered author-year bibliography page.
+    if (
+        (jy_hits + doi_hits) >= 5
+        and auth_hits >= 4
+        and (jy_hits + doi_hits + auth_hits) / len(content_lines) >= 0.20
+    ):
+        return True
     return False
 
 
