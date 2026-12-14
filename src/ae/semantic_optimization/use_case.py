@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import dspy
 
+from ae.core.config.paths_settings import PathsConfig
 from ae.core.llm import DSPyLMAdapter
 from ae.semantic_optimization.context import RunContext
 from ae.semantic_optimization.steps import (
@@ -30,7 +31,9 @@ class SemanticOptimizationRequest:
     baseline_prompt_path: Path    # path to baseline prompt TXT
     schema_path: Path             # path to task schema YAML
     teacher_lm: Optional[Any] = None  # Legacy Teacher LM (optional if re_client provided)
-    output_dir: Path = Path("data/interim/semantic_optimization")  # base dir
+    output_dir: Path = field(
+        default_factory=lambda: PathsConfig().generated_prompt_file.parent
+    )  # base dir
     re_client: Optional[Any] = None   # Dedicated SemanticOptimizationClient
     val_doc_ids: Optional[List[str]] = None
     f1_threshold: float = 0.98

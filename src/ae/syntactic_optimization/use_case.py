@@ -195,6 +195,20 @@ class SyntacticOptimizationUseCase:
             f"(preflight_check={enable_preflight_check}, validator={validator is not None})"
         )
 
+    def _resolve_agents_dir(self, request: OptimizeAgentRequest) -> Path:
+        """Resolve agents directory from request, repository, or active dataset PathsConfig."""
+        explicit = request.agents_dir or getattr(
+            getattr(self.agent_manager, "agent_repo", None), "agents_dir", None
+        )
+        if explicit:
+            return Path(explicit)
+        from ae.core.config.paths_settings import PathsConfig
+
+        return PathsConfig().resolve_dataset(
+            dataset=getattr(request, "dataset", None),
+            dataset_root=getattr(request, "dataset_root", None),
+        ).agents_dir
+
     def execute(self, request: OptimizeAgentRequest) -> OptimizeAgentResponse:
         """Execute the agent optimization workflow.
 
@@ -347,11 +361,7 @@ class SyntacticOptimizationUseCase:
                 )
 
             # Remove checkpoint after successful completion
-            agents_dir = (
-                request.agents_dir
-                or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
-                or Path("data/processed/agents")
-            )
+            agents_dir = self._resolve_agents_dir(request)
             checkpoint_path = Path(agents_dir) / f"{request.task.config.name}_checkpoint.json"
             if checkpoint_path.exists():
                 try:
@@ -737,11 +747,7 @@ class SyntacticOptimizationUseCase:
             ErrorDrivenDistiller,
         )
 
-        agents_dir = (
-            request.agents_dir
-            or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
-            or Path("data/processed/agents")
-        )
+        agents_dir = self._resolve_agents_dir(request)
         raw_artifacts_dir = getattr(request, "artifacts_dir", None)
         artifacts_dir = (
             Path(raw_artifacts_dir)
@@ -891,11 +897,7 @@ class SyntacticOptimizationUseCase:
         )
 
         # Configure MIPROv2
-        agents_dir = (
-            request.agents_dir
-            or getattr(getattr(self.agent_manager, "agent_repo", None), "agents_dir", None)
-            or Path("data/processed/agents")
-        )
+        agents_dir = self._resolve_agents_dir(request)
         teleprompter = CheckpointingMIPROv2(
             metric=metric,
             prompt_model=teacher_lm_adapter,

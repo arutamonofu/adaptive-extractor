@@ -111,7 +111,7 @@ def status_command(args) -> int:
     artifacts_dir = (
         custom_settings.semantic_optimization.artifacts_dir
         if custom_settings.semantic_optimization
-        else Path("data/interim/semantic_optimization")
+        else custom_settings.paths.generated_prompt_file.parent
     )
     task_art_dir = artifacts_dir
 
@@ -330,7 +330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             artifacts_dir = (
                 settings.semantic_optimization.artifacts_dir
                 if settings.semantic_optimization
-                else Path("data/interim/semantic_optimization")
+                else settings.paths.generated_prompt_file.parent
             )
             baseline_prompt_path = settings.paths.baseline_prompt_file
             schema_path = settings.paths.schema_file

@@ -211,9 +211,12 @@ class RunContext:
         self.tier_4a_lm = tier_4a_lm
         self._tier_4a_adapter: Optional[Any] = None
 
-        self.artifacts_dir = (
-            Path(artifacts_dir) if artifacts_dir else Path("data/interim/semantic_optimization")
-        )
+        if artifacts_dir:
+            self.artifacts_dir = Path(artifacts_dir)
+        else:
+            from ae.core.config.paths_settings import PathsConfig
+
+            self.artifacts_dir = PathsConfig().generated_prompt_file.parent
         self.generated_prompt_path = (
             Path(generated_prompt_path)
             if generated_prompt_path

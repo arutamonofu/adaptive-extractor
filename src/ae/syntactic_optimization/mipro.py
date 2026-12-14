@@ -38,9 +38,12 @@ class CheckpointingMIPROv2(MIPROv2):
         super().__init__(*args, **kwargs)
         self.task_name = task_name
         self.cancel_event = cancel_event
-        self.checkpoint_dir = (
-            Path(checkpoint_dir) if checkpoint_dir else Path("data/processed/agents")
-        )
+        if checkpoint_dir:
+            self.checkpoint_dir = Path(checkpoint_dir)
+        else:
+            from ae.core.config.paths_settings import PathsConfig
+
+            self.checkpoint_dir = Path(PathsConfig().agents_dir)
         self.schema_hash = schema_hash
         self.instruction_hash = instruction_hash
 

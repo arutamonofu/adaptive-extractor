@@ -44,12 +44,14 @@ class ArtifactManager:
         Args:
             doc_name: PDF stem name (e.g., 'acsomega.2c06142').
             base_dir: Base directory for ingestion outputs. Defaults to
-                      'data/interim/ingestion'.
+                      active dataset's ``PathsConfig().ingestion_dir``.
             parse_visuals_subdir: Subdirectory name under doc artifact dir for
                                   Stage 04 parse_visuals artifacts.
         """
         if base_dir is None:
-            base_dir = Path("data/interim/ingestion")
+            from ae.core.config.paths_settings import PathsConfig
+
+            base_dir = PathsConfig().ingestion_dir
         subdir = (
             "04_parse_visuals"
             if parse_visuals_subdir is None
@@ -139,11 +141,7 @@ class ArtifactManager:
 
     @property
     def segment_and_crop_dir(self) -> Path:
-        primary = self.artifact_dir / "03_segment_and_crop_visuals_elements"
-        legacy = self.artifact_dir / "03_segment_and_crop_visuals_atoms"
-        if legacy.exists() and not primary.exists():
-            return legacy
-        return primary
+        return self.artifact_dir / "03_segment_and_crop_visuals_elements"
 
     @property
     def visuals_geom_dir(self) -> Path:
@@ -151,11 +149,7 @@ class ArtifactManager:
 
     @property
     def elements_geom_dir(self) -> Path:
-        primary = self.segment_and_crop_dir / "elements"
-        legacy = self.segment_and_crop_dir / "atoms"
-        if legacy.exists() and not primary.exists():
-            return legacy
-        return primary
+        return self.segment_and_crop_dir / "elements"
 
     @property
     def atoms_geom_dir(self) -> Path:
@@ -245,11 +239,7 @@ class ArtifactManager:
 
     @property
     def element_bboxes_dir(self) -> Path:
-        primary = self.elements_geom_dir / "bboxes"
-        legacy = self.segment_and_crop_dir / "atoms" / "bboxes"
-        if legacy.exists() and not primary.exists():
-            return legacy
-        return primary
+        return self.elements_geom_dir / "bboxes"
 
     @property
     def atom_bboxes_dir(self) -> Path:
@@ -258,11 +248,7 @@ class ArtifactManager:
 
     @property
     def element_crops_dir(self) -> Path:
-        primary = self.elements_geom_dir / "crops"
-        legacy = self.segment_and_crop_dir / "atoms" / "crops"
-        if legacy.exists() and not primary.exists():
-            return legacy
-        return primary
+        return self.elements_geom_dir / "crops"
 
     @property
     def atom_crops_dir(self) -> Path:
@@ -283,11 +269,7 @@ class ArtifactManager:
 
     @property
     def parsed_elements_dir(self) -> Path:
-        primary = self.parse_dir / "elements"
-        legacy = self.parse_dir / "atoms"
-        if legacy.exists() and not primary.exists():
-            return legacy
-        return primary
+        return self.parse_dir / "elements"
 
     @property
     def parsed_atoms_dir(self) -> Path:
@@ -508,9 +490,6 @@ class ArtifactManager:
         elif stage in ("segment_and_crop_visuals_elements", "segment_and_crop_visuals_atoms"):
             if self.segment_and_crop_dir.exists():
                 shutil.rmtree(self.segment_and_crop_dir)
-            legacy_dir = self.artifact_dir / "03_segment_and_crop_visuals_atoms"
-            if legacy_dir.exists() and legacy_dir != self.segment_and_crop_dir:
-                shutil.rmtree(legacy_dir)
             self.segment_and_crop_dir.mkdir(parents=True, exist_ok=True)
             self.visuals_geom_dir.mkdir(parents=True, exist_ok=True)
             self.visual_bboxes_dir.mkdir(parents=True, exist_ok=True)

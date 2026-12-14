@@ -1,6 +1,6 @@
 """Populate ground truth predicted columns from extracted JSON files.
 
-Matches extracted records from data/processed/extracted/*.json to Ground Truth rows
+Matches extracted records from data/processed/<dataset>/extracted/*.json to Ground Truth rows
 using RecordMatcher (Hungarian algorithm) and canonicalizes SMILES with rdkit.
 """
 
@@ -23,6 +23,7 @@ except ModuleNotFoundError:
 
 add_src_to_path()
 
+from ae.core.config.paths_settings import PathsConfig  # noqa: E402
 from ae.core.evaluation.matcher import RecordMatcher  # noqa: E402
 from ae.core.schema.validators import FieldValidatorSpec  # noqa: E402
 from ae.core.utils import atomic_write_text, normalize_document_key  # noqa: E402
@@ -222,16 +223,31 @@ def fill_predicted_csv(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fill GT CSV with extracted predictions.")
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Dataset profile name (defaults to PathsConfig.dataset)",
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help="Optional root directory for dataset inputs",
+    )
+    parser.add_argument(
         "--csv",
         type=Path,
-        default=Path("data/raw/ground_truth/Benzimidazole antibiotics_predicted.csv"),
-        help="Path to the GT predicted CSV file",
+        default=None,
+        help=(
+            "Path to the GT predicted CSV file "
+            "(defaults to active dataset ground_truth_predicted.csv)"
+        ),
     )
     parser.add_argument(
         "--extracted-dir",
         type=Path,
-        default=Path("data/processed/extracted"),
-        help="Directory containing extracted JSON files",
+        default=None,
+        help="Directory containing extracted JSON files (defaults to active dataset extracted_dir)",
     )
     parser.add_argument(
         "--output",
@@ -240,7 +256,12 @@ def main() -> None:
         help="Optional path to output CSV (defaults to overwriting --csv)",
     )
     args = parser.parse_args()
-    fill_predicted_csv(args.csv, args.extracted_dir, args.output)
+    paths = PathsConfig().resolve_dataset(dataset=args.dataset, dataset_root=args.dataset_root)
+    csv_path = args.csv or paths.ground_truth_file.with_name(
+        f"{paths.ground_truth_file.stem}_predicted.csv"
+    )
+    extracted_dir = args.extracted_dir or paths.extracted_dir
+    fill_predicted_csv(csv_path, extracted_dir, args.output)
 
 
 if __name__ == "__main__":

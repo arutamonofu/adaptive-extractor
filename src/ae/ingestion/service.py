@@ -301,7 +301,9 @@ class VisualParsingService:
         elif config and config.ingestion_dir:
             self.ingestion_dir = Path(config.ingestion_dir)
         else:
-            self.ingestion_dir = Path("data/interim/ingestion")
+            from ae.core.config.paths_settings import PathsConfig
+
+            self.ingestion_dir = PathsConfig().ingestion_dir
         cfg_subdir = getattr(getattr(config, "execution", None), "parse_visuals_subdir", None)
         self.parse_visuals_subdir = (
             parse_visuals_subdir or cfg_subdir or "04_parse_visuals"
@@ -311,15 +313,10 @@ class VisualParsingService:
         self._client_lock = threading.Lock()
 
     def _resolve_pdf_dir(self) -> Path:
-        """Resolve directory containing input PDFs."""
-        candidates = [
-            Path("data/raw/pdfs"),
-            Path("data/raw"),
-        ]
-        for c in candidates:
-            if c.exists() and c.is_dir():
-                return c
-        return Path("data/raw/pdfs")
+        """Resolve directory containing input PDFs via active dataset PathsConfig."""
+        from ae.core.config.paths_settings import PathsConfig
+
+        return PathsConfig().pdf_dir
 
     @property
     def client(self) -> GeminiClient:
@@ -363,23 +360,19 @@ class VisualParsingService:
         candidates = [
             self.pdf_dir / f"{clean_id}.pdf",
             self.pdf_dir / f"{doc_id}.pdf",
-            Path("data/raw/pdfs") / f"{clean_id}.pdf",
-            Path("data/raw") / f"{clean_id}.pdf",
             Path(doc_id),
         ]
         for c in candidates:
             if c.exists() and c.is_file():
                 return c.resolve()
 
-        # Case-insensitive fallback search
+        # Case-insensitive fallback search within configured dataset pdf_dir
         clean_lower = clean_id.lower()
         target_pdf_name = f"{clean_lower}.pdf"
-        search_dirs = [self.pdf_dir, Path("data/raw/pdf"), Path("data/raw/pdfs"), Path("data/raw")]
-        for d in search_dirs:
-            if d.exists() and d.is_dir():
-                for f in d.iterdir():
-                    if f.is_file() and f.name.lower() == target_pdf_name:
-                        return f.resolve()
+        if self.pdf_dir.exists() and self.pdf_dir.is_dir():
+            for f in self.pdf_dir.iterdir():
+                if f.is_file() and f.name.lower() == target_pdf_name:
+                    return f.resolve()
 
         raise FileNotFoundError(
             f"Could not locate PDF file for doc_id='{doc_id}' in {self.pdf_dir}"

@@ -964,9 +964,15 @@ class ExtractionGraph:
         self.service = service
         self.max_tool_iterations = max_tool_iterations
         self.max_visual_attempts = max(1, int(max_visual_attempts))
-        self.ingestion_dir = (
-            Path(ingestion_dir) if ingestion_dir else Path("data/interim/ingestion")
-        )
+        if ingestion_dir:
+            self.ingestion_dir = Path(ingestion_dir)
+        else:
+            from ae.core.config.paths_settings import PathsConfig
+
+            self.ingestion_dir = PathsConfig().resolve_dataset(
+                dataset=self.dataset,
+                dataset_root=self.dataset_root,
+            ).ingestion_dir
         self.document_repo = DocumentRepository(self.ingestion_dir)
         self.max_retries = max(0, int(max_retries))
         self.retry_delay = max(0.0, float(retry_delay))

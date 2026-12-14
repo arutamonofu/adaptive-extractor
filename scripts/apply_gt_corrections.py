@@ -15,6 +15,15 @@ from typing import Dict, Iterable, List, Tuple
 
 from rdkit import Chem
 
+try:
+    from _bootstrap import add_src_to_path
+except ModuleNotFoundError:
+    from scripts._bootstrap import add_src_to_path
+
+add_src_to_path()
+
+from ae.core.config.paths_settings import PathsConfig  # noqa: E402
+
 LOCAL_COLUMNS = [
     "pdf",
     "smiles",
@@ -336,14 +345,28 @@ def write_csv(path: Path, fieldnames: Iterable[str], rows: List[Dict[str, str]])
 def main() -> None:
     parser = argparse.ArgumentParser(description="Apply verified GT corrections.")
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Dataset profile name (defaults to PathsConfig.dataset)",
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=None,
+        help="Optional root directory for dataset inputs",
+    )
+    parser.add_argument(
         "--input",
         type=Path,
-        default=Path("data/raw/ground_truth/Benzimidazole antibiotics.csv"),
+        default=None,
+        help="Path to source ground truth CSV (defaults to active dataset ground_truth_file)",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("data/raw/ground_truth/Benzimidazole antibiotics_corrected.csv"),
+        default=None,
+        help="Path to corrected CSV (defaults to active dataset ground_truth_corrected.csv)",
     )
     parser.add_argument(
         "--val-extracted",
@@ -364,8 +387,13 @@ def main() -> None:
         help="Path to write Google Sheets formatted corrected CSV",
     )
     args = parser.parse_args()
+    paths = PathsConfig().resolve_dataset(dataset=args.dataset, dataset_root=args.dataset_root)
+    input_path = args.input or paths.ground_truth_file
+    output_path = args.output or paths.ground_truth_file.with_name(
+        f"{paths.ground_truth_file.stem}_corrected.csv"
+    )
 
-    gt_rows = load_csv(args.input)
+    gt_rows = load_csv(input_path)
     val_ext = load_csv(args.val_extracted)
     train_ext = load_csv(args.train_extracted)
 
@@ -403,13 +431,13 @@ def main() -> None:
         }
         gs_rows.append(gs_row)
 
-    write_csv(args.output, LOCAL_COLUMNS, all_rows)
+    write_csv(output_path, LOCAL_COLUMNS, all_rows)
     write_csv(args.gs_output, GS_COLUMNS, gs_rows)
 
     print(
         f"Success: {len(gt_rows)} -> {len(all_rows)} rows "
         f"(deleted={deleted_count}, added={len(added_rows)}). "
-        f"Saved {args.output} and {args.gs_output}."
+        f"Saved {output_path} and {args.gs_output}."
     )
 
 
