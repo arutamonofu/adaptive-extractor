@@ -495,22 +495,22 @@ def _split_config(src_path: Path, dest_dir: Path, overrides: dict = None) -> Pat
         "circuit_breaker": data.get("circuit_breaker", {})
     }
     (dest_dir / "core.yaml").write_text(yaml.dump(core_data), encoding="utf-8")
-    
+
     # 2. ingestion.yaml
     ingestion_data = {
         "ingestion": data.get("ingestion", data.get("parsing", {}))
     }
     (dest_dir / "ingestion.yaml").write_text(yaml.dump(ingestion_data), encoding="utf-8")
-    
+
     # 3. syntactic_optimization.yaml
     opt_data = dict(data.get("syntactic_optimization", data.get("optimization", {})))
     if "llm" in data and "llm" not in opt_data:
         opt_data["llm"] = data["llm"]
-    optimization_data = {
-        "syntactic_optimization": opt_data
-    }
-    (dest_dir / "syntactic_optimization.yaml").write_text(yaml.dump(optimization_data), encoding="utf-8")
-    
+    optimization_data = {"syntactic_optimization": opt_data}
+    (dest_dir / "syntactic_optimization.yaml").write_text(
+        yaml.dump(optimization_data), encoding="utf-8"
+    )
+
     # 4. extraction.yaml
     task_data = dict(data.get("task", {}))
     if "initial_instruction_file" in task_data:
@@ -523,13 +523,15 @@ def _split_config(src_path: Path, dest_dir: Path, overrides: dict = None) -> Pat
         "task": task_data
     }
     (dest_dir / "extraction.yaml").write_text(yaml.dump(extraction_data), encoding="utf-8")
-    
+
     # 5. semantic_optimization.yaml
     re_data = dict(data.get("semantic_optimization", data.get("re", {})))
     if "model" not in re_data and "llm" in data and "teacher" in data["llm"]:
         re_data["model"] = data["llm"]["teacher"]
-    (dest_dir / "semantic_optimization.yaml").write_text(yaml.dump({"semantic_optimization": re_data}), encoding="utf-8")
-    
+    (dest_dir / "semantic_optimization.yaml").write_text(
+        yaml.dump({"semantic_optimization": re_data}), encoding="utf-8"
+    )
+
     return dest_dir
 
 
@@ -563,15 +565,18 @@ def config_with_instruction_file(
         Path to config directory.
     """
     config_dir = tmp_path / "config"
-    
+
     # Create instruction file in task directory
     task_name = "test"  # Matches template
     instruction_file = tmp_path / "config" / "tasks" / task_name / "generated_instruction.txt"
     instruction_file.parent.mkdir(parents=True, exist_ok=True)
     instruction_file.write_text("Test instruction")
-    
+
     # Also write a dummy schema.yaml so validator passes
-    (instruction_file.parent / "schema.yaml").write_text("name: test\nfields:\n  a: str\ncompare_fields: [a]\nfloat_tolerance: 0.05\n", encoding="utf-8")
+    (instruction_file.parent / "schema.yaml").write_text(
+        "name: test\nfields:\n  a: str\ncompare_fields: [a]\nfloat_tolerance: 0.05\n",
+        encoding="utf-8",
+    )
 
     # Load template and split it
     _split_config(llm_config_template_path, config_dir)
@@ -733,7 +738,7 @@ circuit_breaker:
     # Write monolithic temporary file
     temp_yaml = tmp_path / "temp_mono.yaml"
     temp_yaml.write_text(config_content, encoding="utf-8")
-    
+
     config_dir = tmp_path / "config"
     _split_config(temp_yaml, config_dir)
     return config_dir
@@ -1083,6 +1088,6 @@ circuit_breaker:
     # Write monolithic temporary file
     temp_yaml = tmp_path / "temp_mono.yaml"
     temp_yaml.write_text(yaml_content, encoding="utf-8")
-    
+
     _split_config(temp_yaml, config_dir)
     return config_dir

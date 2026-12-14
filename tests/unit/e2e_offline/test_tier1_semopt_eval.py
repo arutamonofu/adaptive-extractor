@@ -1315,11 +1315,32 @@ def test_f4_recomputing_columns_json_updates_sha256_sidecars(
     ws = _setup_minimal_semopt_workspace(tmp_path, resume=True)
     ctx: RunContext = ws["ctx"]
     _seed_pos_neg_artifacts(ctx, ws["doc_ids"], ws["fields"])
-    dspy_predict_router(_default_semopt_routes(ws["fields"]))
+    routes = _default_semopt_routes(ws["fields"])
+    base_col_gen = routes[ColumnGeneralization]
+
+    def _sidecar_aware_col_gen(**kwargs: Any) -> Any:
+        if "SIDECAR_UPDATE_CORE" in kwargs.get("consolidated_policy", ""):
+            f_name = kwargs["field_name"]
+            return SimpleNamespace(
+                generalization=GeneralizedColumnsOutput(
+                    Semantic_Core_generalized=f"Updated semantic core for {f_name}",
+                    Analytical_and_Binding_Policy=f"Updated binding policy for {f_name}",
+                    Instructions=ColumnInstructions(
+                        Column_Inclusion_Instructions=[f"Extract updated {f_name} accurately."],
+                        Column_Exclusion_Instructions=[],
+                        Transformation_Instructions=[],
+                    ),
+                )
+            )
+        return base_col_gen(**kwargs)
+
+    routes[ColumnGeneralization] = _sidecar_aware_col_gen
+    router = dspy_predict_router(routes)
 
     with dspy.context(lm=ws["lm"]):
         ctx.current_iteration = 1
         run_generalization(ctx)
+        col_calls_before = len(router.calls_by_signature["ColumnGeneralization"])
 
         col_json_path = ctx.artifacts.get_path(
             "generalization", "columns", "value.json", iteration=1
@@ -1327,6 +1348,7 @@ def test_f4_recomputing_columns_json_updates_sha256_sidecars(
         sha_sidecar = col_json_path.with_suffix(".json.sha256")
         assert col_json_path.exists()
         assert sha_sidecar.exists()
+        content_before = col_json_path.read_text(encoding="utf-8")
         digest_before = sha_sidecar.read_text(encoding="utf-8").strip()
         assert len(digest_before) == 64
 
@@ -1342,7 +1364,11 @@ def test_f4_recomputing_columns_json_updates_sha256_sidecars(
         )
 
         run_generalization(ctx)
+        content_after = col_json_path.read_text(encoding="utf-8")
         digest_after = sha_sidecar.read_text(encoding="utf-8").strip()
+        assert len(router.calls_by_signature["ColumnGeneralization"]) > col_calls_before
+        assert content_after != content_before
+        assert "Updated semantic core for value" in content_after
         assert len(digest_after) == 64
         assert digest_after != digest_before
 

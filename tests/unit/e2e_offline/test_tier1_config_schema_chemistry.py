@@ -1398,3 +1398,74 @@ def test_f15_config_schema_yaml_hash_and_load_schema_complete() -> None:
     assert bundle.output_model is not None
     assert bundle.signature is not None
     assert callable(bundle.row_converter)
+
+
+def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-101/BUG-104: Pydantic defaults match config/*.yaml across extraction, semopt, core."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-offline-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-offline-key")
+
+    from ae.core.config.optimization_settings import (
+        ExtractionConfig,
+        ExtractionExecutionConfig,
+        SemanticOptimizationConfig,
+        SemanticOptimizationExecutionConfig,
+    )
+    from ae.semantic_optimization.graph import SemanticOptimizationGraph
+    from ae.semantic_optimization.use_case import SemanticOptimizationRequest
+
+    settings = Settings.load(config_path=REPO_ROOT / "config", load_env_file=False)
+
+    # 1. ExtractionExecutionConfig parity with config/extraction.yaml
+    ext_def = ExtractionExecutionConfig()
+    ext_yaml = settings.extraction.execution
+    assert ext_def.max_tool_iterations == ext_yaml.max_tool_iterations == 8
+    assert ext_def.enable_source_tracking is ext_yaml.enable_source_tracking is True
+    assert ext_def.include_schema_descriptions is ext_yaml.include_schema_descriptions is True
+    assert ExtractionConfig().enable_source_tracking is True
+
+    # 2. SemanticOptimizationExecutionConfig / Request / Graph parity with
+    # config/semantic_optimization.yaml
+    sem_def = SemanticOptimizationExecutionConfig()
+    sem_cfg_def = SemanticOptimizationConfig()
+    sem_yaml = settings.semantic_optimization.execution
+    assert sem_def.f1_threshold == sem_yaml.f1_threshold == 0.98
+    assert sem_def.step_size == sem_yaml.step_size == 4
+    assert sem_def.selection_metric == sem_yaml.selection_metric == "micro_f1"
+    assert sem_cfg_def.f1_threshold == 0.98
+    assert sem_cfg_def.step_size == 4
+    assert sem_cfg_def.selection_metric == "micro_f1"
+
+    migrated = SemanticOptimizationConfig.model_validate({"f1_threshold": 0.98})
+    assert migrated.step_size == 4
+    assert migrated.selection_metric == "micro_f1"
+
+    req = SemanticOptimizationRequest(
+        task_name="t",
+        doc_ids=["d1"],
+        gt_path=Path("gt.csv"),
+        ingestion_dir=Path("ing"),
+        baseline_prompt_path=Path("base.txt"),
+        schema_path=Path("schema.yaml"),
+    )
+    assert req.f1_threshold == 0.98
+    assert req.step_size == 4
+    assert req.selection_metric == "micro_f1"
+
+    import inspect
+
+    sig = inspect.signature(SemanticOptimizationGraph.__init__)
+    assert sig.parameters["f1_threshold"].default == 0.98
+
+    # 3. core.yaml explicitly lists generated_schema_file, chart_prompt_file, config_dir
+    core_raw = yaml.safe_load((REPO_ROOT / "config" / "core.yaml").read_text(encoding="utf-8"))
+    paths_raw = core_raw.get("paths", {})
+    for key in ("generated_schema_file", "chart_prompt_file", "config_dir"):
+        assert key in paths_raw
+    paths_def = PathsConfig()
+    assert Path(paths_raw["config_dir"]) == paths_def.config_dir
+    assert Path(paths_raw["chart_prompt_file"]) == paths_def.chart_prompt_file
+    assert Path(paths_raw["generated_schema_file"]) == paths_def.generated_schema_file
+
