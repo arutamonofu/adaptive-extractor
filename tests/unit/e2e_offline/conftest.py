@@ -71,7 +71,9 @@ from ae.ingestion.parsers.gemini.client import GeminiClient
 # ============================================================================
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PROTECTED_AGENT_REL_PATH = Path("data/processed/agents/agent_20261126_155927.json")
+PROTECTED_AGENT_REL_PATH = Path(
+    "data/processed/benzimidazole_antibiotics/agents/agent_20261126_155927.json"
+)
 PROTECTED_AGENT_PATH = REPO_ROOT / PROTECTED_AGENT_REL_PATH
 PROTECTED_AGENT_SHA256 = "8739996a80c9a24d77070cd5b2a46efeadc30c624f331d5bd532f6e749716d3b"
 

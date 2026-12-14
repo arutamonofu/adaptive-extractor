@@ -264,12 +264,13 @@ circuit_breaker:
     ):
         from ae.core.config.paths_settings import PathsConfig
 
-        # 1. Traversal rejection
-        for bad_ds in ("../escape", "a/b", r"a\b", ".", "..", "foo..bar"):
+        # 1. Traversal and empty/None rejection
+        for bad_ds in ("../escape", "a/b", r"a\b", ".", "..", "foo..bar", "", "   ", None):
             with pytest.raises(ValueError, match="Invalid dataset name"):
                 PathsConfig(dataset=bad_ds)
-            with pytest.raises(ValueError, match="Invalid dataset name"):
-                PathsConfig().resolve_dataset(dataset=bad_ds)
+            if bad_ds is not None:
+                with pytest.raises(ValueError, match="Invalid dataset name"):
+                    PathsConfig().resolve_dataset(dataset=bad_ds)
 
         # 2. Conventional layout discovery (pdfs/, single csv, splits.json, optional schema/prompt)
         ds_root = tmp_path / "custom_ds"
@@ -310,8 +311,9 @@ circuit_breaker:
 
         # 4. Settings.load(dataset=...) & Settings.apply_dataset sync semantic_optimization paths
         base_settings = Settings.load(load_env_file=False)
-        assert base_settings.paths.dataset is None
+        assert base_settings.paths.dataset == "benzimidazole_antibiotics"
         assert base_settings.paths.agents_dir.name == "agents"
+        assert "benzimidazole_antibiotics" in base_settings.paths.agents_dir.parts
 
         ds_settings = Settings.load(load_env_file=False, dataset="unit_iso_ds")
         assert ds_settings.paths.dataset == "unit_iso_ds"

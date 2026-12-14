@@ -421,9 +421,9 @@ def test_scenario1_narrow_organic_markush_and_iupac_pipeline(
         },
     )
 
-    # F5: Dataset isolation & backward-compat default check
+    # F5: Dataset isolation & default dataset check
     base_settings = Settings.load(config_path=cfg_dir, load_env_file=False)
-    assert base_settings.paths.dataset is None
+    assert base_settings.paths.dataset == "benzimidazole_antibiotics"
     isolated_settings = base_settings.apply_dataset(
         "synth_org_markush",
         dataset_root=ds["dataset_root"],

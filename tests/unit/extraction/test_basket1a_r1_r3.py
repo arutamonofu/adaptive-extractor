@@ -144,9 +144,15 @@ class TestR1InstructionRollbackGuard:
         assert loaded_override.prog.predict.signature.instructions == "OLD few-shot prompt"
 
     def test_real_backup_agent_20261126_never_downgrades_generated_instruction(self):
-        agent_path = Path("data/processed/agents/agent_20261126_155927.json")
-        schema_path = Path("data/interim/semantic_optimization/generated_schema.yaml")
-        instr_path = Path("data/interim/semantic_optimization/generated_instruction.txt")
+        agent_path = Path(
+            "data/processed/benzimidazole_antibiotics/agents/agent_20261126_155927.json"
+        )
+        schema_path = Path(
+            "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_schema.yaml"
+        )
+        instr_path = Path(
+            "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_instruction.txt"
+        )
         if not (agent_path.exists() and schema_path.exists() and instr_path.exists()):
             pytest.skip("Real project agent/schema/instruction files not present")
 
@@ -413,7 +419,7 @@ class TestR2AndR3Fixes:
         expected_choices = ["=", ">", "<", "≥", "≤", ">=", "<="]
         for rel in (
             "config/schema.yaml",
-            "data/interim/semantic_optimization/generated_schema.yaml",
+            "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_schema.yaml",
         ):
             p = Path(rel)
             if not p.exists():

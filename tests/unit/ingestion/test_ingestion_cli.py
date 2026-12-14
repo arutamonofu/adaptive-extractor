@@ -143,19 +143,18 @@ def test_ingestion_cli_default_dataset_none_is_backward_compatible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config_dir = tmp_path / "config"
-    global_raw = tmp_path / "global_raw"
-    global_raw.mkdir(parents=True, exist_ok=True)
-    (global_raw / "legacy.pdf").write_bytes(b"%PDF-1.4\n")
-    global_interim = tmp_path / "global_interim"
-    _write_test_config_dir(
-        config_dir, global_raw, global_interim, tmp_path / "datasets"
-    )
+    shutil.copytree(_REPO_CONFIG_DIR, config_dir, dirs_exist_ok=True)
+    ds_name = "benzimidazole_antibiotics"
+    ds_pdfs = tmp_path / "data" / "datasets" / ds_name / "pdf"
+    ds_pdfs.mkdir(parents=True, exist_ok=True)
+    (ds_pdfs / "default_ds.pdf").write_bytes(b"%PDF-1.4\n")
+    expected_interim = tmp_path / "data" / "interim" / ds_name / "ingestion"
 
     captured_requests: list[object] = []
     monkeypatch.setattr(
         ingestion_cli,
         "IngestDocumentsUseCase",
-        _fake_use_case(captured_requests, "legacy.pdf"),
+        _fake_use_case(captured_requests, "default_ds.pdf"),
     )
     monkeypatch.setattr(
         sys,
@@ -168,5 +167,5 @@ def test_ingestion_cli_default_dataset_none_is_backward_compatible(
     assert exc_info.value.code == 0
     assert len(captured_requests) == 1
     req = captured_requests[0]
-    assert [p.name for p in req.input_paths] == ["legacy.pdf"]
-    assert req.output_dir.resolve() == global_interim.resolve()
+    assert [p.name for p in req.input_paths] == ["default_ds.pdf"]
+    assert req.output_dir.resolve() == expected_interim.resolve()

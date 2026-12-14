@@ -127,21 +127,40 @@ def test_f5_settings_apply_dataset_syncs_ingestion_and_semopt(tmp_path: Path) ->
 def test_f5_dataset_none_preserves_core_yaml_backward_compatibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Default Settings.load() without --dataset resolves core.yaml dataset contract."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-offline-key")
     settings = Settings.load(config_path=REPO_ROOT / "config", load_env_file=False)
 
-    assert settings.paths.dataset is None
+    assert settings.paths.dataset == "benzimidazole_antibiotics"
     assert settings.paths.dataset_root is None
-    assert settings.paths.pdf_dir == REPO_ROOT / "data" / "raw" / "pdf"
-    assert settings.paths.ingestion_dir == REPO_ROOT / "data" / "interim" / "ingestion"
-    assert settings.paths.agents_dir == REPO_ROOT / "data" / "processed" / "agents"
-    assert settings.paths.extracted_dir == REPO_ROOT / "data" / "processed" / "extracted"
+    assert settings.paths.pdf_dir == (
+        REPO_ROOT / "data" / "datasets" / "benzimidazole_antibiotics" / "pdf"
+    )
+    assert settings.paths.ingestion_dir == (
+        REPO_ROOT / "data" / "interim" / "benzimidazole_antibiotics" / "ingestion"
+    )
+    assert settings.paths.agents_dir == (
+        REPO_ROOT / "data" / "processed" / "benzimidazole_antibiotics" / "agents"
+    )
+    assert settings.paths.extracted_dir == (
+        REPO_ROOT / "data" / "processed" / "benzimidazole_antibiotics" / "extracted"
+    )
     assert settings.paths.schema_file == REPO_ROOT / "config" / "schema.yaml"
     assert settings.paths.ground_truth_file == (
-        REPO_ROOT / "data" / "raw" / "ground_truth" / "Benzimidazole antibiotics_corrected.csv"
+        REPO_ROOT
+        / "data"
+        / "datasets"
+        / "benzimidazole_antibiotics"
+        / "ground_truth"
+        / "ground_truth.csv"
     )
     assert settings.paths.splits_file == (
-        REPO_ROOT / "data" / "raw" / "splits" / "Benzimidazole antibiotics.json"
+        REPO_ROOT
+        / "data"
+        / "datasets"
+        / "benzimidazole_antibiotics"
+        / "sampling"
+        / "splits.json"
     )
 
     unchanged = settings.paths.resolve_dataset(dataset=None, dataset_root=None)
@@ -1459,13 +1478,40 @@ def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     sig = inspect.signature(SemanticOptimizationGraph.__init__)
     assert sig.parameters["f1_threshold"].default == 0.98
 
-    # 3. core.yaml explicitly lists generated_schema_file, chart_prompt_file, config_dir
+    # 3. core.yaml and semantic_optimization.yaml match PathsConfig & SemOpt defaults
     core_raw = yaml.safe_load((REPO_ROOT / "config" / "core.yaml").read_text(encoding="utf-8"))
     paths_raw = core_raw.get("paths", {})
-    for key in ("generated_schema_file", "chart_prompt_file", "config_dir"):
+    for key in (
+        "dataset",
+        "pdf_dir",
+        "ground_truth_file",
+        "splits_file",
+        "ingestion_dir",
+        "generated_prompt_file",
+        "generated_schema_file",
+        "agents_dir",
+        "extracted_dir",
+        "chart_prompt_file",
+        "config_dir",
+    ):
         assert key in paths_raw
     paths_def = PathsConfig()
+    assert paths_raw["dataset"] == paths_def.dataset
     assert Path(paths_raw["config_dir"]) == paths_def.config_dir
     assert Path(paths_raw["chart_prompt_file"]) == paths_def.chart_prompt_file
+    assert Path(paths_raw["pdf_dir"]) == paths_def.pdf_dir
+    assert Path(paths_raw["ground_truth_file"]) == paths_def.ground_truth_file
+    assert Path(paths_raw["splits_file"]) == paths_def.splits_file
+    assert Path(paths_raw["ingestion_dir"]) == paths_def.ingestion_dir
+    assert Path(paths_raw["generated_prompt_file"]) == paths_def.generated_prompt_file
     assert Path(paths_raw["generated_schema_file"]) == paths_def.generated_schema_file
+    assert Path(paths_raw["agents_dir"]) == paths_def.agents_dir
+    assert Path(paths_raw["extracted_dir"]) == paths_def.extracted_dir
+
+    sem_raw = yaml.safe_load(
+        (REPO_ROOT / "config" / "semantic_optimization.yaml").read_text(encoding="utf-8")
+    )
+    sem_exec_raw = sem_raw.get("semantic_optimization", {}).get("execution", {})
+    assert Path(sem_exec_raw["artifacts_dir"]) == sem_def.artifacts_dir
+    assert Path(sem_exec_raw["corrected_gt_file"]) == sem_def.corrected_gt_file
 

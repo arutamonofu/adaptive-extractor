@@ -294,7 +294,14 @@ class TestCheckpointingMIPROv2:
         teleprompter._save_checkpoint(mock_program, 0.95, params={"param1": 1})
 
         # Verify it saved
-        checkpoint_path = tmp_path / "data" / "processed" / "agents" / "test_task_checkpoint.json"
+        checkpoint_path = (
+            tmp_path
+            / "data"
+            / "processed"
+            / "benzimidazole_antibiotics"
+            / "agents"
+            / "test_task_checkpoint.json"
+        )
         assert checkpoint_path.exists()
 
         import json
