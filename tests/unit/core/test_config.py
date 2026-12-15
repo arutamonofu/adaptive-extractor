@@ -311,9 +311,9 @@ circuit_breaker:
 
         # 4. Settings.load(dataset=...) & Settings.apply_dataset sync semantic_optimization paths
         base_settings = Settings.load(load_env_file=False)
-        assert base_settings.paths.dataset == "benzimidazole_antibiotics"
+        assert base_settings.paths.dataset == "chelate_metal_complexes"
         assert base_settings.paths.agents_dir.name == "agents"
-        assert "benzimidazole_antibiotics" in base_settings.paths.agents_dir.parts
+        assert "chelate_metal_complexes" in base_settings.paths.agents_dir.parts
 
         ds_settings = Settings.load(load_env_file=False, dataset="unit_iso_ds")
         assert ds_settings.paths.dataset == "unit_iso_ds"

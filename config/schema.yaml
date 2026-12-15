@@ -1,47 +1,37 @@
-name: benzimidazole_antibiotics
+name: chelate_metal_complexes
 
 fields:
   compound_id:
     type: str
     required: false
-  smiles:
+  compound_name:
+    type: str
+    required: false
+  SMILES:
     type: str
     required: false
     validators:
       - name: smiles
+        params:
+          isomeric: false
         on_error: retry
-  target_type:
-    type: str
-    required: false
-  target_relation:
+  SMILES_type:
     type: str
     required: false
     choices:
-      - "="
-      - ">"
-      - "<"
-      - "≥"
-      - "≤"
-      - ">="
-      - "<="
-  target_value:
+      - "ligand"
+      - "environment"
+  metal:
     type: str
     required: false
-  target_units:
-    type: str
-    required: false
-  bacteria:
+  target:
     type: str
     required: false
 
 compare_fields:
-  - compound_id
-  - smiles
-  - target_type
-  - target_relation
-  - target_value
-  - target_units
-  - bacteria
+  - SMILES
+  - metal
+  - target
 
 float_tolerance: 0.05
 
