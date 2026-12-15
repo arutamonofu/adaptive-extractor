@@ -12,7 +12,7 @@ import yaml
 
 from ae.ingestion import cli as ingestion_cli
 
-_REPO_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
+_REPO_CONFIG_DIR = Path(__file__).resolve().parents[2] / "data" / "configs" / "frozen_project"
 
 
 def _write_test_config_dir(
@@ -144,7 +144,9 @@ def test_ingestion_cli_default_dataset_none_is_backward_compatible(
 ) -> None:
     config_dir = tmp_path / "config"
     shutil.copytree(_REPO_CONFIG_DIR, config_dir, dirs_exist_ok=True)
-    ds_name = "benzimidazole_antibiotics"
+    ds_name = yaml.safe_load((config_dir / "core.yaml").read_text(encoding="utf-8"))["paths"][
+        "dataset"
+    ]
     ds_pdfs = tmp_path / "data" / "datasets" / ds_name / "pdf"
     ds_pdfs.mkdir(parents=True, exist_ok=True)
     (ds_pdfs / "default_ds.pdf").write_bytes(b"%PDF-1.4\n")

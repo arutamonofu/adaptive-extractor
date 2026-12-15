@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 import pandas as pd
 import pytest
+import yaml
 
 # ============================================================================
 # Test Data Paths
@@ -1091,3 +1092,28 @@ circuit_breaker:
 
     _split_config(temp_yaml, config_dir)
     return config_dir
+
+
+# ---------------------------------------------------------------------------
+# Frozen project configuration (decouples tests from the production config/)
+# ---------------------------------------------------------------------------
+FROZEN_CONFIG_SRC = Path(__file__).parent / "data" / "configs" / "frozen_project"
+
+
+@pytest.fixture
+def frozen_config_dir(tmp_path: Path) -> Path:
+    """Copy of the frozen project config at ``tmp_path/config`` (project root = tmp_path)."""
+    dest = tmp_path / "config"
+    shutil.copytree(FROZEN_CONFIG_SRC, dest)
+    return dest
+
+
+@pytest.fixture
+def frozen_schema_path(frozen_config_dir: Path) -> Path:
+    return frozen_config_dir / "schema.yaml"
+
+
+@pytest.fixture
+def frozen_dataset_name(frozen_config_dir: Path) -> str:
+    raw = yaml.safe_load((frozen_config_dir / "core.yaml").read_text(encoding="utf-8"))
+    return raw["paths"]["dataset"]

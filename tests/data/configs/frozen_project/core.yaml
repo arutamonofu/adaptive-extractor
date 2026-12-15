@@ -1,0 +1,53 @@
+# Core Configuration for Adaptive Extractor
+version: 1
+
+# Project-wide metadata and logging settings
+project:
+  # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+  log_level: "INFO"
+
+# Directory and file system paths relative to the project root
+paths:
+  config_dir: "config"
+  schema_file: "config/schema.yaml"
+  baseline_prompt_file: "config/baseline_instruction.txt"
+  chart_prompt_file: "config/chart_instruction.txt"
+  dataset: "benzimidazole_antibiotics"
+  pdf_dir: "data/datasets/benzimidazole_antibiotics/pdf"
+  ground_truth_file: "data/datasets/benzimidazole_antibiotics/ground_truth/ground_truth.csv"
+  splits_file: "data/datasets/benzimidazole_antibiotics/sampling/splits.json"
+  ingestion_dir: "data/interim/benzimidazole_antibiotics/ingestion"
+  generated_prompt_file: "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_instruction.txt"
+  generated_schema_file: "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_schema.yaml"
+  agents_dir: "data/processed/benzimidazole_antibiotics/agents"
+  extracted_dir: "data/processed/benzimidazole_antibiotics/extracted"
+
+# Caching configurations for LLM responses
+cache:
+  # Maximum disk cache size in bytes (e.g. 30 GB)
+  disk_size_limit_bytes: 30000000000
+  # Maximum number of entries in memory cache
+  memory_max_entries: 1000000
+
+# Circuit breaker settings to protect against service outages
+circuit_breaker:
+  # Number of consecutive failures before tripping the circuit open
+  failure_threshold: 8
+  # Timeout in seconds to wait in open state before transitioning to half-open
+  reset_timeout: 30.0
+  # Maximum number of test calls permitted in half-open state
+  half_open_max_calls: 1
+
+# Independent Semantic Judge LLM (decoupled from extraction Student/Teacher models)
+semantic_judge:
+  provider: "api"
+  model: "google/gemma-4-31b-it"
+  temperature: 0.0
+  top_p: 0.9
+  timeout: 120
+  max_retries: 5
+  rate_limit_delay: 1.0
+  enable_cache: false
+  api:
+    max_tokens: 4096
+    base_url: "https://openrouter.ai/api/v1"

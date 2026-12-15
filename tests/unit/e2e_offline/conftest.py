@@ -19,6 +19,7 @@ Provides deterministic, zero-network stubs and workspace builders:
 
 import contextvars
 import hashlib
+import tempfile
 import json
 import re
 import shutil
@@ -71,11 +72,14 @@ from ae.ingestion.parsers.gemini.client import GeminiClient
 # ============================================================================
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PROTECTED_AGENT_REL_PATH = Path(
-    "data/processed/benzimidazole_antibiotics/agents/agent_20261126_155927.json"
-)
-PROTECTED_AGENT_PATH = REPO_ROOT / PROTECTED_AGENT_REL_PATH
-PROTECTED_AGENT_SHA256 = "8739996a80c9a24d77070cd5b2a46efeadc30c624f331d5bd532f6e749716d3b"
+# R8 guard operates on a self-contained synthetic agent file (no dependency on local data/).
+_PROTECTED_AGENT_CONTENT = b'{"agent": "protected-synthetic-backup", "version": 1}\n'
+PROTECTED_AGENT_REL_PATH = Path("data/processed/_protected/agents/agent_protected.json")
+_PROTECTED_AGENT_TMP_ROOT = Path(tempfile.mkdtemp(prefix="ae_r8_protected_"))
+PROTECTED_AGENT_PATH = _PROTECTED_AGENT_TMP_ROOT / PROTECTED_AGENT_REL_PATH
+PROTECTED_AGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+PROTECTED_AGENT_PATH.write_bytes(_PROTECTED_AGENT_CONTENT)
+PROTECTED_AGENT_SHA256 = hashlib.sha256(_PROTECTED_AGENT_CONTENT).hexdigest()
 
 
 def compute_file_sha256(path: Path) -> str:

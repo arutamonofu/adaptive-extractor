@@ -387,7 +387,7 @@ class TestDynamicModelValidation:
         )
 
         # 1. Production config/schema.yaml hashes remain strictly invariant
-        prod_cfg = load_schema_from_yaml("config/schema.yaml")
+        prod_cfg = load_schema_from_yaml("config/datasets/benzimidazole_antibiotics/schema.yaml")
         assert prod_cfg.get_schema_hash() == "671c8a3bda5c"
         assert prod_cfg.get_validation_hash() == "054f1f8076d2"
 

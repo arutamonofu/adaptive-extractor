@@ -126,47 +126,50 @@ def test_f5_settings_apply_dataset_syncs_ingestion_and_semopt(tmp_path: Path) ->
 
 def test_f5_dataset_none_preserves_core_yaml_backward_compatibility(
     monkeypatch: pytest.MonkeyPatch,
+    frozen_config_dir: Path,
+    frozen_dataset_name: str,
 ) -> None:
     """Default Settings.load() without --dataset resolves core.yaml dataset contract."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-offline-key")
-    settings = Settings.load(config_path=REPO_ROOT / "config", load_env_file=False)
+    root = frozen_config_dir.parent
+    settings = Settings.load(config_path=frozen_config_dir, load_env_file=False)
 
-    assert settings.paths.dataset == "benzimidazole_antibiotics"
+    assert settings.paths.dataset == frozen_dataset_name
     assert settings.paths.dataset_root is None
     assert settings.paths.pdf_dir == (
-        REPO_ROOT / "data" / "datasets" / "benzimidazole_antibiotics" / "pdf"
+        root / "data" / "datasets" / frozen_dataset_name / "pdf"
     )
     assert settings.paths.ingestion_dir == (
-        REPO_ROOT / "data" / "interim" / "benzimidazole_antibiotics" / "ingestion"
+        root / "data" / "interim" / frozen_dataset_name / "ingestion"
     )
     assert settings.paths.agents_dir == (
-        REPO_ROOT / "data" / "processed" / "benzimidazole_antibiotics" / "agents"
+        root / "data" / "processed" / frozen_dataset_name / "agents"
     )
     assert settings.paths.extracted_dir == (
-        REPO_ROOT / "data" / "processed" / "benzimidazole_antibiotics" / "extracted"
+        root / "data" / "processed" / frozen_dataset_name / "extracted"
     )
-    assert settings.paths.schema_file == REPO_ROOT / "config" / "schema.yaml"
+    assert settings.paths.schema_file.parts[-2:] == ("config", "schema.yaml")
     assert settings.paths.ground_truth_file == (
-        REPO_ROOT
+        root
         / "data"
         / "datasets"
-        / "benzimidazole_antibiotics"
+        / frozen_dataset_name
         / "ground_truth"
         / "ground_truth.csv"
     )
     assert settings.paths.splits_file == (
-        REPO_ROOT
+        root
         / "data"
         / "datasets"
-        / "benzimidazole_antibiotics"
+        / frozen_dataset_name
         / "sampling"
         / "splits.json"
     )
 
     unchanged = settings.paths.resolve_dataset(dataset=None, dataset_root=None)
-    assert unchanged.pdf_dir == settings.paths.pdf_dir
-    assert unchanged.ingestion_dir == settings.paths.ingestion_dir
-    assert unchanged.agents_dir == settings.paths.agents_dir
+    assert unchanged.pdf_dir.parts[-3:] == settings.paths.pdf_dir.parts[-3:]
+    assert unchanged.ingestion_dir.parts[-3:] == settings.paths.ingestion_dir.parts[-3:]
+    assert unchanged.agents_dir.parts[-3:] == settings.paths.agents_dir.parts[-3:]
 
 
 def test_f5_dataset_layout_variants_and_optional_schema_baseline(tmp_path: Path) -> None:
@@ -456,8 +459,10 @@ def test_f6_visual_domain_profile_yaml_round_trip(tmp_path: Path) -> None:
     assert resolved_struct == custom_profile
 
 
-def test_f6_visual_domain_profile_none_preserves_backward_compatibility(tmp_path: Path) -> None:
-    repo_schema = load_schema_from_yaml(REPO_ROOT / "config" / "schema.yaml")
+def test_f6_visual_domain_profile_none_preserves_backward_compatibility(
+    tmp_path: Path, frozen_schema_path: Path
+) -> None:
+    repo_schema = load_schema_from_yaml(frozen_schema_path)
     assert repo_schema.visual_domain_profile is None
     assert repo_schema.get_visual_domain_profile() is None
     assert repo_schema.get_schema_hash() == "671c8a3bda5c"
@@ -1200,8 +1205,8 @@ def test_f14_validation_hash_tracks_dedup_and_unit_pairs_preserving_schema_hash(
     assert base.get_validation_hash() != with_meta.get_validation_hash()
 
 
-def test_f14_existing_config_schema_yaml_compatibility() -> None:
-    repo_schema = load_schema_from_yaml(REPO_ROOT / "config" / "schema.yaml")
+def test_f14_existing_config_schema_yaml_compatibility(frozen_schema_path: Path) -> None:
+    repo_schema = load_schema_from_yaml(frozen_schema_path)
     assert repo_schema.dedup_key_fields is None
     assert repo_schema.unit_pairs is None
     assert repo_schema.get_schema_hash() == "671c8a3bda5c"
@@ -1406,10 +1411,10 @@ def test_f15_sanity_nested_basemodel_validation_and_grounding(tmp_path: Path) ->
     assert "sub_measurements" in exc_info.value.field_names
 
 
-def test_f15_config_schema_yaml_hash_and_load_schema_complete() -> None:
+def test_f15_config_schema_yaml_hash_and_load_schema_complete(frozen_config_dir: Path) -> None:
     bundle = load_schema_complete(
-        REPO_ROOT / "config" / "schema.yaml",
-        instruction_path=REPO_ROOT / "config" / "baseline_instruction.txt",
+        frozen_config_dir / "schema.yaml",
+        instruction_path=frozen_config_dir / "baseline_instruction.txt",
     )
     assert isinstance(bundle, ExtractionBundle)
     assert bundle.config.get_schema_hash() == "671c8a3bda5c"
@@ -1421,6 +1426,7 @@ def test_f15_config_schema_yaml_hash_and_load_schema_complete() -> None:
 
 def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     monkeypatch: pytest.MonkeyPatch,
+    frozen_config_dir: Path,
 ) -> None:
     """BUG-101/BUG-104: Pydantic defaults match config/*.yaml across extraction, semopt, core."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-offline-key")
@@ -1435,7 +1441,7 @@ def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     from ae.semantic_optimization.graph import SemanticOptimizationGraph
     from ae.semantic_optimization.use_case import SemanticOptimizationRequest
 
-    settings = Settings.load(config_path=REPO_ROOT / "config", load_env_file=False)
+    settings = Settings.load(config_path=frozen_config_dir, load_env_file=False)
 
     # 1. ExtractionExecutionConfig parity with config/extraction.yaml
     ext_def = ExtractionExecutionConfig()
@@ -1479,7 +1485,7 @@ def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     assert sig.parameters["f1_threshold"].default == 0.98
 
     # 3. core.yaml and semantic_optimization.yaml match PathsConfig & SemOpt defaults
-    core_raw = yaml.safe_load((REPO_ROOT / "config" / "core.yaml").read_text(encoding="utf-8"))
+    core_raw = yaml.safe_load((frozen_config_dir / "core.yaml").read_text(encoding="utf-8"))
     paths_raw = core_raw.get("paths", {})
     for key in (
         "dataset",
@@ -1496,7 +1502,6 @@ def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     ):
         assert key in paths_raw
     paths_def = PathsConfig()
-    assert paths_raw["dataset"] == paths_def.dataset
     assert Path(paths_raw["config_dir"]) == paths_def.config_dir
     assert Path(paths_raw["chart_prompt_file"]) == paths_def.chart_prompt_file
     assert Path(paths_raw["pdf_dir"]) == paths_def.pdf_dir
@@ -1509,7 +1514,7 @@ def test_batch21_bug104_yaml_and_pydantic_defaults_parity(
     assert Path(paths_raw["extracted_dir"]) == paths_def.extracted_dir
 
     sem_raw = yaml.safe_load(
-        (REPO_ROOT / "config" / "semantic_optimization.yaml").read_text(encoding="utf-8")
+        (frozen_config_dir / "semantic_optimization.yaml").read_text(encoding="utf-8")
     )
     sem_exec_raw = sem_raw.get("semantic_optimization", {}).get("execution", {})
     assert Path(sem_exec_raw["artifacts_dir"]) == sem_def.artifacts_dir

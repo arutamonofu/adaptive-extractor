@@ -415,21 +415,16 @@ class TestR2AndR3Fixes:
         assert settings.extraction.max_tool_iterations == 8
         assert settings.extraction.agent_thinking_level == "low"
 
-    def test_project_schemas_preserve_hash_and_declare_tools_and_choices(self):
+    def test_project_schemas_preserve_hash_and_declare_tools_and_choices(
+        self, frozen_schema_path
+    ):
         expected_choices = ["=", ">", "<", "≥", "≤", ">=", "<="]
-        for rel in (
-            "config/schema.yaml",
-            "data/interim/benzimidazole_antibiotics/semantic_optimization/generated_schema.yaml",
-        ):
-            p = Path(rel)
-            if not p.exists():
-                pytest.skip(f"{rel} not present")
-            cfg = load_schema_from_yaml(p)
-            assert cfg.get_schema_hash() == "671c8a3bda5c"
-            tool_names = [t.name for t in cfg.tools]
-            assert "assemble_markush_smiles" in tool_names
-            assert "resolve_iupac_to_smiles" in tool_names
-            assert cfg.fields["target_relation"].choices == expected_choices
+        cfg = load_schema_from_yaml(frozen_schema_path)
+        assert cfg.get_schema_hash() == "671c8a3bda5c"
+        tool_names = [t.name for t in cfg.tools]
+        assert "assemble_markush_smiles" in tool_names
+        assert "resolve_iupac_to_smiles" in tool_names
+        assert cfg.fields["target_relation"].choices == expected_choices
 
     def test_sanity_skips_sticky_default_value_but_catches_non_default_collapse(self):
         class DefaultRelationRecord(BaseModel):
