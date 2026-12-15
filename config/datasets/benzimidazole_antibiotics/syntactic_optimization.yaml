@@ -1,0 +1,84 @@
+# Syntactic Prompt Optimization Configuration (DSPy MIPROv2)
+# Autonomous configuration for syntactic prompt optimization, student trial execution, and teacher bootstrapping.
+
+syntactic_optimization:
+  # Optimization backend: "distill" (lightweight ErrorDrivenDistiller) or "mipro" (legacy MIPROv2)
+  optimizer: "distill"
+  distill_max_iterations: 4
+  distill_min_improvement: 0.005
+  distill_max_tool_demos: 3
+  distill_max_extraction_demos: 3
+  distill_max_patch_rules: 6
+  distill_cache_teacher_traces: true
+
+  # Total number of dataset examples to load for training/testing
+  total_load: 15
+  # Number of examples allocated to the training split
+  train_split: 9
+  # Number of prompt candidate instructions to generate per trial
+  num_candidates: 9
+  # Total number of optimization trial steps (rounds) to run
+  num_trials: 27
+
+  # DSPy Few-Shot Settings:
+  # Max bootstrapped/generated demonstrations (use 0 for zero-shot focus)
+  max_bootstrapped_demos: 0
+  # Max hand-labeled demonstrations to include in the prompt
+  max_labeled_demos: 1
+
+  # Evaluation Settings:
+  # Use mini-batching during validation/evaluation steps
+  minibatch: false
+  minibatch_size: 4
+  # Batch size for viewing data details in progress logs
+  view_data_batch_size: 1
+  # Threshold criteria value of target metric to trigger early stopping
+  metric_threshold: 1.0
+
+  # Candidate Generation Settings:
+  # Initial generation temperature for proposing prompt revisions
+  init_temperature: 1.0
+  # Random seed for reproducibility
+  random_seed: 42
+  # Enable LLM response caching during optimization
+  enable_cache: true
+  # Enable verbose progress logs for optimization steps
+  verbose: true
+  # Maximum allowed internal failures before aborting the run
+  max_errors: 3
+
+  # History Tracking Settings:
+  # Save full LLM prompt/response histories for each trial run
+  save_llm_history: true
+  # Enable LLM Semantic Judge during optimization evaluation
+  enable_semantic_judge: true
+
+  # Student & Teacher Language Models
+  llm:
+    # Student model: used for executing trials and semantic evaluation
+    student:
+      provider: "api"
+      model: "deepseek/deepseek-v4.1-flash"
+      temperature: 1.0
+      top_p: 0.9
+      enable_cache: true
+      timeout: 300
+      rate_limit_delay: 2.0
+      max_retries: 5
+      api:
+        max_tokens: 32768
+        base_url: "https://openrouter.ai/api/v1"
+
+    # Teacher model: high-capacity model used for proposal and demonstration generation
+    teacher:
+      provider: "gemini"
+      model: "gemini-3.8-flash"
+      temperature: 1.0
+      top_p: 0.95
+      enable_cache: true
+      timeout: 600
+      rate_limit_delay: 2.0
+      max_retries: 5
+      gemini:
+        max_output_tokens: 65536
+        thinking_level: "medium"
