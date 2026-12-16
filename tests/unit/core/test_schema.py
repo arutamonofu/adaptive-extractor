@@ -83,6 +83,58 @@ class TestRowConverterConfig:
         assert config.mapping["formula"] == ["formula", "name"]
         assert config.mapping["activity"] == ["activity"]
 
+    def test_get_column_names_uppercase_fallback_and_explicit_mapping_priority(self):
+        from ae.core.schema.config import RowConverterConfig
+
+        config = RowConverterConfig()
+        assert config.get_column_names("SMILES") == ["SMILES", "smiles"]
+        assert config.get_column_names("SMILES_type") == ["SMILES_type", "smiles_type"]
+        assert config.get_column_names("smiles") == ["smiles"]
+
+        mapped = RowConverterConfig(
+            mapping={"SMILES": ["custom_smiles"], "smiles": ["mapped_lower"]}
+        )
+        assert mapped.get_column_names("SMILES") == ["custom_smiles"]
+        assert mapped.get_column_names("smiles") == ["mapped_lower"]
+
+    def test_ground_truth_loader_reads_uppercase_fields_from_lowercased_csv(self, tmp_path):
+        import pandas as pd
+
+        from ae.core.schema.config import RowConverterConfig  # noqa: F401
+        from ae.core.schema.dynamic_models import create_all_models, create_row_converter
+        from ae.core.storage import load_ground_truth
+
+        cfg = SchemaConfig(
+            name="chelate_upper_fields",
+            fields={
+                "SMILES": FieldSpec(type=str, required=False),
+                "SMILES_type": FieldSpec(type=str, required=False),
+                "metal": FieldSpec(type=str, required=False),
+            },
+            compare_fields=["SMILES", "SMILES_type", "metal"],
+        )
+        record_model, _ = create_all_models(cfg)
+        converter = create_row_converter(cfg, record_model)
+
+        csv_path = tmp_path / "gt.csv"
+        pd.DataFrame(
+            [
+                {
+                    "pdf": "doc1.pdf",
+                    "SMILES": "CCO",
+                    "SMILES_type": "ligand",
+                    "metal": "Ga",
+                }
+            ]
+        ).to_csv(csv_path, index=False)
+
+        gt = load_ground_truth(csv_path, converter)
+        assert list(gt.keys()) == ["doc1"]
+        rec = gt["doc1"][0]
+        assert rec.SMILES == "CCO"
+        assert rec.SMILES_type == "ligand"
+        assert rec.metal == "Ga"
+
 
 @pytest.mark.unit
 class TestSchemaConfig:

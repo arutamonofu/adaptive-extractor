@@ -500,7 +500,11 @@ class RowConverterConfig:
         Returns:
             List of possible CSV column names in priority order.
         """
-        return self.mapping.get(field_name, [field_name])
+        if field_name in self.mapping:
+            return self.mapping[field_name]
+        if field_name != field_name.lower():
+            return [field_name, field_name.lower()]
+        return [field_name]
 
 
 @dataclass
