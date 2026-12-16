@@ -236,15 +236,15 @@ def test_crop_math_and_dpi_scaling(mock_config):
     # y0=80, x0=60, y1=240, x1=180 -> width=120pt, height=160pt
     clip, dpi = compute_crop_rect_and_dpi([100, 100, 300, 300], page_rect, crop_cfg)
 
-    # Padding added (0.05 * 600 = 30pt, 0.05 * 800 = 40pt)
-    assert clip.x0 == 60 - 30
-    assert clip.y0 == 80 - 40
-    assert clip.x1 == 180 + 30
-    assert clip.y1 == 240 + 40
+    # Padding is computed from the visual bbox itself (5% of 120pt x 160pt)
+    assert clip.x0 == pytest.approx(60 - 6)
+    assert clip.y0 == pytest.approx(80 - 8)
+    assert clip.x1 == pytest.approx(180 + 6)
+    assert clip.y1 == pytest.approx(240 + 8)
 
-    # Long side pt = 160 + 80 = 240 pt
-    # min_long_side_px = 2000 -> 2000 * 72 / 240 = 600 DPI
-    assert dpi == 600
+    # Clipped bbox long side = 160 + 16 = 176 pt
+    # min_long_side_px = 2000 -> int(2000 * 72 / 176) = 818 DPI
+    assert dpi == 818
 
     # Test upscale disabled
     mock_config.gemini.crop.upscale.enabled = False

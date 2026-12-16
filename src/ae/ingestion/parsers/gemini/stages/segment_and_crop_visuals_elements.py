@@ -392,8 +392,10 @@ def compute_crop_rect_and_dpi(
     y1 = page_rect.y0 + (ymax / 1000.0) * h
 
     padding_ratio = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
-    pad_x = padding_ratio * w
-    pad_y = padding_ratio * h
+    bbox_w = max(x1 - x0, 0.0)
+    bbox_h = max(y1 - y0, 0.0)
+    pad_x = padding_ratio * bbox_w
+    pad_y = padding_ratio * bbox_h
 
     clip_rect = fitz.Rect(
         max(page_rect.x0, x0 - pad_x),
