@@ -256,6 +256,7 @@ def build_stage_fingerprint(
     )
     return {
         "stage": "parse_visuals",
+        "oracle_logic_version": 2,
         "parse_visuals_subdir": resolved_subdir,
         "table": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "table")),
         "chart": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "chart")),

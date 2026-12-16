@@ -10,6 +10,10 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from ae.core.schema.domain_validators.chemistry import (
+    _has_coordination_metal_atom,
+    _has_metal_atom,
+)
 from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, ChemicalEntity
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
@@ -255,8 +259,14 @@ def _call_chembl_detailed(
     severity_threshold: int,
     exempt_macrocycles: bool,
     exempt_carbenes: bool,
+    allow_coordination_complexes: bool = False,
 ) -> list[tuple[int, str]]:
-    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+    if (
+        severity_threshold == 5
+        and not exempt_macrocycles
+        and not exempt_carbenes
+        and not allow_coordination_complexes
+    ):
         return check_chembl_structure_detailed(mol)
     try:
         return check_chembl_structure_detailed(
@@ -264,9 +274,18 @@ def _call_chembl_detailed(
             severity_threshold=severity_threshold,
             exempt_macrocycles=exempt_macrocycles,
             exempt_carbenes=exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
         )
     except TypeError:
-        return check_chembl_structure_detailed(mol)
+        try:
+            return check_chembl_structure_detailed(
+                mol,
+                severity_threshold=severity_threshold,
+                exempt_macrocycles=exempt_macrocycles,
+                exempt_carbenes=exempt_carbenes,
+            )
+        except TypeError:
+            return check_chembl_structure_detailed(mol)
 
 
 def _call_chembl_simple(
@@ -275,8 +294,14 @@ def _call_chembl_simple(
     severity_threshold: int,
     exempt_macrocycles: bool,
     exempt_carbenes: bool,
+    allow_coordination_complexes: bool = False,
 ) -> list[str]:
-    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+    if (
+        severity_threshold == 5
+        and not exempt_macrocycles
+        and not exempt_carbenes
+        and not allow_coordination_complexes
+    ):
         return check_chembl_structure(mol)
     try:
         return check_chembl_structure(
@@ -284,9 +309,18 @@ def _call_chembl_simple(
             severity_threshold=severity_threshold,
             exempt_macrocycles=exempt_macrocycles,
             exempt_carbenes=exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
         )
     except TypeError:
-        return check_chembl_structure(mol)
+        try:
+            return check_chembl_structure(
+                mol,
+                severity_threshold=severity_threshold,
+                exempt_macrocycles=exempt_macrocycles,
+                exempt_carbenes=exempt_carbenes,
+            )
+        except TypeError:
+            return check_chembl_structure(mol)
 
 
 def _call_verify_oracle(
@@ -377,6 +411,13 @@ def _is_roundtrip_risky_molecule(
     mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
     if mol is None:
         return False
+    if allow_coordination_complexes and _has_coordination_metal_atom(mol):
+        # Compact coordination complexes are OCSR-sensitive even when they fall below the
+        # organic-molecule thresholds. Require a non-trivial organic ligand (>= 2 carbons)
+        # and enough heavy atoms so simple inorganic oxo anions / alkali salts are skipped.
+        carbon_count = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() == 6)
+        if carbon_count >= 2 and mol.GetNumHeavyAtoms() >= 8:
+            return True
     if mol.GetNumHeavyAtoms() >= min_heavy_atoms:
         return True
     if _has_long_aliphatic_chain(mol, min_carbons=min_chain_carbons):
@@ -420,6 +461,252 @@ def _render_smiles_to_pil(
     except Exception as exc:
         logger.debug(f"Could not render SMILES '{smiles}' to PIL image: {exc}")
         return None
+
+
+def _append_oracle_note(ent: Any, note: str) -> None:
+    ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+
+
+def _evaluate_roundtrip_candidate(
+    ent: ChemicalEntity,
+    cand_smi: str,
+    disc: str,
+    *,
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+    finding: Optional[OracleFinding],
+) -> tuple[str, str, str]:
+    """Apply the shared ViCoR acceptance gates to a candidate SMILES.
+
+    Returns ``(outcome, canonical_or_candidate, note)`` where ``outcome`` is one of
+    ``accepted``, ``invalid``, ``noop``, ``metal_loss``, ``chembl`` or ``prose``.
+    """
+    valid, new_can, _ = validate_and_canonicalize(
+        cand_smi, allow_coordination_complexes=allow_coordination_complexes
+    )
+    if not valid or _is_markush_smiles(new_can):
+        return "invalid", cand_smi, f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc})"
+    if new_can == ent.smiles:
+        return "noop", new_can, f"visual_roundtrip_mismatch: {disc}"
+
+    if allow_coordination_complexes:
+        old_mol = _parse_oracle_mol(
+            ent.smiles, allow_coordination_complexes=allow_coordination_complexes
+        )
+        new_mol = _parse_oracle_mol(
+            new_can, allow_coordination_complexes=allow_coordination_complexes
+        )
+        if (
+            old_mol is not None
+            and new_mol is not None
+            and _has_metal_atom(old_mol)
+            and not _has_metal_atom(new_mol)
+            and "[*" not in new_can
+        ):
+            # Deterministic guard: ViCoR must not silently replace a coordination
+            # complex with a metal-free organic fragment.
+            return (
+                "metal_loss",
+                new_can,
+                f"visual_roundtrip_rejected_metal_loss: {new_can}",
+            )
+
+    if enable_chembl:
+        old_mol = _parse_oracle_mol(
+            ent.smiles, allow_coordination_complexes=allow_coordination_complexes
+        )
+        new_mol = _parse_oracle_mol(
+            new_can, allow_coordination_complexes=allow_coordination_complexes
+        )
+        if old_mol is not None and new_mol is not None:
+            old_issues = _call_chembl_detailed(
+                old_mol,
+                severity_threshold=chembl_severity_threshold,
+                exempt_macrocycles=chembl_exempt_macrocycles,
+                exempt_carbenes=chembl_exempt_carbenes,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            new_issues = _call_chembl_detailed(
+                new_mol,
+                severity_threshold=chembl_severity_threshold,
+                exempt_macrocycles=chembl_exempt_macrocycles,
+                exempt_carbenes=chembl_exempt_carbenes,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            old_max = max((sev for sev, _ in old_issues), default=0)
+            new_max = max((sev for sev, _ in new_issues), default=0)
+            if len(new_issues) > len(old_issues) or new_max > old_max:
+                return (
+                    "chembl",
+                    new_can,
+                    f"visual_roundtrip_rejected_chembl: {new_can}",
+                )
+
+    if finding is not None:
+        violations = _candidate_violations(
+            new_can,
+            finding,
+            attachment_points=list(getattr(ent, "attachment_points", None) or []),
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+        if violations:
+            return (
+                "prose",
+                new_can,
+                f"visual_roundtrip_rejected_prose: {new_can} ({'; '.join(violations)})",
+            )
+
+    return "accepted", new_can, ""
+
+
+def _apply_roundtrip_acceptance(
+    ent: ChemicalEntity,
+    new_can: str,
+    disc: str,
+    replacements: dict[str, str],
+    *,
+    idx: int,
+    findings: Optional[list[OracleFinding]],
+    note_prefix: str,
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+) -> None:
+    """Commit an accepted ViCoR candidate, keeping oracle findings in sync."""
+    old_smiles = ent.smiles
+    replacements[old_smiles] = new_can
+    ent.smiles = new_can
+    ent.smiles_valid = True
+    ent.rdkit_error = None
+    ent.provenance_status = "unverified_valid"
+    finding = findings[idx] if findings is not None and idx < len(findings) else None
+    if findings is not None and finding is not None:
+        findings[idx] = _call_reverify_oracle(
+            ent,
+            finding,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+    _append_oracle_note(ent, f"{note_prefix} ({disc})")
+
+
+def _run_visual_roundtrip_repair(
+    repair_candidates: list[tuple[str, int, ChemicalEntity, str, Any]],
+    crop_paths: list[Any],
+    client: Any,
+    replacements: dict[str, str],
+    *,
+    gen_kwargs: dict[str, Any],
+    enable_chembl: bool,
+    chembl_severity_threshold: int,
+    chembl_exempt_macrocycles: bool,
+    chembl_exempt_carbenes: bool,
+    allow_coordination_complexes: bool,
+    findings: Optional[list[OracleFinding]],
+) -> None:
+    """Single batched targeted repair for mismatches without a usable correction."""
+    if not repair_candidates:
+        return
+
+    desc_lines: list[str] = []
+    for i, (prompt_label, _, ent, disc, _) in enumerate(repair_candidates):
+        desc_lines.append(
+            f"- Label '{prompt_label}': current SMILES `{ent.smiles}`; "
+            f"suspected discrepancy: {disc} "
+            f"(comparison render image #{i + 1} attached after source crop(s))."
+        )
+    prompt = (
+        "Visual Round-Trip Targeted Repair (ViCoR follow-up):\n"
+        "The initial round-trip comparison flagged the structures below as not matching the "
+        "ORIGINAL figure crop(s), but did not provide a usable corrected SMILES.\n"
+        "Re-inspect the ORIGINAL figure crop(s) directly. The `suspected_discrepancy` is only "
+        "a hypothesis: verify it against the drawing before changing anything.\n"
+        "Change ONLY the structural elements (bonds, rings, chain lengths, heteroatoms, "
+        "explicit NH/OH hydrogens on donor atoms, coordination bonds to the metal) that "
+        "genuinely contradict the original drawing. Do not break fragments that are already "
+        "correct.\n"
+        "Return a valid canonical SMILES in `corrected_smiles` for each repaired item, or "
+        "null if the structure cannot be reliably repaired. When coordination complexes are "
+        "allowed, you MUST keep the metal atom and its coordination sphere.\n"
+        + "\n".join(desc_lines)
+        + (
+            "\nReturn JSON with `items`: for each label provide `corrected_smiles` and an "
+            "optional brief `discrepancy`."
+        )
+    )
+    contents = list(crop_paths) + [img for _, _, _, _, img in repair_candidates] + [prompt]
+    repair_kwargs = dict(gen_kwargs)
+    repair_kwargs["stage_name"] = "visual_roundtrip_repair"
+    try:
+        repair_res: VisualRoundTripResponse = client.generate_structured(
+            contents, **repair_kwargs
+        )
+    except Exception as exc:
+        logger.warning(f"Visual round-trip repair failed: {exc}")
+        return
+
+    items_by_label: dict[str, deque[VisualRoundTripItem]] = {}
+    for it in getattr(repair_res, "items", []) or []:
+        lbl = (getattr(it, "label", None) or "").strip().lower()
+        if lbl:
+            items_by_label.setdefault(lbl, deque()).append(it)
+
+    for prompt_label, idx, ent, disc, _ in repair_candidates:
+        exact_key = prompt_label.strip().lower()
+        fallback_key = (ent.label or "").strip().lower()
+        item: Optional[VisualRoundTripItem] = None
+        if exact_key in items_by_label and items_by_label[exact_key]:
+            item = items_by_label[exact_key].popleft()
+        elif fallback_key in items_by_label and items_by_label[fallback_key]:
+            item = items_by_label[fallback_key].popleft()
+        if item is None:
+            continue
+        cand_smi = (item.corrected_smiles or "").strip()
+        if not cand_smi:
+            continue
+
+        finding = findings[idx] if findings is not None and idx < len(findings) else None
+        outcome, new_can, note = _evaluate_roundtrip_candidate(
+            ent,
+            cand_smi,
+            disc,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+            finding=finding,
+        )
+        if outcome != "accepted":
+            # Keep the original mismatch diagnosis; repair rejections must not replace it.
+            logger.info(
+                f"Visual round-trip repair for '{ent.label}' rejected ({outcome}): {note}"
+            )
+            continue
+
+        _apply_roundtrip_acceptance(
+            ent,
+            new_can,
+            disc,
+            replacements,
+            idx=idx,
+            findings=findings,
+            note_prefix="visual_roundtrip_repaired",
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+
 
 
 def _run_visual_roundtrip_check(
@@ -530,7 +817,8 @@ def _run_visual_roundtrip_check(
         if lbl:
             items_by_label.setdefault(lbl, deque()).append(it)
 
-    for cand_pos, (idx, ent, _) in enumerate(candidates):
+    repair_candidates: list[tuple[str, int, ChemicalEntity, str, Any]] = []
+    for cand_pos, (idx, ent, rendered) in enumerate(candidates):
         exact_key = prompt_labels[cand_pos].strip().lower()
         fallback_key = (ent.label or "").strip().lower()
         item: Optional[VisualRoundTripItem] = None
@@ -543,81 +831,59 @@ def _run_visual_roundtrip_check(
         disc = (item.discrepancy or "drawing discrepancy").strip()
         cand_smi = (item.corrected_smiles or "").strip()
         if not cand_smi:
-            note = f"visual_roundtrip_mismatch: {disc}"
-            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
+            _append_oracle_note(ent, f"visual_roundtrip_mismatch: {disc}")
             ent.provenance_status = "mismatch_flagged"
+            repair_candidates.append((prompt_labels[cand_pos], idx, ent, disc, rendered))
             continue
-
-        valid, new_can, _ = validate_and_canonicalize(
-            cand_smi, allow_coordination_complexes=allow_coordination_complexes
-        )
-        if not valid or _is_markush_smiles(new_can):
-            note = f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc})"
-            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
-            ent.provenance_status = "mismatch_flagged"
-            continue
-
-        if enable_chembl:
-            old_mol = _parse_oracle_mol(
-                ent.smiles, allow_coordination_complexes=allow_coordination_complexes
-            )
-            new_mol = _parse_oracle_mol(
-                new_can, allow_coordination_complexes=allow_coordination_complexes
-            )
-            if old_mol is not None and new_mol is not None:
-                old_issues = _call_chembl_detailed(
-                    old_mol,
-                    severity_threshold=chembl_severity_threshold,
-                    exempt_macrocycles=chembl_exempt_macrocycles,
-                    exempt_carbenes=chembl_exempt_carbenes,
-                )
-                new_issues = _call_chembl_detailed(
-                    new_mol,
-                    severity_threshold=chembl_severity_threshold,
-                    exempt_macrocycles=chembl_exempt_macrocycles,
-                    exempt_carbenes=chembl_exempt_carbenes,
-                )
-                old_max = max((sev for sev, _ in old_issues), default=0)
-                new_max = max((sev for sev, _ in new_issues), default=0)
-                if len(new_issues) > len(old_issues) or new_max > old_max:
-                    note = f"visual_roundtrip_rejected_chembl: {new_can}"
-                    ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
-                    ent.provenance_status = "mismatch_flagged"
-                    continue
 
         finding = findings[idx] if findings is not None and idx < len(findings) else None
-        if finding is not None:
-            violations = _candidate_violations(
+        outcome, new_can, note = _evaluate_roundtrip_candidate(
+            ent,
+            cand_smi,
+            disc,
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+            finding=finding,
+        )
+        if outcome == "accepted":
+            _apply_roundtrip_acceptance(
+                ent,
                 new_can,
-                finding,
-                attachment_points=list(getattr(ent, "attachment_points", None) or []),
+                disc,
+                replacements,
+                idx=idx,
+                findings=findings,
+                note_prefix="visual_roundtrip_corrected",
+                enable_chembl=enable_chembl,
+                chembl_severity_threshold=chembl_severity_threshold,
+                chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                chembl_exempt_carbenes=chembl_exempt_carbenes,
                 allow_coordination_complexes=allow_coordination_complexes,
             )
-            if violations:
-                note = f"visual_roundtrip_rejected_prose: {new_can} ({'; '.join(violations)})"
-                ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
-                ent.provenance_status = "mismatch_flagged"
-                continue
+            continue
 
-        if new_can != ent.smiles:
-            replacements[ent.smiles] = new_can
-            ent.smiles = new_can
-            note = f"visual_roundtrip_corrected ({disc})"
-            if findings is not None and finding is not None:
-                findings[idx] = _call_reverify_oracle(
-                    ent,
-                    finding,
-                    enable_chembl=enable_chembl,
-                    chembl_severity_threshold=chembl_severity_threshold,
-                    chembl_exempt_macrocycles=chembl_exempt_macrocycles,
-                    chembl_exempt_carbenes=chembl_exempt_carbenes,
-                    allow_coordination_complexes=allow_coordination_complexes,
-                )
-            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
-        else:
-            note = f"visual_roundtrip_mismatch: {disc}"
-            ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
-            ent.provenance_status = "mismatch_flagged"
+        _append_oracle_note(ent, note)
+        ent.provenance_status = "mismatch_flagged"
+        if outcome in ("invalid", "noop"):
+            # Only missing/unparseable/no-op corrections get one targeted repair attempt.
+            repair_candidates.append((prompt_labels[cand_pos], idx, ent, disc, rendered))
+
+    _run_visual_roundtrip_repair(
+        repair_candidates,
+        crop_paths,
+        client,
+        replacements,
+        gen_kwargs=gen_kwargs,
+        enable_chembl=enable_chembl,
+        chembl_severity_threshold=chembl_severity_threshold,
+        chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+        chembl_exempt_carbenes=chembl_exempt_carbenes,
+        allow_coordination_complexes=allow_coordination_complexes,
+        findings=findings,
+    )
 
 
 def _call_reverify_oracle(
@@ -974,12 +1240,14 @@ def validate_and_correct_entities(
                                     severity_threshold=chembl_severity_threshold,
                                     exempt_macrocycles=chembl_exempt_macrocycles,
                                     exempt_carbenes=chembl_exempt_carbenes,
+                                    allow_coordination_complexes=allow_coordination_complexes,
                                 )
                                 new_issues = _call_chembl_detailed(
                                     new_mol,
                                     severity_threshold=chembl_severity_threshold,
                                     exempt_macrocycles=chembl_exempt_macrocycles,
                                     exempt_carbenes=chembl_exempt_carbenes,
+                                    allow_coordination_complexes=allow_coordination_complexes,
                                 )
                                 old_max = max((sev for sev, _ in old_issues), default=0)
                                 new_max = max((sev for sev, _ in new_issues), default=0)
@@ -1172,6 +1440,7 @@ def validate_and_correct_entities(
                     severity_threshold=chembl_severity_threshold,
                     exempt_macrocycles=chembl_exempt_macrocycles,
                     exempt_carbenes=chembl_exempt_carbenes,
+                    allow_coordination_complexes=allow_coordination_complexes,
                 )
             ):
                 continue

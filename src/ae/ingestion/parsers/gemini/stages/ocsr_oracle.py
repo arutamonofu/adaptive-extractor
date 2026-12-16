@@ -21,6 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from ae.core.schema.domain_validators.chemistry import (
+    _has_dative_bond,
+    _has_metal_atom,
+    _is_coordination_mol,
+    _is_metal_atom,
+)
+
 logger = logging.getLogger(__name__)
 
 ProvenanceStatus = Literal["verified_exact", "unverified_valid", "mismatch_flagged"]
@@ -80,7 +87,9 @@ _SUBSTITUENT_LOCANT_RE = re.compile(
     re.IGNORECASE,
 )
 _IUPAC_HEADING_RE = re.compile(
-    r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?"
+    r"(?!(?i:Figure|Fig\.?|Scheme|Table|Chart)\b)"
+    r"(?:\d+(?:\.\d+)*\.?\s+)?"
     r"(?P<name>[^\n]{12,240}?(?:yl|one|amide|ate|acid|azole|dine|ene|ol|ane|ine|ide))"
     r"\s*\(\s*(?P<label>[A-Za-z0-9\-]+)\s*\)(?:\*{1,2})?(?:\s|$)",
     re.MULTILINE,
@@ -90,6 +99,20 @@ _EXPLICIT_COMPOUND_ID_RE = re.compile(
     r"|\(([0-9]{1,3}[a-z]?)\)"
     r"|(?<!Scheme\s)(?<!Figure\s)(?<!Fig\.\s)(?<!Fig\s)(?<!Table\s)(?<!Chart\s)(?<!Entry\s)(?<!Page\s)(?<!Section\s)"
     r"\b([0-9]{1,3}[a-z]?)(?=\s*(?:,(?!\d)|(?i:which|had|with|showed)|:))",
+)
+_PANEL_LABEL_TOKEN = r"(?:[A-Za-z]|[0-9]{1,3}[A-Za-z]?)"
+_EXPLICIT_PANEL_LABEL_RE = re.compile(
+    rf"\*\*\s*({_PANEL_LABEL_TOKEN})\s*\*\*"
+    rf"|(?:^|[;\n])\s*[-*]?\s*\*{{0,2}}({_PANEL_LABEL_TOKEN})\*{{0,2}}"
+    r"\s*(?:[=—–:-])"
+    rf"|(?<![A-Za-z0-9])(?<!Scheme\s)(?<!Figure\s)(?<!Fig\.\s)(?<!Fig\s)(?<!Table\s)(?<!Chart\s)(?<!Panel\s)"
+    rf"\*{{0,2}}((?:[A-Z]|[0-9]{{1,3}}[A-Za-z]?))\*{{0,2}}"
+    r"\s*(?:[=—–:-])",
+    re.MULTILINE,
+)
+_VISUAL_BLOCK_RE = re.compile(
+    r"<visual\b[^>]*>.*?</visual\s*>|<visual\b[^>]*/\s*>",
+    re.IGNORECASE | re.DOTALL,
 )
 
 # Bounded LRU in-process cache for py2opsin lookups to keep CPU overhead negligible
@@ -1111,12 +1134,42 @@ def _has_carbene_center(mol: Any) -> bool:
     return False
 
 
+def _is_coordination_chembl_artifact(mol: Any, msg_lower: str) -> bool:
+    """Return True for ChEMBL findings that are expected artifacts of coordination graphs."""
+    if not _is_coordination_mol(mol):
+        return False
+    msg_lower = str(msg_lower).lower()
+    if (
+        "inchi: accepted unusual valence(s)" in msg_lower
+        or "inchi: unknown element(s)" in msg_lower
+    ):
+        return True
+    if _has_dative_bond(mol) and (
+        "unrecognized bond type: 9" in msg_lower
+        or "v3000 mol file" in msg_lower
+        or "molecule has a bond with an illegal type" in msg_lower
+    ):
+        return True
+    if "molecule has a radical that is not found in the known list" in msg_lower:
+        radicals = [
+            atom for atom in mol.GetAtoms() if atom.GetNumRadicalElectrons() > 0
+        ]
+        if radicals and all(
+            _is_metal_atom(atom)
+            or any(_is_metal_atom(nbr) for nbr in atom.GetNeighbors())
+            for atom in radicals
+        ):
+            return True
+    return False
+
+
 def check_chembl_structure_detailed(
     mol: Any,
     *,
     severity_threshold: int = 5,
     exempt_macrocycles: bool = False,
     exempt_carbenes: bool = False,
+    allow_coordination_complexes: bool = False,
 ) -> list[tuple[int, str]]:
     """Run ChEMBL structure pipeline checker on an RDKit Mol and return filtered pairs."""
     try:
@@ -1137,6 +1190,12 @@ def check_chembl_structure_detailed(
                 continue
             if has_carbene and ("radical" in msg_lower or "carbene" in msg_lower):
                 continue
+            if (
+                allow_coordination_complexes
+                and _is_coordination_mol(mol)
+                and _is_coordination_chembl_artifact(mol, msg_lower)
+            ):
+                continue
             filtered.append((sev_int, msg))
         return filtered
     except Exception as exc:
@@ -1150,9 +1209,15 @@ def check_chembl_structure(
     severity_threshold: int = 5,
     exempt_macrocycles: bool = False,
     exempt_carbenes: bool = False,
+    allow_coordination_complexes: bool = False,
 ) -> list[str]:
     """Run ChEMBL structure pipeline checker on an RDKit Mol and return severe issues."""
-    if severity_threshold == 5 and not exempt_macrocycles and not exempt_carbenes:
+    if (
+        severity_threshold == 5
+        and not exempt_macrocycles
+        and not exempt_carbenes
+        and not allow_coordination_complexes
+    ):
         return [msg for _, msg in check_chembl_structure_detailed(mol)]
     try:
         pairs = check_chembl_structure_detailed(
@@ -1160,10 +1225,16 @@ def check_chembl_structure(
             severity_threshold=severity_threshold,
             exempt_macrocycles=exempt_macrocycles,
             exempt_carbenes=exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
         )
     except TypeError:
         pairs = check_chembl_structure_detailed(mol)
     return [msg for _, msg in pairs]
+
+
+def _is_single_letter_label(lbl: str) -> bool:
+    """True for bare alphabetic single-letter panel labels like A/B/C."""
+    return len(lbl) == 1 and lbl.isalpha()
 
 
 def _has_other_compound_ids(text: str, target_label: str) -> bool:
@@ -1173,16 +1244,77 @@ def _has_other_compound_ids(text: str, target_label: str) -> bool:
         cand = next((g for g in m.groups() if g), "")
         if cand and cand.strip().lower() != norm_target:
             return True
+    for m in _EXPLICIT_PANEL_LABEL_RE.finditer(text):
+        cand = next((g for g in m.groups() if g), "")
+        if cand and cand.strip().lower() != norm_target:
+            return True
     return False
 
 
+def _clean_context_preserving_panel_bold(context: str) -> str:
+    """Clean LaTeX/Markdown while keeping bold panel label anchors like ``**A**``."""
+    bold_panel_re = re.compile(rf"\*\*\s*({_PANEL_LABEL_TOKEN})\s*\*\*")
+    stashed: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        stashed.append(match.group(1))
+        return f"\x00{len(stashed) - 1}\x00"
+
+    protected = bold_panel_re.sub(_stash, context)
+    cleaned = _clean_latex_chemical_text(protected)
+    for idx, lbl in enumerate(stashed):
+        cleaned = cleaned.replace(f"\x00{idx}\x00", f"**{lbl}**")
+    return cleaned
+
+
+def _panel_split_context(clean_ctx: str) -> str:
+    """Break composition-template paragraphs before bullet/panel marker entries."""
+    text = re.sub(r"(?m)(?=^\s*[-*•]\s+)", "\n\n", clean_ctx)
+    panel_marker = (
+        rf"(?:\*{{1,2}}{_PANEL_LABEL_TOKEN}\*{{1,2}}"
+        rf"|{_PANEL_LABEL_TOKEN})"
+        r"\s*(?:=|—|–|-|:)"
+    )
+    text = re.sub(rf";\s*(?={panel_marker})", ";\n\n", text)
+    text = re.sub(rf"(?m)(?=^\s*{panel_marker})", "\n\n", text)
+    return text
+
+
+def _visual_block_mentions_label(block: str, label: str) -> bool:
+    """True when a visual block (content or id attribute) explicitly mentions ``label``."""
+    esc_lbl = re.escape(label)
+    standalone_re = re.compile(
+        rf"(?m)^\s*\*{{0,2}}{esc_lbl}\*{{0,2}}\s*$"
+    )
+    id_values = " ".join(
+        m.group(1).replace("_", " ").replace("-", " ")
+        for m in re.finditer(r'\bid\s*=\s*["\']([^"\']*)["\']', block)
+    )
+    searchable = f"{block}\n{id_values}"
+    return bool(
+        re.search(_label_sentence_pattern(label), searchable)
+        or standalone_re.search(searchable)
+    )
+
+
 def _label_sentence_pattern(lbl: str) -> str:
-    """Regex for matching a compound label at sentence level (anchored for numeric IDs)."""
+    """Regex for matching a compound label at sentence level (anchored for ambiguous IDs)."""
     esc_lbl = re.escape(lbl)
     if lbl.isdigit():
         return (
             rf"(?:\bCompound\s+{esc_lbl}\b|\bcompd\.?\s*{esc_lbl}\b"
             rf"|\({esc_lbl}\)|\b{esc_lbl}\b(?=\s*(?:,(?!\d)|which|had|with|showed|:)))"
+        )
+    if _is_single_letter_label(lbl):
+        return (
+            rf"(?i:\b(?:Compound|compd\.?|Complex|Ligand|Panel|Isomer|Derivative|Adduct))"
+            rf"\s+{esc_lbl}\b"
+            rf"|\({esc_lbl}\)|\*\*{esc_lbl}\*\*"
+            rf"|(?i:\b(?:Figure|Fig\.?|Scheme|Table|Chart|Panel))"
+            rf"\s*\d+[A-Za-z0-9.-]*\s*{esc_lbl}\b"
+            rf"|(?i:\b(?:Figure|Fig\.?|Scheme|Table))\s*\d+{esc_lbl}\b"
+            rf"|(?:^|[;\n])\s*[-*]?\s*\*{{0,2}}{esc_lbl}\*{{0,2}}\s*(?:[=—–:-])"
+            rf"|\|\s*{esc_lbl}\s*\|"
         )
     return rf"(?:\b{esc_lbl}\b|\({esc_lbl}\))"
 
@@ -1204,7 +1336,7 @@ def extract_context_cues_for_labels(
     if not context or not context.strip() or not labels:
         return cues
 
-    clean_ctx = _clean_latex_chemical_text(context)
+    clean_ctx = _panel_split_context(_clean_context_preserving_panel_bold(context))
 
     # 1. Full IUPAC headings/bold entries like "4.5.25. ...methanone (37)"
     for m in _IUPAC_HEADING_RE.finditer(clean_ctx):
@@ -1278,7 +1410,12 @@ def extract_context_cues_for_labels(
             active_heading_labels = []
             other_heading_active = False
 
-        if not matched_labels and len(labels) == 1 and allow_unanchored_fallback:
+        if (
+            not matched_labels
+            and len(labels) == 1
+            and allow_unanchored_fallback
+            and not _is_single_letter_label(labels[0])
+        ):
             # Single-entity fallback: restrict so arbitrary unrelated paragraphs from
             # adjacent pages or other compounds are not blindly bound to labels[0].
             if has_sections:
@@ -1310,6 +1447,7 @@ def extract_context_cues_for_labels(
             if (
                 not sent_labels
                 and len(matched_labels) == 1
+                and not _is_single_letter_label(matched_labels[0])
                 and not _has_other_compound_ids(sent, matched_labels[0])
             ):
                 sent_labels = matched_labels
@@ -1431,7 +1569,12 @@ def reverify_entity_with_finding(
 
     # 1. ChEMBL structure check (skip dummy-atom Markush templates)
     if eff_enable_chembl and not is_markush:
-        if eff_sev_threshold == 5 and not eff_exempt_macro and not eff_exempt_carbene:
+        if (
+            eff_sev_threshold == 5
+            and not eff_exempt_macro
+            and not eff_exempt_carbene
+            and not allow_coordination_complexes
+        ):
             chembl_issues = check_chembl_structure(mol)
         else:
             try:
@@ -1440,6 +1583,7 @@ def reverify_entity_with_finding(
                     severity_threshold=eff_sev_threshold,
                     exempt_macrocycles=eff_exempt_macro,
                     exempt_carbenes=eff_exempt_carbene,
+                    allow_coordination_complexes=allow_coordination_complexes,
                 )
             except TypeError:
                 chembl_issues = check_chembl_structure(mol)
@@ -1627,15 +1771,29 @@ def verify_entities_with_oracle(
 
     cues_by_label = extract_context_cues_for_labels(context, all_cue_labels)
     if full_doc_text and full_doc_text.strip() and all_cue_labels:
+        visual_blocks = [m.group(0) for m in _VISUAL_BLOCK_RE.finditer(full_doc_text)]
+        prose_full_doc = _VISUAL_BLOCK_RE.sub(" ", full_doc_text)
+        ambiguous_single_labels = {
+            lbl
+            for lbl in all_cue_labels
+            if _is_single_letter_label(lbl)
+            and sum(
+                1
+                for block in visual_blocks
+                if _visual_block_mentions_label(block, lbl)
+            )
+            > 1
+        }
         missing_labels = [
             lbl
             for lbl in all_cue_labels
-            if not cues_by_label.get(lbl, {}).get("iupac_names")
+            if lbl not in ambiguous_single_labels
+            and not cues_by_label.get(lbl, {}).get("iupac_names")
             and not cues_by_label.get(lbl, {}).get("formulas")
         ]
-        if missing_labels:
+        if missing_labels and prose_full_doc.strip():
             fallback_cues = extract_context_cues_for_labels(
-                full_doc_text,
+                prose_full_doc,
                 missing_labels,
                 allow_unanchored_fallback=False,
             )
