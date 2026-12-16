@@ -41,6 +41,19 @@ _NON_METAL_ATOMIC_NUMS = frozenset(
         118, # Og
     }
 )
+_SALT_COUNTERION_METAL_ATOMIC_NUMS = frozenset(
+    {
+        3,   # Li
+        11,  # Na
+        12,  # Mg
+        19,  # K
+        20,  # Ca
+        37,  # Rb
+        38,  # Sr
+        55,  # Cs
+        56,  # Ba
+    }
+)
 
 
 def _import_rdkit() -> Tuple[Any, Any]:
@@ -59,9 +72,28 @@ def _import_rdkit() -> Tuple[Any, Any]:
     return Chem, rdBase
 
 
+def _is_metal_atom(atom: Any) -> bool:
+    """Return True if a single RDKit atom is a metal."""
+    return atom.GetAtomicNum() not in _NON_METAL_ATOMIC_NUMS
+
+
 def _has_metal_atom(mol: Any) -> bool:
     """Return True if ``mol`` contains any metal atom."""
-    return any(atom.GetAtomicNum() not in _NON_METAL_ATOMIC_NUMS for atom in mol.GetAtoms())
+    return any(_is_metal_atom(atom) for atom in mol.GetAtoms())
+
+
+def _is_coordination_metal_atom(atom: Any) -> bool:
+    """Return True for metal atoms excluding alkali/alkaline-earth salt counterions."""
+    atomic_num = atom.GetAtomicNum()
+    return (
+        atomic_num not in _NON_METAL_ATOMIC_NUMS
+        and atomic_num not in _SALT_COUNTERION_METAL_ATOMIC_NUMS
+    )
+
+
+def _has_coordination_metal_atom(mol: Any) -> bool:
+    """Return True if ``mol`` contains a coordination metal atom."""
+    return any(_is_coordination_metal_atom(atom) for atom in mol.GetAtoms())
 
 
 def _dative_bond_types(Chem: Any) -> set[Any]:
@@ -307,6 +339,24 @@ def _canonicalize_smiles_cached(
     )
 
 
+def _get_record_field_value(record: Any, field_name: Optional[str]) -> Any:
+    """Read a field from a Pydantic model/object or mapping record."""
+    if record is None or not field_name:
+        return None
+    if isinstance(record, dict):
+        return record.get(field_name)
+    try:
+        return getattr(record, field_name, None)
+    except Exception:
+        return None
+
+
+_DEMETALLATION_REPAIR_HINT = (
+    "Structured-output repair required: provide metal-free ligand SMILES separated by '.' "
+    "(or recover the ligand from prose/IUPAC if OCSR failed); do not repeat the metallated SMILES."
+)
+
+
 def validate_smiles(
     value: Any,
     *,
@@ -319,6 +369,10 @@ def validate_smiles(
     ignore_unassigned_stereo: bool = True,
     allow_null_sentinels: bool = True,
     allow_coordination_complexes: bool = False,
+    demetallate_environment: bool = False,
+    smiles_type_field: str = "SMILES_type",
+    metal_field: Optional[str] = "metal",
+    record: Optional[Any] = None,
     **_kwargs: Any,
 ) -> FieldValidationResult:
     """Validate a SMILES string via RDKit syntax/valence and placeholder checks.
@@ -338,6 +392,12 @@ def validate_smiles(
             are skipped when ``required`` is ``False``.
         allow_coordination_complexes: Opt-in support for metal-ligand / dative SMILES
             using partial RDKit sanitization (without ``SANITIZE_PROPERTIES``).
+        demetallate_environment: When true and ``record`` identifies this field as
+            ``environment`` (via ``smiles_type_field``), run deterministic demetallation
+            before validation/canonicalization and return the metal-free value.
+        smiles_type_field: Record field carrying the SMILES type (``environment`` vs ligand).
+        metal_field: Optional record field carrying the target metal symbol.
+        record: Optional record instance/dict used for record-aware validation.
 
     Returns:
         FieldValidationResult indicating validity and optional canonicalized value.
@@ -356,6 +416,105 @@ def validate_smiles(
 
     if not required and allow_null_sentinels and clean_smiles.lower() in _DEFAULT_NULL_SENTINELS:
         return FieldValidationResult(valid=True, value=value)
+
+    if demetallate_environment and record is not None:
+        smiles_type = _get_record_field_value(record, smiles_type_field)
+        if isinstance(smiles_type, str) and smiles_type.strip().lower() == "environment":
+            from ae.core.schema.domain_tools.chemistry import (
+                demetallate_coordination_smiles,
+            )
+
+            raw_metal = (
+                _get_record_field_value(record, metal_field)
+                if metal_field is not None
+                else None
+            )
+            target_metal = (
+                raw_metal.strip()
+                if isinstance(raw_metal, str) and raw_metal.strip()
+                else None
+            )
+            demet = demetallate_coordination_smiles(
+                clean_smiles,
+                target_metal=target_metal,
+                isomeric=isomeric,
+            )
+            status = demet.get("status")
+            if status in {"ok", "already_demetallated", "no_metal"}:
+                effective_smiles = demet.get("smiles")
+                if not isinstance(effective_smiles, str) or not effective_smiles.strip():
+                    return FieldValidationResult(
+                        valid=False,
+                        value=value,
+                        error=(
+                            f"demetallation produced no metal-free SMILES (status={status}). "
+                            f"{_DEMETALLATION_REPAIR_HINT}"
+                        ),
+                    )
+                effective_mol, effective_err = _parse_smiles_mol(
+                    effective_smiles,
+                    allow_dummy_atoms=allow_dummy_atoms,
+                    allow_fragments=allow_fragments,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
+                if effective_mol is None:
+                    detail = effective_err or "metal-free SMILES could not be parsed"
+                    return FieldValidationResult(
+                        valid=False,
+                        value=value,
+                        error=(
+                            f"invalid demetallated SMILES: {detail}. "
+                            f"{_DEMETALLATION_REPAIR_HINT}"
+                        ),
+                    )
+                if _has_coordination_metal_atom(effective_mol):
+                    return FieldValidationResult(
+                        valid=False,
+                        value=value,
+                        error=(
+                            "invalid demetallated SMILES: coordination metal atom(s) remain "
+                            f"after demetallation. {_DEMETALLATION_REPAIR_HINT}"
+                        ),
+                    )
+                if any(atom.GetAtomicNum() == 0 for atom in effective_mol.GetAtoms()):
+                    return FieldValidationResult(
+                        valid=False,
+                        value=value,
+                        error=(
+                            "invalid demetallated SMILES: dummy/Markush atom(s) remain "
+                            f"in the environment after demetallation. {_DEMETALLATION_REPAIR_HINT}"
+                        ),
+                    )
+                canon, error = _canonicalize_smiles_cached(
+                    effective_smiles,
+                    allow_dummy_atoms,
+                    allow_fragments,
+                    canonicalize_tautomers if canonicalize else False,
+                    isomeric,
+                    allow_coordination_complexes,
+                )
+                if canon is None:
+                    return FieldValidationResult(
+                        valid=False,
+                        value=value,
+                        error=f"{error}. {_DEMETALLATION_REPAIR_HINT}",
+                    )
+                final_val = canon if canonicalize else effective_smiles
+                return FieldValidationResult(valid=True, value=final_val)
+
+            details = [str(demet.get("error") or f"demetallation status={status}")]
+            if demet.get("warnings"):
+                details.append(f"warnings={demet['warnings']}")
+            if demet.get("candidate_smiles"):
+                details.append(f"candidate={demet['candidate_smiles']}")
+            return FieldValidationResult(
+                valid=False,
+                value=value,
+                error=(
+                    f"demetallation failed ({status}): {'; '.join(details)}. "
+                    f"{_DEMETALLATION_REPAIR_HINT}"
+                ),
+            )
 
     canon, error = _canonicalize_smiles_cached(
         clean_smiles,

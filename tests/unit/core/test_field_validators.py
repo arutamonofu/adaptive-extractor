@@ -1167,3 +1167,327 @@ compute_validators:
             with pytest.raises(ValueError):
                 evaluate_compute_expression(expr, {})
 
+
+
+@pytest.mark.unit
+class TestSmilesEnvironmentDemetallation:
+    MAG3 = "O=C(O)C[N]1C(=O)C[N]2C(=O)C[N]3C(=O)C[S][Tc-]132=[O]"
+    MAG3_LIGAND = "O=C(O)C[N-]C(=O)C[N-]C(=O)C[N-]C(=O)C[S-].[O-2]"
+    COMPLEX_4A = "CC1=N(O)Tc(=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)Tc=O)(N2)1"
+    NHC_RE = (
+        "Cc1c(C)n(C)[c](=[Re+](=[O])(=[O])"
+        "(=[c]2n(C)c(C)c(C)n2C)(=[c]2n(C)c(C)c(C)n2C)"
+        "=[c]2n(C)c(C)c(C)n2C)n1C"
+    )
+
+    def test_environment_overwrites_value_even_without_canonicalize_and_isomeric(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        res = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "Environment", "metal": "Tc"},
+        )
+        assert res.valid is True
+        assert res.value == self.MAG3_LIGAND
+        assert res.value != self.MAG3
+
+    def test_ligand_and_record_none_are_unchanged(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        ligand_res = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "ligand", "metal": "Tc"},
+        )
+        assert ligand_res.valid is True
+        assert ligand_res.value == self.MAG3
+
+        no_record = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            demetallate_environment=True,
+            record=None,
+        )
+        assert no_record.valid is True
+        assert no_record.value == self.MAG3
+
+        not_env_default = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert not_env_default.valid is True
+        assert not_env_default.value == self.MAG3
+
+    def test_basemodel_and_dict_records_behave_identically(self):
+        from pydantic import BaseModel
+
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        class EnvRecord(BaseModel):
+            SMILES_type: str = "environment"
+            metal: str | None = "Tc"
+
+        res_model = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record=EnvRecord(),
+        )
+        res_dict = validate_smiles(
+            self.MAG3,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert res_model.valid and res_dict.valid
+        assert res_model.value == res_dict.value == self.MAG3_LIGAND
+
+    def test_demetallation_cache_does_not_leak_between_modes(self):
+        from ae.core.schema.domain_validators.chemistry import (
+            _canonicalize_smiles_cached,
+            validate_smiles,
+        )
+
+        _canonicalize_smiles_cached.cache_clear()
+        env_res = validate_smiles(
+            self.MAG3,
+            canonicalize=True,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert env_res.valid and env_res.value == self.MAG3_LIGAND
+
+        plain_res = validate_smiles(
+            self.MAG3,
+            canonicalize=True,
+            isomeric=False,
+            demetallate_environment=False,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert plain_res.valid is True
+        assert plain_res.value != env_res.value
+        assert "Tc" in plain_res.value
+
+    def test_ambiguous_environment_fails_and_triggers_sanity_retry(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+        from ae.extraction.sanity import (
+            StructuredOutputSanityError,
+            validate_output_field_validators,
+        )
+
+        res = validate_smiles(
+            self.COMPLEX_4A,
+            canonicalize=True,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert res.valid is False
+        assert res.value == self.COMPLEX_4A
+        error_text = (res.error or "").lower()
+        assert "metal-free" in error_text
+        assert "do not repeat" in error_text
+        assert "tc" in self.COMPLEX_4A.lower()
+
+        cfg = SchemaConfig(
+            name="env_demetallation_retry",
+            fields={
+                "SMILES": FieldSpec(
+                    type=str,
+                    description="Metal-free environment or ligand SMILES",
+                    required=False,
+                    validators=[
+                        {
+                            "name": "smiles",
+                            "params": {
+                                "demetallate_environment": True,
+                                "smiles_type_field": "SMILES_type",
+                                "metal_field": "metal",
+                                "canonicalize": True,
+                                "isomeric": False,
+                            },
+                            "on_error": "retry",
+                        }
+                    ],
+                ),
+                "SMILES_type": FieldSpec(
+                    type=str, description="SMILES type", required=False
+                ),
+                "metal": FieldSpec(type=str, description="Metal", required=False),
+            },
+            compare_fields=["SMILES"],
+        )
+        rec_model, out_model = create_all_models(cfg)
+        bad_out = out_model(
+            records=[
+                rec_model(
+                    SMILES=self.COMPLEX_4A,
+                    SMILES_type="environment",
+                    metal="Tc",
+                )
+            ]
+        )
+        with pytest.raises(StructuredOutputSanityError) as exc_info:
+            validate_output_field_validators(bad_out, output_model=out_model)
+        assert "metal-free" in str(exc_info.value).lower()
+
+    @pytest.mark.parametrize(
+        ("smiles", "expected"),
+        [
+            (
+                "CCOCC[PH]1(CCOCC)CC[PH](CCOCC)(CCOCC)[Tc+]12(=[O])(=[O])"
+                "[PH](CCOCC)(CCOCC)CC[PH]2(CCOCC)CCOCC",
+                "CCOCCP(CCOCC)CCP(CCOCC)CCOCC."
+                "CCOCCP(CCOCC)CCP(CCOCC)CCOCC.[O-2].[O-2]",
+            ),
+            (
+                "[O+]#[C-]->[Tc+]12(<-[C-]#[O+])(<-[C-]#[O+])"
+                "[SH]3CC[SH]1CC[SH]2CC3",
+                "C1CSCCSCCS1.[C-]#[O+].[C-]#[O+].[C-]#[O+]",
+            ),
+            (
+                "CC1=[N+]([O-])[Tc]23(=[O])[N](CC(C)(C)C[N]2C(C)(C)C(C)=[N+]3O)"
+                "C1(C)C",
+                "CC(=N[O-])C(C)(C)[N-]CC(C)(C)C[N-]C(C)(C)C(C)=NO.[O-2]",
+            ),
+            (
+                "COc1ccccc1N1CCN(CC[N+]23CC[S][Tc-]24(=[O])[S]CC[N]4C(=O)C3)CC1",
+                "COc1ccccc1N1CCN(CCN(CC[S-])CC(=O)[N-]CC[S-])CC1.[O-2]",
+            ),
+            (
+                "CN1C2CCC1C(COC(=O)CC[S+]1CC[S+](C)[Tc]1(C#[O+])(C#[O+])(C#[O+])Cl)"
+                "C(c1ccc(F)cc1)C2",
+                "CSCCSCCC(=O)OCC1C(c2ccc(F)cc2)CC2CCC1N2C."
+                "[C-]#[O+].[C-]#[O+].[C-]#[O+].[Cl-]",
+            ),
+            (
+                "[O+]#C[*:1](C#[O+])(C#[O+])[c-]1cccc1",
+                "[C-]#[O+].[C-]#[O+].[C-]#[O+].c1cc[cH-]c1",
+            ),
+            (
+                "COC(=O)[C@@H]1[C@@H](c2ccc(-c3ccc[c]3[Re]"
+                "(<-[C-]#[O+])(<-[C-]#[O+])<-[C-]#[O+])cc2)"
+                "C[C@@H]2CC[C@@H]1N2C",
+                "COC(=O)C1C(c2ccc(-c3ccc[cH-]3)cc2)CC2CCC1N2C."
+                "[C-]#[O+].[C-]#[O+].[C-]#[O+]",
+            ),
+        ],
+    )
+    def test_environment_examples_demetallate_through_validator(self, smiles, expected):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        res = validate_smiles(
+            smiles,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment"},
+        )
+        assert res.valid is True
+        assert res.value == expected
+
+    def test_metal_field_none_preserves_sodium_salt_counterions(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        smiles_cases = [
+            "O=C(O[Na])C[S][Tc](=[O])([S]CC(=O)O[Na])",
+            "C=C(C[S-])[N-]CC(=O)[N-]CC(=O)[N-]CC(=O)[O-].[Na+].[Na+].[O-2]",
+        ]
+        for smiles in smiles_cases:
+            res = validate_smiles(
+                smiles,
+                canonicalize=False,
+                isomeric=False,
+                demetallate_environment=True,
+                metal_field=None,
+                record={"SMILES_type": "environment", "metal": "Tc"},
+            )
+            assert res.valid is True, res.error
+            assert res.value is not None
+            assert "Tc" not in res.value
+            assert res.value.count("Na") == 2
+
+    def test_metal_field_none_removes_any_metal_center(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        re_complex = (
+            "COC(=O)[C@@H]1[C@@H](c2ccc(-c3ccc[c]3[Re]"
+            "(<-[C-]#[O+])(<-[C-]#[O+])<-[C-]#[O+])cc2)"
+            "C[C@@H]2CC[C@@H]1N2C"
+        )
+        expected = (
+            "COC(=O)C1C(c2ccc(-c3ccc[cH-]3)cc2)CC2CCC1N2C."
+            "[C-]#[O+].[C-]#[O+].[C-]#[O+]"
+        )
+        res = validate_smiles(
+            re_complex,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            metal_field=None,
+            record={"SMILES_type": "environment", "metal": "Tc"},
+        )
+        assert res.valid is True
+        assert res.value == expected
+
+    def test_environment_negative_markush_and_nhc_are_rejected(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        unresolved_markush = (
+            "CN1C2CCC1C(COC(=O)CC[S+]1CC[S+](C)[*:1]1(C#[O+])(C#[O+])"
+            "(C#[O+])[*:2])C(c1ccc(F)cc1)C2"
+        )
+        markush_res = validate_smiles(
+            unresolved_markush,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment"},
+        )
+        assert markush_res.valid is False
+        assert markush_res.value == unresolved_markush
+        assert "Markush" in (markush_res.error or "")
+
+        nhc_res = validate_smiles(
+            self.NHC_RE,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment"},
+        )
+        assert nhc_res.valid is False
+        assert "unsupported_graph" in (nhc_res.error or "")
+
+    def test_environment_postcontrol_rejects_residual_dummy_atoms(self, monkeypatch):
+        from ae.core.schema.domain_tools import chemistry as tool_chemistry
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        monkeypatch.setattr(
+            tool_chemistry,
+            "demetallate_coordination_smiles",
+            lambda *_args, **_kwargs: {
+                "status": "ok",
+                "smiles": "CC[*:1]",
+                "removed_metals": [],
+                "warnings": [],
+                "error": None,
+                "candidate_smiles": "CC[*:1]",
+            },
+        )
+        res = validate_smiles(
+            "CC[*:1]",
+            allow_dummy_atoms=True,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment"},
+        )
+        assert res.valid is False
+        assert "dummy" in (res.error or "").lower()

@@ -576,3 +576,336 @@ class TestMarkushChemistryTool:
         assert len(calls) == 3
         chemistry.resolve_iupac_batch(["item_a"])
         assert len(calls) == 4
+
+
+class TestDemetallationCoordinationTool:
+    MAG3 = "O=C(O)C[N]1C(=O)C[N]2C(=O)C[N]3C(=O)C[S][Tc-]132=[O]"
+    MIBI = (
+        "COC(C)(C)C[N+]#[C][Tc+]([C]#[N+]CC(C)(C)OC)([C]#[N+]CC(C)(C)OC)"
+        "([C]#[N+]CC(C)(C)OC)([C]#[N+]CC(C)(C)OC)[C]#[N+]CC(C)(C)OC"
+    )
+    COMPLEX_3B = (
+        "CCOCCP(CCOCC)CCP(CCOCC)CCOCC.CCOCCP(CCOCC)CCP(CCOCC)CCOCC."
+        "[O-2].[O-2].[Tc+5]"
+    )
+    COMPLEX_9B = (
+        "[O+]#[C-]->[*+:1]12(<-[C-]#[O+])(<-[C-]#[O+])<-S3CCS->1CCS->2CC3"
+    )
+    COMPLEX_3E = "CCN(C1=[SH][Tc]2(#[N])([S]1)[S]C(N(CC)C(C)(C)OC)=[SH]2)C(C)(C)OC"
+    COMPLEX_4A = (
+        "CC1=N(O)Tc(=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)Tc=O)(N2)1"
+    )
+    COMPLEX_9F = (
+        "COC(=O)C1C(c2ccc(-[c-]3cccc3)cc2)CC2CCC1N2C."
+        "[C-]#[O+].[C-]#[O+].[C-]#[O+].[Tc+]"
+    )
+    RE_NHC = (
+        "Cc1c(C)n(C)[c](=[Re+](=[O])(=[O])"
+        "(=[c]2n(C)c(C)c(C)n2C)(=[c]2n(C)c(C)c(C)n2C)"
+        "=[c]2n(C)c(C)c(C)n2C)n1C"
+    )
+
+    def test_real_abram2006_examples(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        # MAG3
+        mag3 = demetallate_coordination_smiles(self.MAG3)
+        assert mag3["status"] == "ok"
+        assert mag3["smiles"] == (
+            "O=C(O)C[N-]C(=O)C[N-]C(=O)C[N-]C(=O)C[S-].[O-2]"
+        )
+        assert mag3["removed_metals"] == ["Tc"]
+
+        # MIBI: six isocyanide ligands restored as C- - N+ triple bonds
+        mibi = demetallate_coordination_smiles(self.MIBI)
+        assert mibi["status"] == "ok"
+        parts = mibi["smiles"].split(".")
+        assert len(parts) == 6
+        assert all(p == "[C-]#[N+]CC(C)(C)OC" for p in parts)
+
+        # 3B: separate [Tc+5] removed, organic/oxide fragments retained
+        b3 = demetallate_coordination_smiles(self.COMPLEX_3B)
+        assert b3["status"] == "ok"
+        assert "Tc" not in b3["smiles"]
+        assert b3["smiles"].count("[O-2]") == 2
+        assert b3["removed_metals"] == ["Tc"]
+
+        # 9B: dummy metal [*+:1] with DATIVE bonds removed
+        b9 = demetallate_coordination_smiles(self.COMPLEX_9B)
+        assert b9["status"] == "ok"
+        assert b9["smiles"] == (
+            "C1CSCCSCCS1.[C-]#[O+].[C-]#[O+].[C-]#[O+]"
+        )
+
+        # 3E: nitrido [N-3] and two dithiocarbamate ligands with thione normalization
+        e3 = demetallate_coordination_smiles(self.COMPLEX_3E)
+        assert e3["status"] == "ok"
+        assert "thione_proton_normalization" in e3["warnings"]
+        frags = e3["smiles"].split(".")
+        assert frags.count("CCN(C(=S)[S-])C(C)(C)OC") == 2
+        assert "[N-3]" in frags
+
+        # 4A: two bare Tc (bracket-repaired) -> strict ambiguous, not ok
+        a4 = demetallate_coordination_smiles(self.COMPLEX_4A)
+        assert a4["status"] == "ambiguous"
+        assert a4["smiles"] is None
+        assert "multiple_metal_centers" in a4["warnings"]
+
+        # 9F: separate [Tc+] removed, Cp aromatic anion warning preserved
+        f9 = demetallate_coordination_smiles(self.COMPLEX_9F)
+        assert f9["status"] == "ok"
+        assert "aromatic_anion_charge_delocalization" in f9["warnings"]
+        assert "Tc" not in f9["smiles"]
+        assert "[c-]" in f9["smiles"]
+
+        # Re-NHC carbene: unsupported graph, do not guess
+        nhc = demetallate_coordination_smiles(self.RE_NHC)
+        assert nhc["status"] == "unsupported_graph"
+        assert nhc["smiles"] is None
+        assert "carbene_or_aromatic_metal_bond" in nhc["warnings"]
+
+    def test_demetallation_idempotent_invalid_and_cache_copy_safe(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        first = demetallate_coordination_smiles(self.MAG3)
+        assert first["status"] == "ok"
+        second = demetallate_coordination_smiles(first["smiles"])
+        assert second["status"] in {"already_demetallated", "no_metal"}
+        assert second["smiles"] == first["smiles"]
+        assert second["removed_metals"] == []
+
+        # Mutating returned dict/lists must not leak into the LRU cache
+        first["warnings"].append("MUTATED")
+        first["removed_metals"].append("MUTATED")
+        third = demetallate_coordination_smiles(self.MAG3)
+        assert third["warnings"] == []
+        assert third["removed_metals"] == ["Tc"]
+
+        invalid = demetallate_coordination_smiles("C(C)(C)(C)(C)C")
+        assert invalid["status"] == "invalid_smiles"
+        assert invalid["smiles"] is None
+
+        ordinary_markush = demetallate_coordination_smiles("c1ccc([*:1])cc1")
+        assert ordinary_markush["status"] == "unsupported_graph"
+        assert ordinary_markush["smiles"] is None
+        assert "[*:1]" in (ordinary_markush["candidate_smiles"] or "")
+
+    def test_phosphine_and_thioether_proton_normalization(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        phosphine = demetallate_coordination_smiles(
+            "CCOCC[PH]1(CCOCC)CC[PH](CCOCC)(CCOCC)[Tc+]12(=[O])(=[O])"
+            "[PH](CCOCC)(CCOCC)CC[PH]2(CCOCC)CCOCC"
+        )
+        assert phosphine["status"] == "ok"
+        assert phosphine["smiles"] == (
+            "CCOCCP(CCOCC)CCP(CCOCC)CCOCC."
+            "CCOCCP(CCOCC)CCP(CCOCC)CCOCC.[O-2].[O-2]"
+        )
+        assert "[PH-]" not in phosphine["smiles"]
+
+        thioether = demetallate_coordination_smiles(
+            "[O+]#[C-]->[Tc+]12(<-[C-]#[O+])(<-[C-]#[O+])"
+            "[SH]3CC[SH]1CC[SH]2CC3"
+        )
+        assert thioether["status"] == "ok"
+        assert thioether["smiles"] == "C1CSCCSCCS1.[C-]#[O+].[C-]#[O+].[C-]#[O+]"
+        assert "[SH-]" not in thioether["smiles"]
+
+    def test_cationic_sigma_donor_valence_normalization(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        cases = [
+            (
+                "CC1=[N+]([O-])[Tc]23(=[O])[N](CC(C)(C)C[N]2C(C)(C)C(C)=[N+]3O)"
+                "C1(C)C",
+                "CC(=N[O-])C(C)(C)[N-]CC(C)(C)C[N-]C(C)(C)C(C)=NO.[O-2]",
+            ),
+            (
+                "COc1ccccc1N1CCN(CC[N+]23CC[S][Tc-]24(=[O])[S]CC[N]4C(=O)C3)CC1",
+                "COc1ccccc1N1CCN(CCN(CC[S-])CC(=O)[N-]CC[S-])CC1.[O-2]",
+            ),
+            (
+                "CN1C2CCC1C(COC(=O)CC[S+]1CC[S+](C)[Tc]1(C#[O+])(C#[O+])(C#[O+])Cl)"
+                "C(c1ccc(F)cc1)C2",
+                "CSCCSCCC(=O)OCC1C(c2ccc(F)cc2)CC2CCC1N2C."
+                "[C-]#[O+].[C-]#[O+].[C-]#[O+].[Cl-]",
+            ),
+        ]
+        for smiles, expected in cases:
+            result = demetallate_coordination_smiles(smiles)
+            assert result["status"] == "ok"
+            assert result["smiles"] == expected
+
+    def test_cyclopentadienyl_anion_and_nhc_carbene(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        dummy_cp = demetallate_coordination_smiles(
+            "[O+]#C[*:1](C#[O+])(C#[O+])[c-]1cccc1"
+        )
+        assert dummy_cp["status"] == "ok"
+        assert dummy_cp["smiles"] == (
+            "[C-]#[O+].[C-]#[O+].[C-]#[O+].c1cc[cH-]c1"
+        )
+        assert "aromatic_anion_charge_delocalization" in dummy_cp["warnings"]
+
+        re_cp = demetallate_coordination_smiles(
+            "COC(=O)[C@@H]1[C@@H](c2ccc(-c3ccc[c]3[Re]"
+            "(<-[C-]#[O+])(<-[C-]#[O+])<-[C-]#[O+])cc2)"
+            "C[C@@H]2CC[C@@H]1N2C",
+            isomeric=False,
+        )
+        assert re_cp["status"] == "ok"
+        assert re_cp["smiles"] == (
+            "COC(=O)C1C(c2ccc(-c3ccc[cH-]3)cc2)CC2CCC1N2C."
+            "[C-]#[O+].[C-]#[O+].[C-]#[O+]"
+        )
+        assert "aromatic_anion_charge_delocalization" in re_cp["warnings"]
+
+        nhc = demetallate_coordination_smiles(self.RE_NHC)
+        assert nhc["status"] == "unsupported_graph"
+        assert "carbene_or_aromatic_metal_bond" in nhc["warnings"]
+
+    def test_salt_counterions_preserved_and_explicit_target_metal_respected(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        sodium_complex = "O=C(O[Na])C[S][Tc](=[O])([S]CC(=O)O[Na])"
+        result = demetallate_coordination_smiles(sodium_complex)
+        assert result["status"] == "ok"
+        assert "Tc" not in result["smiles"]
+        assert result["smiles"].count("Na") == 2
+        assert result["removed_metals"] == ["Tc"]
+
+        already_demetallated = (
+            "C=C(C[S-])[N-]CC(=O)[N-]CC(=O)[N-]CC(=O)[O-].[Na+].[Na+].[O-2]"
+        )
+        preserved = demetallate_coordination_smiles(already_demetallated)
+        assert preserved["status"] in {"no_metal", "already_demetallated"}
+        assert preserved["smiles"] == already_demetallated
+        assert preserved["removed_metals"] == []
+
+        # An explicit target_metal (even a salt counterion) is still honored.
+        explicit = demetallate_coordination_smiles("O=C(O[Na])C", target_metal="Na")
+        assert explicit["status"] == "ok"
+        assert explicit["removed_metals"] == ["Na"]
+        assert "Na" not in explicit["smiles"]
+
+    def test_dummy_metal_degree_and_terminal_markush_rejected(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        unresolved = demetallate_coordination_smiles(
+            "CN1C2CCC1C(COC(=O)CC[S+]1CC[S+](C)[*:1]1(C#[O+])(C#[O+])(C#[O+])"
+            "[*:2])C(c1ccc(F)cc1)C2"
+        )
+        assert unresolved["status"] == "unsupported_graph"
+        assert unresolved["smiles"] is None
+        assert "*:2" in (unresolved["error"] or "")
+        assert "[*:2]" in (unresolved["candidate_smiles"] or "")
+
+    def test_demetallation_batch_tool_and_json_coercion(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import (
+            DemetallateBatchInput,
+            build_demetallation_tool,
+            demetallate_batch,
+        )
+
+        direct = demetallate_batch(
+            [
+                {"compound_id": "mag3", "smiles": self.MAG3},
+                {"compound_id": "bad", "smiles": "C(C)(C)(C)(C)C"},
+            ]
+        )
+        assert set(direct.keys()) == {"resolved", "errors"}
+        assert len(direct["resolved"]) == 1
+        assert direct["resolved"][0]["compound_id"] == "mag3"
+        assert direct["errors"][0]["compound_id"] == "bad"
+
+        tool = build_demetallation_tool()
+        raw = tool.invoke(
+            {
+                "items": [
+                    {"compound_id": "mag3", "smiles": self.MAG3},
+                    {"compound_id": "nhc", "smiles": self.RE_NHC},
+                ]
+            }
+        )
+        payload = json.loads(raw)
+        assert set(payload.keys()) == {"resolved", "errors"}
+        assert payload["resolved"][0]["compound_id"] == "mag3"
+        assert payload["errors"][0]["compound_id"] == "nhc"
+
+        # JSON-stringified items and item smiles are coerced
+        parsed = DemetallateBatchInput(
+            items=json.dumps(
+                [{"compound_id": "9b", "smiles": json.dumps(self.COMPLEX_9B)}]
+            )
+        )
+        assert parsed.items[0].compound_id == "9b"
+        assert parsed.items[0].smiles == self.COMPLEX_9B
+        raw_str = tool.invoke(
+            {
+                "items": json.dumps(
+                    [{"compound_id": "9b", "smiles": self.COMPLEX_9B}]
+                )
+            }
+        )
+        payload_str = json.loads(raw_str)
+        assert set(payload_str.keys()) == {"resolved", "errors"}
+        assert payload_str["resolved"][0]["compound_id"] == "9b"
+        assert payload_str["errors"] == []
+
+    def test_demetallation_applicability_and_provider_wiring(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import (
+            get_demetallation_tool_provider,
+            is_demetallation_applicable,
+        )
+
+        # Prose mention of Tc alone must not trigger the tool
+        assert is_demetallation_applicable(
+            "The isotope Tc is used in nuclear medicine imaging."
+        ) is False
+        assert is_demetallation_applicable("Plain organic prose: CCO is ethanol.") is False
+
+        # Only visual / Chemical Entities metal or DATIVE SMILES triggers
+        assert is_demetallation_applicable(
+            f'<visual id="Figure_2">`{self.MAG3}`</visual>'
+        ) is True
+        assert is_demetallation_applicable(
+            f'<visual id="Figure_9">`{self.COMPLEX_9B}`</visual>'
+        ) is True
+        assert is_demetallation_applicable(
+            "<visual id=\"Figure_1\">`CCO`</visual>"
+        ) is False
+        assert is_demetallation_applicable(
+            "#### Chemical Entities\n| Compound | SMILES |\n| A | `[Tc+5]` |"
+        ) is True
+
+        provider = get_demetallation_tool_provider()
+        assert provider.name == "demetallate_coordination_smiles"
+        assert provider.auto_remind is False
+        assert has_extraction_tool("demetallate_coordination_smiles") is True
+        reg = ExtractionToolRegistry()
+        assert reg.has("demetallate_coordination_smiles") is True
+        assert reg.resolve("demetallate_coordination_smiles").name == (
+            "demetallate_coordination_smiles"
+        )
+
+        project_schema = Path("config/schema.yaml")
+        if project_schema.exists():
+            cfg = load_schema_from_yaml(project_schema)
+            assert "demetallate_coordination_smiles" not in [
+                normalize_tool_spec(t).name for t in cfg.tools
+            ]
+            params = cfg.fields["SMILES"].validators[0].params
+            assert params["demetallate_environment"] is True
+            assert params["smiles_type_field"] == "SMILES_type"
+            assert params["metal_field"] is None

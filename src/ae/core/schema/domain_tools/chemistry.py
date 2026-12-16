@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os  # noqa: F401 (re-exported for test monkeypatching)
 import re
@@ -966,6 +967,1079 @@ def get_iupac_to_smiles_tool_provider() -> RegisteredToolProvider:
         build_tool=build_iupac_to_smiles_tool,
         is_applicable=is_iupac_applicable,
         policy_hint=_IUPAC_POLICY_HINT,
+        auto_remind=False,
+        structured_output_hint=_CHEMISTRY_STRUCTURED_HINT,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic coordination-complex demetallation
+# ---------------------------------------------------------------------------
+#
+# This algorithm is strictly rule-based (element identity, bond order, and
+# valence bookkeeping).  It intentionally contains no per-ligand name tables.
+
+
+@functools.lru_cache(maxsize=1)
+def _metal_element_symbols() -> Tuple[str, ...]:
+    """Return metal element symbols (periodic table minus the organic/non-metal set)."""
+    from ae.core.schema.domain_validators.chemistry import _NON_METAL_ATOMIC_NUMS
+
+    try:
+        from rdkit import Chem
+    except ImportError:
+        return ()
+
+    table = Chem.GetPeriodicTable()
+    symbols: List[str] = []
+    for atomic_num in range(1, 119):
+        if atomic_num in _NON_METAL_ATOMIC_NUMS:
+            continue
+        sym = table.GetElementSymbol(atomic_num)
+        if sym:
+            symbols.append(sym)
+    return tuple(sorted(set(symbols), key=len, reverse=True))
+
+
+def _repair_bare_metal_symbols(smiles: str) -> str:
+    """Bracket bare metal element symbols outside existing ``[...]`` atoms.
+
+    Only symbols matching the exact periodic-table capitalization are repaired,
+    so ordinary organic-subset tokens (``C``, ``N``, ``O``, ``Cl``, ``Br`` ...)
+    are left untouched.
+    """
+    symbols = _metal_element_symbols()
+    if not symbols:
+        return smiles
+    out: List[str] = []
+    i = 0
+    n = len(smiles)
+    while i < n:
+        ch = smiles[i]
+        if ch == "[":
+            end = smiles.find("]", i + 1)
+            if end == -1:
+                out.append(smiles[i:])
+                break
+            out.append(smiles[i : end + 1])
+            i = end + 1
+            continue
+        matched = None
+        for sym in symbols:
+            if smiles.startswith(sym, i):
+                matched = sym
+                break
+        if matched is not None:
+            out.append(f"[{matched}]")
+            i += len(matched)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _parse_demetallation_mol(
+    clean_smiles: str,
+    *,
+    repair_bare_metals: bool,
+) -> Tuple[Optional[Any], str, Optional[str], Optional[str]]:
+    """Parse a SMILES for demetallation, optionally repairing bare metal symbols.
+
+    Returns ``(mol, effective_input, parse_error, repair_warning)``.
+    """
+    from ae.core.schema.domain_validators import chemistry as dv_chem
+
+    mol, err = dv_chem._parse_smiles_mol(
+        clean_smiles,
+        allow_dummy_atoms=True,
+        allow_fragments=True,
+        allow_coordination_complexes=True,
+    )
+    if mol is not None:
+        return mol, clean_smiles, None, None
+    if not repair_bare_metals:
+        return None, clean_smiles, err, None
+
+    repaired = _repair_bare_metal_symbols(clean_smiles)
+    repair_warning = "bare_metal_repair_used" if repaired != clean_smiles else None
+    if repaired != clean_smiles:
+        mol, err2 = dv_chem._parse_smiles_mol(
+            repaired,
+            allow_dummy_atoms=True,
+            allow_fragments=True,
+            allow_coordination_complexes=True,
+        )
+        if mol is not None:
+            return mol, repaired, None, repair_warning
+        err = err2 or err
+    else:
+        repaired = clean_smiles
+
+    try:
+        from rdkit import Chem
+    except ImportError:
+        return None, repaired, err, repair_warning
+
+    raw = Chem.MolFromSmiles(repaired, sanitize=False)
+    if raw is None:
+        return None, repaired, err, repair_warning
+
+    if not (dv_chem._has_metal_atom(raw) or dv_chem._has_dative_bond(raw)):
+        return None, repaired, err, repair_warning
+
+    flags = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+    sanitized = False
+    try:
+        Chem.SanitizeMol(raw, flags)
+        raw.UpdatePropertyCache(strict=False)
+        sanitized = True
+    except Exception:
+        sanitized = False
+    if not sanitized:
+        raw_meta = Chem.MolFromSmiles(repaired, sanitize=False)
+        if raw_meta is not None:
+            meta_flags = flags ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE
+            try:
+                Chem.SanitizeMol(raw_meta, meta_flags)
+                raw_meta.UpdatePropertyCache(strict=False)
+                raw = raw_meta
+                sanitized = True
+            except Exception:
+                sanitized = False
+    if not sanitized:
+        try:
+            raw.UpdatePropertyCache(strict=False)
+        except Exception:
+            pass
+    return raw, repaired, None, repair_warning
+
+
+def _demetallate_result(
+    *,
+    status: str,
+    smiles: Optional[str] = None,
+    removed_metals: Optional[List[str]] = None,
+    warnings: Optional[List[str]] = None,
+    error: Optional[str] = None,
+    candidate_smiles: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "smiles": smiles,
+        "status": status,
+        "removed_metals": list(removed_metals or []),
+        "warnings": list(warnings or []),
+        "error": error,
+        "candidate_smiles": candidate_smiles,
+    }
+
+
+def _collect_metal_atom_indices(
+    mol: Any,
+    *,
+    target_metal: Optional[str] = None,
+    allow_dummy_metal: bool,
+    dative_types: set[Any],
+    non_metal_atomic_nums: Any,
+) -> Tuple[List[int], List[int], List[int]]:
+    """Collect ``(metal_indices, dummy_metal_indices, ordinary_dummy_indices)``.
+
+    Rule-based only: coordination metal elements (atomic number outside the
+    non-metal set, excluding alkali/alkaline-earth salt counterions when no
+    explicit ``target_metal`` is requested), plus generic Markush dummy atoms
+    ``[*:n]`` when they behave as a coordination center.  A dummy is a
+    pseudo-metal when ``allow_dummy_metal`` is enabled and it carries a
+    positive formal charge, receives a dative bond, or has coordination degree
+    ``>= 3`` (ordinary terminal/linking R-group dummies have degree 1 or 2).
+
+    When ``target_metal`` is given explicitly, all metal elements remain
+    eligible so the caller can select the requested metal (including salt
+    counterions such as ``Na``).
+    """
+    dummy_metal_indices: List[int] = []
+    ordinary_dummy_indices: List[int] = []
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() != 0:
+            continue
+        idx = atom.GetIdx()
+        is_dummy_metal = False
+        if allow_dummy_metal:
+            if atom.GetFormalCharge() > 0 or atom.GetDegree() >= 3:
+                is_dummy_metal = True
+            else:
+                for bond in atom.GetBonds():
+                    if (
+                        bond.GetBondType() in dative_types
+                        and bond.GetEndAtomIdx() == idx
+                    ):
+                        is_dummy_metal = True
+                        break
+        if is_dummy_metal:
+            dummy_metal_indices.append(idx)
+        else:
+            ordinary_dummy_indices.append(idx)
+
+    if target_metal is not None:
+        metal_indices = [
+            atom.GetIdx()
+            for atom in mol.GetAtoms()
+            if atom.GetAtomicNum() not in non_metal_atomic_nums
+        ]
+    else:
+        from ae.core.schema.domain_validators.chemistry import (
+            _is_coordination_metal_atom,
+        )
+
+        metal_indices = [
+            atom.GetIdx()
+            for atom in mol.GetAtoms()
+            if _is_coordination_metal_atom(atom)
+        ]
+    metal_indices.extend(dummy_metal_indices)
+    return metal_indices, dummy_metal_indices, ordinary_dummy_indices
+
+
+def _demetallate_coordination_uncached(
+    clean_smiles: str,
+    target_metal: Optional[str],
+    isomeric: bool,
+    remove_disconnected_metals: bool,
+    allow_dummy_metal: bool,
+    repair_bare_metals: bool,
+    strict: bool,
+) -> Dict[str, Any]:
+    from ae.core.schema.domain_validators import chemistry as dv_chem
+
+    warnings: List[str] = []
+
+    def _warn(code: str) -> None:
+        if code not in warnings:
+            warnings.append(code)
+
+    mol, _effective_input, parse_err, repair_warn = _parse_demetallation_mol(
+        clean_smiles,
+        repair_bare_metals=repair_bare_metals,
+    )
+    if mol is None:
+        return _demetallate_result(
+            status="invalid_smiles",
+            warnings=warnings,
+            error=parse_err or f"invalid SMILES syntax or valence: {clean_smiles!r}",
+        )
+    if repair_warn:
+        _warn(repair_warn)
+
+    try:
+        Chem, _ = dv_chem._import_rdkit()
+    except RuntimeError as exc:
+        return _demetallate_result(
+            status="unsupported_graph",
+            warnings=warnings,
+            error=str(exc),
+        )
+
+    dative_types = dv_chem._dative_bond_types(Chem)
+    non_metal_nums = dv_chem._NON_METAL_ATOMIC_NUMS
+
+    try:
+        mol.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+
+    metal_indices, _dummy_metal_indices, ordinary_dummy_indices = (
+        _collect_metal_atom_indices(
+            mol,
+            target_metal=target_metal,
+            allow_dummy_metal=allow_dummy_metal,
+            dative_types=dative_types,
+            non_metal_atomic_nums=non_metal_nums,
+        )
+    )
+    ordinary_dummies = [mol.GetAtomWithIdx(idx) for idx in ordinary_dummy_indices]
+    if ordinary_dummies:
+        labels = []
+        for atom in ordinary_dummies:
+            if atom.GetAtomMapNum():
+                labels.append(f"[*:{atom.GetAtomMapNum()}]")
+            elif atom.GetIsotope():
+                labels.append(f"[{atom.GetIsotope()}*]")
+            else:
+                labels.append("*")
+        candidate = None
+        try:
+            candidate = Chem.MolToSmiles(
+                Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+            )
+        except Exception:
+            candidate = None
+        return _demetallate_result(
+            status="unsupported_graph",
+            warnings=warnings,
+            error=(
+                "unresolved Markush/dummy atom(s) "
+                f"{', '.join(dict.fromkeys(labels))} are not metal centers and are not removed"
+            ),
+            candidate_smiles=candidate,
+        )
+
+    metal_atoms = [mol.GetAtomWithIdx(idx) for idx in metal_indices]
+
+    if not metal_atoms:
+        try:
+            canon = Chem.MolToSmiles(
+                Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+            )
+        except Exception as exc:
+            return _demetallate_result(
+                status="ambiguous",
+                warnings=warnings,
+                error=f"failed to canonicalize metal-free SMILES: {exc}",
+            )
+        status = "already_demetallated" if dv_chem._has_dative_bond(mol) else "no_metal"
+        return _demetallate_result(
+            status=status,
+            smiles=canon,
+            warnings=warnings,
+            candidate_smiles=canon,
+        )
+
+    other_metals: List[Any] = []
+    if target_metal is not None:
+        target_lower = target_metal.strip().lower()
+        selected: List[Any] = []
+        for atom in metal_atoms:
+            if atom.GetAtomicNum() == 0:
+                # Generic dummy metal centers represent the target metal placeholder.
+                selected.append(atom)
+            elif atom.GetSymbol().strip().lower() == target_lower:
+                selected.append(atom)
+            else:
+                other_metals.append(atom)
+        if other_metals:
+            for atom in other_metals:
+                _warn(f"untargeted_metal:{atom.GetSymbol()}")
+            _warn("untargeted_metal_remaining")
+        if not selected:
+            try:
+                canon = Chem.MolToSmiles(
+                    Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+                )
+            except Exception:
+                canon = None
+            return _demetallate_result(
+                status="no_metal",
+                smiles=canon,
+                warnings=warnings,
+                candidate_smiles=canon,
+            )
+    else:
+        selected = metal_atoms
+
+    if len(selected) > 1 and strict:
+        _warn("multiple_metal_centers")
+        candidate = None
+        try:
+            alt = _demetallate_coordination_uncached(
+                clean_smiles,
+                target_metal,
+                isomeric,
+                remove_disconnected_metals,
+                allow_dummy_metal,
+                repair_bare_metals,
+                False,
+            )
+            if alt.get("status") in {"ok", "already_demetallated", "no_metal"}:
+                alt_smiles = alt.get("smiles")
+                if isinstance(alt_smiles, str) and alt_smiles:
+                    candidate = alt_smiles
+        except Exception:
+            candidate = None
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error=(
+                f"multiple metal centers ({len(selected)}) require unambiguous "
+                "single-center demetallation"
+            ),
+            candidate_smiles=candidate,
+        )
+
+    selected_idxs = {atom.GetIdx() for atom in selected}
+
+    # Detect exocyclic metal-carbene double bonds to aromatic rings before any edits.
+    for m_idx in sorted(selected_idxs):
+        m_atom = mol.GetAtomWithIdx(m_idx)
+        for bond in m_atom.GetBonds():
+            if bond.GetBondType() in dative_types:
+                continue
+            other_idx = bond.GetOtherAtomIdx(m_idx)
+            if other_idx in selected_idxs:
+                continue
+            other = mol.GetAtomWithIdx(other_idx)
+            if other.GetAtomicNum() != 6:
+                continue
+            is_double = bond.GetBondType() == Chem.BondType.DOUBLE
+            if not is_double:
+                continue
+            aromatic_ring = other.GetIsAromatic() or (
+                other.IsInRing()
+                and any(nmb.GetIsAromatic() for nmb in other.GetNeighbors())
+            )
+            if aromatic_ring:
+                _warn("carbene_or_aromatic_metal_bond")
+                return _demetallate_result(
+                    status="unsupported_graph",
+                    warnings=warnings,
+                    error=(
+                        "exocyclic metal-carbene double bond to an aromatic ring "
+                        "cannot be demetallated deterministically"
+                    ),
+                )
+
+    # Snapshot donor atom properties and metal-ligand bond classifications before removal.
+    snap: Dict[int, Dict[str, Any]] = {}
+    for atom in mol.GetAtoms():
+        idx = atom.GetIdx()
+        explicit_hs = int(atom.GetNumExplicitHs())
+        try:
+            implicit_hs = int(atom.GetNumImplicitHs())
+        except Exception:
+            implicit_hs = 0
+        total_hs = explicit_hs + implicit_hs
+        try:
+            total_hs = max(total_hs, int(atom.GetTotalNumHs()))
+        except Exception:
+            pass
+        snap[idx] = {
+            "symbol": atom.GetSymbol(),
+            "atomic_num": atom.GetAtomicNum(),
+            "formal_charge": int(atom.GetFormalCharge()),
+            "explicit_hs": explicit_hs,
+            "implicit_hs": implicit_hs,
+            "total_hs": total_hs,
+            "aromatic": bool(atom.GetIsAromatic()),
+        }
+
+    donor_info: Dict[int, Dict[str, Any]] = {}
+    special_thione_s: set[int] = set()
+
+    for m_idx in sorted(selected_idxs):
+        m_atom = mol.GetAtomWithIdx(m_idx)
+        for bond in m_atom.GetBonds():
+            other_idx = bond.GetOtherAtomIdx(m_idx)
+            if other_idx in selected_idxs:
+                continue
+            other = mol.GetAtomWithIdx(other_idx)
+            is_dative = bond.GetBondType() in dative_types
+            if not is_dative and other.GetAtomicNum() == 16:
+                s_atom = other
+                has_double_to_c = False
+                for s_bond in s_atom.GetBonds():
+                    nb_idx = s_bond.GetOtherAtomIdx(other_idx)
+                    if nb_idx == m_idx:
+                        continue
+                    if (
+                        s_bond.GetBondType() == Chem.BondType.DOUBLE
+                        and mol.GetAtomWithIdx(nb_idx).GetAtomicNum() == 6
+                    ):
+                        has_double_to_c = True
+                        break
+                if has_double_to_c and snap[other_idx]["total_hs"] > 0:
+                    special_thione_s.add(other_idx)
+                    info = donor_info.setdefault(
+                        other_idx,
+                        {
+                            "dative": False,
+                            "covalent_order": 0.0,
+                            "covalent_orders": [],
+                        },
+                    )
+                    info["special_thione"] = True
+                    continue
+            info = donor_info.setdefault(
+                other_idx,
+                {
+                    "dative": False,
+                    "covalent_order": 0.0,
+                    "covalent_orders": [],
+                },
+            )
+            if is_dative:
+                info["dative"] = True
+            else:
+                try:
+                    order = float(bond.GetBondTypeAsDouble())
+                except Exception:
+                    order = 1.0
+                if order <= 0:
+                    order = 1.0
+                info["covalent_order"] += order
+                info["covalent_orders"].append(order)
+
+    # Snapshot each donor's remaining valence after breaking M-L covalent
+    # bonds: total remaining bond order, remaining neighbors, and whether all
+    # remaining bonds are single (needed to distinguish R2S from C=S thiones).
+    for donor_idx, info in donor_info.items():
+        donor_atom = mol.GetAtomWithIdx(donor_idx)
+        rem_bo = 0.0
+        remaining_neighbor_idxs: List[int] = []
+        all_remaining_single = True
+        for bond in donor_atom.GetBonds():
+            nb_idx = bond.GetOtherAtomIdx(donor_idx)
+            if nb_idx in selected_idxs:
+                continue
+            try:
+                order = float(bond.GetBondTypeAsDouble())
+            except Exception:
+                order = 1.0
+            rem_bo += order
+            remaining_neighbor_idxs.append(nb_idx)
+            if bond.GetBondType() != Chem.BondType.SINGLE:
+                all_remaining_single = False
+        info["rem_bo"] = rem_bo
+        info["remaining_neighbor_idxs"] = remaining_neighbor_idxs
+        info["all_remaining_single"] = all_remaining_single
+
+    to_remove_idxs = sorted(selected_idxs)
+    if not remove_disconnected_metals:
+        kept: List[int] = []
+        for idx in to_remove_idxs:
+            if mol.GetAtomWithIdx(idx).GetDegree() == 0:
+                _warn("disconnected_metal_retained")
+                continue
+            kept.append(idx)
+        to_remove_idxs = kept
+    removed_metals = [snap[idx]["symbol"] for idx in to_remove_idxs]
+
+    rw = Chem.RWMol(mol)
+    for idx in sorted(to_remove_idxs, reverse=True):
+        rw.RemoveAtom(idx)
+
+    removed_sorted = sorted(to_remove_idxs)
+    removed_set = set(to_remove_idxs)
+
+    def _new_idx(old_idx: int) -> Optional[int]:
+        if old_idx in removed_set:
+            return None
+        return old_idx - sum(1 for r in removed_sorted if r < old_idx)
+
+    for donor_idx, info in donor_info.items():
+        new_idx = _new_idx(donor_idx)
+        if new_idx is None:
+            continue
+        atom = rw.GetAtomWithIdx(new_idx)
+        state = snap[donor_idx]
+        total_hs = int(state["total_hs"])
+        symbol = str(state["symbol"])
+        formal_charge = int(state["formal_charge"])
+        is_aromatic = bool(state["aromatic"])
+        rem_bo = float(info.get("rem_bo", 0.0))
+        if donor_idx in special_thione_s or info.get("special_thione"):
+            atom.SetFormalCharge(int(state["formal_charge"]))
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            _warn("thione_proton_normalization")
+            continue
+
+        # Hypervalent protonated tertiary phosphine [PH] with 3 non-metal
+        # neighbors: the extra H/charge came from metal coordination.
+        if (
+            symbol == "P"
+            and formal_charge == 0
+            and total_hs == 1
+            and abs(rem_bo - 3.0) < 1e-6
+        ):
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            continue
+
+        # Hypervalent protonated thioether [SH] with two single non-metal
+        # neighbors; C=[SH] thiones were already handled above and double
+        # bonds are excluded explicitly.
+        if (
+            symbol == "S"
+            and formal_charge == 0
+            and total_hs == 1
+            and abs(rem_bo - 2.0) < 1e-6
+            and bool(info.get("all_remaining_single", False))
+        ):
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            continue
+
+        # Covalently written cationic sigma-donor already at neutral saturated
+        # valence (R3[N+]-M, R2[S+]-M, R3[P+]-M): drop the formal +1 charge.
+        if (
+            (
+                symbol == "N"
+                and formal_charge == 1
+                and total_hs == 0
+                and abs(rem_bo - 3.0) < 1e-6
+            )
+            or (
+                symbol == "S"
+                and formal_charge == 1
+                and total_hs == 0
+                and abs(rem_bo - 2.0) < 1e-6
+            )
+            or (
+                symbol == "P"
+                and formal_charge == 1
+                and total_hs == 0
+                and abs(rem_bo - 3.0) < 1e-6
+            )
+        ):
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            continue
+
+        # Aromatic cyclopentadienyl carbon: 5-membered ring, exactly two
+        # remaining ring neighbors (both carbon, no exocyclic substituent),
+        # no H, and broken single M-C bond.  Restore the Cp-anion [cH-] site
+        # (not a double-bonded M=C carbene nor an N-heterocyclic carbene).
+        if (
+            symbol == "C"
+            and is_aromatic
+            and total_hs == 0
+            and mol.GetRingInfo().IsAtomInRingOfSize(donor_idx, 5)
+        ):
+            remaining_neighbors = info.get("remaining_neighbor_idxs") or []
+            covalent_orders = info.get("covalent_orders") or []
+            broken_bond_is_single = (
+                not any(order > 1.0 + 1e-6 for order in covalent_orders)
+                and (
+                    abs(float(info.get("covalent_order", 0.0)) - 1.0) < 1e-6
+                    or (
+                        bool(info.get("dative"))
+                        and abs(float(info.get("covalent_order", 0.0))) < 1e-6
+                    )
+                )
+            )
+            if (
+                len(remaining_neighbors) == 2
+                and all(
+                    mol.GetAtomWithIdx(nb).GetAtomicNum() == 6
+                    for nb in remaining_neighbors
+                )
+                and all(
+                    mol.GetRingInfo().IsAtomInRingOfSize(nb, 5)
+                    for nb in remaining_neighbors
+                )
+                and broken_bond_is_single
+            ):
+                atom.SetFormalCharge(-1)
+                atom.SetNoImplicit(True)
+                atom.SetNumExplicitHs(1)
+                _warn("aromatic_anion_charge_delocalization")
+                continue
+
+        if info["dative"] and info["covalent_order"] == 0.0:
+            atom.SetFormalCharge(int(state["formal_charge"]))
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(total_hs)
+        else:
+            order = float(info["covalent_order"])
+            new_charge = int(round(float(state["formal_charge"]) - order))
+            atom.SetFormalCharge(new_charge)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(total_hs)
+
+    out_mol = rw.GetMol()
+    if out_mol.GetNumAtoms() == 0:
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error="no ligand atoms remain after demetallation",
+        )
+    try:
+        Chem.SanitizeMol(out_mol)
+    except Exception as exc:
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error=f"post-demetallation sanitization failed: {exc}",
+        )
+
+    if dv_chem._has_coordination_metal_atom(out_mol):
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error="coordination metal atom(s) remain after demetallation",
+        )
+    if any(atom.GetNumRadicalElectrons() != 0 for atom in out_mol.GetAtoms()):
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error="demetallated graph contains radical electrons",
+        )
+
+    for atom in out_mol.GetAtoms():
+        if (
+            atom.GetAtomicNum() == 6
+            and atom.GetIsAromatic()
+            and atom.GetFormalCharge() < 0
+        ):
+            _warn("aromatic_anion_charge_delocalization")
+            break
+
+    try:
+        canon = Chem.MolToSmiles(out_mol, canonical=True, isomericSmiles=isomeric)
+    except Exception as exc:
+        return _demetallate_result(
+            status="ambiguous",
+            warnings=warnings,
+            error=f"failed to serialize demetallated graph: {exc}",
+        )
+
+    return _demetallate_result(
+        status="ok",
+        smiles=canon,
+        removed_metals=removed_metals,
+        warnings=warnings,
+        candidate_smiles=canon,
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _demetallate_coordination_cached(
+    clean_smiles: str,
+    target_metal: Optional[str],
+    isomeric: bool,
+    remove_disconnected_metals: bool,
+    allow_dummy_metal: bool,
+    repair_bare_metals: bool,
+    strict: bool,
+) -> Dict[str, Any]:
+    return _demetallate_coordination_uncached(
+        clean_smiles,
+        target_metal,
+        isomeric,
+        remove_disconnected_metals,
+        allow_dummy_metal,
+        repair_bare_metals,
+        strict,
+    )
+
+
+def demetallate_coordination_smiles(
+    smiles: str,
+    *,
+    target_metal: Optional[str] = None,
+    isomeric: bool = True,
+    remove_disconnected_metals: bool = True,
+    allow_dummy_metal: bool = True,
+    repair_bare_metals: bool = True,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Deterministically demetallate a coordination-complex SMILES string.
+
+    The algorithm is strictly rule-based on element identity, bond type, and
+    valence bookkeeping (no ligand-name lookup tables).  It restores donor
+    valences either by preserving charge/hydrogen count for dative bonds or by
+    assigning negative formal charges for removed covalent metal-ligand bonds.
+    """
+    if not isinstance(smiles, str):
+        return _demetallate_result(
+            status="invalid_smiles",
+            error=f"expected SMILES string, got {type(smiles).__name__}",
+        )
+    clean = smiles.strip()
+    if not clean:
+        return _demetallate_result(status="invalid_smiles", error="empty SMILES string")
+
+    target_norm = (
+        target_metal.strip() if isinstance(target_metal, str) and target_metal.strip() else None
+    )
+    cached = _demetallate_coordination_cached(
+        clean,
+        target_norm,
+        bool(isomeric),
+        bool(remove_disconnected_metals),
+        bool(allow_dummy_metal),
+        bool(repair_bare_metals),
+        bool(strict),
+    )
+    # Return a fresh copy so callers cannot mutate cached lists/dict.
+    return {
+        "smiles": cached["smiles"],
+        "status": cached["status"],
+        "removed_metals": list(cached["removed_metals"]),
+        "warnings": list(cached["warnings"]),
+        "error": cached["error"],
+        "candidate_smiles": cached["candidate_smiles"],
+    }
+
+
+_DEMETALLATION_POLICY_HINT = (
+    "TOOL `demetallate_coordination_smiles`:\n"
+    "- Use this deterministic RDKit tool for metal-coordination or DATIVE-bond SMILES when you "
+    "need the metal-free ligand/environment representation (for example when `SMILES_type = "
+    "'environment'`).\n"
+    "- Pass a batch in `items` with `{compound_id, smiles}` entries; optionally set "
+    "`target_metal` (or per-item `target_metal`).\n"
+    "- The response has exactly `resolved` and `errors`. For `resolved` entries use the returned "
+    "canonical metal-free `smiles`; for `errors` entries repair by supplying metal-free ligand "
+    "SMILES separated by `.` (or recover the ligand from prose/IUPAC) instead of repeating the "
+    "metallated SMILES.\n"
+    "- Do not invent ligand structures or manually rewrite coordination graphs when the tool "
+    "reports `ambiguous` or `unsupported_graph`."
+)
+
+
+class DemetallateItemInput(BaseModel):
+    """Single coordination SMILES item for batch demetallation."""
+
+    compound_id: Optional[str] = Field(
+        default=None,
+        description="Optional compound identifier matching the target compound row",
+    )
+    smiles: str = Field(
+        description="Coordination-complex or metal-containing SMILES string to demetallate"
+    )
+    target_metal: Optional[str] = Field(
+        default=None,
+        description="Optional metal element symbol to target (e.g. 'Tc', 'Re'); others are kept",
+    )
+
+    @field_validator("smiles", mode="before")
+    @classmethod
+    def _coerce_smiles_string(cls, v: Any) -> Any:
+        parsed = _parse_json_like_arg(v)
+        if isinstance(parsed, str):
+            return parsed
+        return v
+
+
+class DemetallateBatchInput(BaseModel):
+    """Arguments schema for demetallate_coordination_smiles tool."""
+
+    items: List[DemetallateItemInput] = Field(
+        description="List of {compound_id, smiles, target_metal?} entries to demetallate in batch"
+    )
+    target_metal: Optional[str] = Field(
+        default=None,
+        description="Optional default metal element symbol applied to all items",
+    )
+    isomeric: bool = Field(
+        default=True,
+        description="Whether to preserve stereochemistry in the canonical output SMILES",
+    )
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _coerce_items_list(cls, v: Any) -> Any:
+        parsed = _parse_json_like_arg(v)
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [
+                _parse_json_like_arg(item) if isinstance(item, str) else item
+                for item in parsed
+            ]
+        return parsed
+
+
+def demetallate_batch(
+    items: List[Any],
+    *,
+    target_metal: Optional[str] = None,
+    isomeric: bool = True,
+    **_: Any,
+) -> Dict[str, Any]:
+    """Demetallate a batch of SMILES items and return strictly ``resolved``/``errors`` keys."""
+    resolved: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    for raw_item in items or []:
+        if isinstance(raw_item, BaseModel):
+            item = raw_item.model_dump()
+        elif isinstance(raw_item, dict):
+            item = raw_item
+        else:
+            errors.append(
+                {
+                    "compound_id": "?",
+                    "error": f"unsupported item type: {type(raw_item).__name__}",
+                }
+            )
+            continue
+
+        raw_cid = item.get("compound_id")
+        cid = str(raw_cid).strip() if raw_cid is not None and str(raw_cid).strip() else ""
+        raw_smi = item.get("smiles")
+        if not isinstance(raw_smi, str) or not raw_smi.strip():
+            errors.append(
+                {
+                    "compound_id": cid or "?",
+                    "error": "smiles must be a non-empty string",
+                }
+            )
+            continue
+
+        item_target = item.get("target_metal")
+        effective_target = (
+            item_target
+            if isinstance(item_target, str) and item_target.strip()
+            else target_metal
+        )
+        res = demetallate_coordination_smiles(
+            raw_smi,
+            target_metal=effective_target,
+            isomeric=isomeric,
+        )
+        if res["status"] in {"ok", "already_demetallated", "no_metal"}:
+            entry: Dict[str, Any] = {
+                "compound_id": cid,
+                "smiles": res["smiles"],
+                "status": res["status"],
+                "removed_metals": res["removed_metals"],
+                "warnings": res["warnings"],
+            }
+            resolved.append(entry)
+        else:
+            err_entry: Dict[str, Any] = {
+                "compound_id": cid or "?",
+                "status": res["status"],
+                "error": (
+                    res["error"]
+                    or "demetallation failed; provide metal-free ligand SMILES separated by '.'"
+                ),
+                "warnings": res["warnings"],
+            }
+            if res.get("candidate_smiles"):
+                err_entry["candidate_smiles"] = res["candidate_smiles"]
+            errors.append(err_entry)
+
+    if not resolved and not errors:
+        errors.append({"compound_id": "?", "error": "No SMILES items provided."})
+
+    return {"resolved": resolved, "errors": errors}
+
+
+def build_demetallation_tool(**_: Any) -> Any:
+    """Build the LangChain StructuredTool for deterministic coordination demetallation."""
+    from langchain_core.tools import StructuredTool
+
+    def _run_demetallate(
+        items: List[Any],
+        target_metal: Optional[str] = None,
+        isomeric: bool = True,
+    ) -> str:
+        norm_items: List[Dict[str, Any]] = []
+        for it in items or []:
+            if isinstance(it, BaseModel):
+                norm_items.append(it.model_dump())
+            elif isinstance(it, dict):
+                norm_items.append(it)
+        res = demetallate_batch(
+            norm_items,
+            target_metal=target_metal,
+            isomeric=isomeric,
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    return StructuredTool.from_function(
+        func=_run_demetallate,
+        name="demetallate_coordination_smiles",
+        description=(
+            "Deterministically strip metal coordination centers from SMILES strings via "
+            "rules-based RDKit valence restoration and return canonical metal-free "
+            "ligand/environment SMILES for a batch of compounds."
+        ),
+        args_schema=DemetallateBatchInput,
+    )
+
+
+def _demetallation_region_text(doc_text: str) -> List[str]:
+    """Collect ``<visual>`` bodies and Chemical Entities sections from document text."""
+    regions: List[str] = []
+    for match in _MARKUSH_VISUAL_BLOCK_RE.finditer(doc_text):
+        body = match.group("body") or ""
+        if body.strip():
+            regions.append(body)
+    section_re = re.compile(
+        r"(?ims)^[^\n]*Chemical\s+Entities(?:\s+Registry)?[^\n]*\n"
+        r"(?P<body>.*?)(?=^\s*#{1,6}\s|\n\s*<visual\b|\Z)"
+    )
+    for match in section_re.finditer(doc_text):
+        body = match.group("body") or ""
+        if body.strip():
+            regions.append(body)
+    return regions
+
+
+def _iter_smiles_candidates(text: str) -> List[str]:
+    """Extract likely SMILES substrings from a visual/entity text block."""
+    candidates: List[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip().strip("`").strip()
+        if len(cleaned) < 3:
+            return
+        if cleaned.startswith("**") and cleaned.endswith("**"):
+            cleaned = cleaned[2:-2].strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for match in re.finditer(r"`([^`\n]+)`", text):
+        _add(match.group(1))
+    for line in text.splitlines():
+        if "|" in line:
+            for cell in line.split("|"):
+                _add(cell)
+    # Fallback for unquoted SMILES embedded in visual bodies.
+    for match in re.finditer(r"[A-Za-z0-9@+\-\[\]\(\)=#$\\/.:*%<>]+", text):
+        _add(match.group(0))
+    return candidates
+
+
+def is_demetallation_applicable(doc_text: str) -> bool:
+    """Return True only if visual/Chemical Entities content holds metal or DATIVE SMILES."""
+    if not doc_text or not doc_text.strip():
+        return False
+    from ae.core.schema.domain_validators import chemistry as dv_chem
+
+    regions = _demetallation_region_text(doc_text)
+    if not regions:
+        return False
+
+    for region in regions:
+        for candidate in _iter_smiles_candidates(region):
+            mol, _effective, _err, _repair = _parse_demetallation_mol(
+                candidate,
+                repair_bare_metals=True,
+            )
+            if mol is None:
+                continue
+            if dv_chem._has_metal_atom(mol) or dv_chem._has_dative_bond(mol):
+                return True
+            dative_types = dv_chem._dative_bond_types(
+                dv_chem._import_rdkit()[0]
+            )
+            for atom in mol.GetAtoms():
+                if atom.GetAtomicNum() == 0 and (
+                    atom.GetFormalCharge() > 0
+                    or any(
+                        b.GetBondType() in dative_types
+                        and b.GetEndAtomIdx() == atom.GetIdx()
+                        for b in atom.GetBonds()
+                    )
+                ):
+                    return True
+    return False
+
+
+def get_demetallation_tool_provider() -> RegisteredToolProvider:
+    """Return the RegisteredToolProvider descriptor for coordination SMILES demetallation."""
+    return RegisteredToolProvider(
+        name="demetallate_coordination_smiles",
+        build_tool=build_demetallation_tool,
+        is_applicable=is_demetallation_applicable,
+        policy_hint=_DEMETALLATION_POLICY_HINT,
         auto_remind=False,
         structured_output_hint=_CHEMISTRY_STRUCTURED_HINT,
     )

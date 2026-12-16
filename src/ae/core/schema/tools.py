@@ -131,6 +131,9 @@ _LAZY_BUILTIN_TOOL_PROVIDERS: Dict[str, str] = {
     "resolve_iupac_to_smiles": (
         "ae.core.schema.domain_tools.chemistry:get_iupac_to_smiles_tool_provider"
     ),
+    "demetallate_coordination_smiles": (
+        "ae.core.schema.domain_tools.chemistry:get_demetallation_tool_provider"
+    ),
 }
 
 
