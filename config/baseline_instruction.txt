@@ -19,4 +19,4 @@ You need to extract all samples from each article except those that fall under t
 6. No ligand of the organometallic complex contains more than one carbon (exclude CO, Me).
 7. The image of the organometallic complex or chelate ligand contains errors in the figure/scheme captions.
 
-Do not skip any entries. It is imperative that you should not make up any information or take information you already know. If you did not find the parameter in the text, write "NaN"."""
+Do not skip any entries. It is imperative that you should not make up any information or take information you already know. If you did not find the parameter in the text, return null."""
