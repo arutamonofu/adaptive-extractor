@@ -531,6 +531,7 @@ def build_extraction_judge_fingerprint(
         )
         if ext_cfg is not None
         else False,
+        "strip_oracle_notes_prompt": True,
         "agent_thinking_level": _safe_prim(getattr(ext_cfg, "agent_thinking_level", None))
         if ext_cfg is not None
         else None,

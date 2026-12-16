@@ -43,6 +43,11 @@ _ORACLE_NOTES_COMMENT_RE = re.compile(r"<!--\s*oracle_notes:\s*(.*?)\s*-->", re.
 _MISMATCH_ENTRY_RE = re.compile(r"(?:^|;\s*)[^;]*?:\s*mismatch_flagged\b")
 
 
+def strip_oracle_notes_comments(text: str) -> str:
+    """Remove only ``<!-- oracle_notes: ... -->`` comments from text."""
+    return _ORACLE_NOTES_COMMENT_RE.sub("", text or "")
+
+
 def count_mismatch_flagged_from_markdown(rendered_markdown: str) -> int:
     """Count mismatch_flagged entries inside <!-- oracle_notes: ... --> comments."""
     if not rendered_markdown:

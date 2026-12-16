@@ -39,6 +39,7 @@ from ae.ingestion.parsers.gemini.stages.render_markdown import (
     replace_manifest_with_enrichment,
     run_render,
     run_render_manifest,
+    strip_oracle_notes_comments,
 )
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     compute_crop_rect_and_dpi,
@@ -110,4 +111,5 @@ __all__ = [
     "assemble_manifest_markdown",
     "extract_unparsed_visual_ids",
     "has_unparsed_visuals",
+    "strip_oracle_notes_comments",
 ]

@@ -456,15 +456,20 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
 
     def _run_dspy_fallback(self, document_text: str) -> dspy.Prediction:
         """Execute DSPy ChainOfThought fallback, respecting client adapter if configured."""
+        from ae.ingestion.parsers.gemini.stages.render_markdown import (
+            strip_oracle_notes_comments,
+        )
+
+        llm_document_text = strip_oracle_notes_comments(document_text)
         if self._client is not None and hasattr(self._client, "get_dspy_adapter"):
             try:
                 adapter = self._client.get_dspy_adapter()
                 if isinstance(adapter, dspy.LM):
                     with dspy.context(lm=adapter):
-                        return self.prog(document_text=document_text)
+                        return self.prog(document_text=llm_document_text)
             except Exception as e:
                 logger.debug(f"Could not bind client DSPy adapter for fallback: {e}")
-        return self.prog(document_text=document_text)
+        return self.prog(document_text=llm_document_text)
 
     def forward(self, document_text: str) -> dspy.Prediction:
         """Execute the extraction pipeline via ExtractionGraph or DSPy fallback."""

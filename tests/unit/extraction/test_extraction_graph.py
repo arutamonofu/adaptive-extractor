@@ -7,7 +7,7 @@ import httpx
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, Field
@@ -1776,6 +1776,178 @@ def test_build_structured_messages_separates_static_prefix_and_dynamic_instructi
     assert "Dynamic batch 1 instruction" not in msgs[1].content
     assert isinstance(msgs[2], HumanMessage)
     assert msgs[2].content == "Dynamic batch 1 instruction"
+
+
+def test_oracle_notes_stripped_from_all_llm_prompts_disk_unchanged(tmp_path):
+    raw_doc = (
+        "<!-- document_id: oracle_doc -->\n\n"
+        "Intro text before.\n\n"
+        "<!-- page_break -->\n\n"
+        "Body text after.\n"
+        "<!-- oracle_notes: 1a: mismatch_flagged (Formula mismatch) -->\n\n"
+        '<visual id="Figure_1" type="scheme">\n'
+        "> Manifest stub for Figure_1\n"
+        "</visual>\n"
+    )
+    tool_oracle = (
+        '<visual id="Figure_1" type="scheme">\n'
+        "Parsed Figure_1 content.\n"
+        "<!-- oracle_notes: Figure_1: mismatch_flagged (visual mismatch) -->\n"
+        "</visual>"
+    )
+
+    class _FakeVisualTool:
+        name = "parse_visuals"
+
+        def invoke(self, kwargs):
+            return tool_oracle
+
+    captured_agent_messages: list[list[object]] = []
+    llm = MagicMock()
+
+    def _bind_tools(tools, **kwargs):
+        runner = MagicMock()
+
+        def _invoke(messages):
+            captured_agent_messages.append(list(messages))
+            return AIMessage(content="done")
+
+        runner.invoke.side_effect = _invoke
+        return runner
+
+    llm.bind_tools.side_effect = _bind_tools
+
+    graph = ExtractionGraph(
+        llm=llm,
+        output_model=DummyOutput,
+        ingestion_dir=tmp_path,
+        max_tool_iterations=3,
+        tools=[_FakeVisualTool()],
+    )
+    doc_file = tmp_path / "oracle_doc" / "oracle_doc.md"
+    doc_file.parent.mkdir(parents=True, exist_ok=True)
+    doc_file.write_text(raw_doc, encoding="utf-8")
+
+    # 1. _prepare_input strips only LLM prompt copy; disk/state/caches stay raw.
+    initial_state: ExtractionState = {
+        "doc_id": "oracle_doc",
+        "document_text": raw_doc,
+        "system_instruction": "Extract all data",
+        "messages": [],
+        "tool_iterations": 0,
+        "extracted_data": None,
+        "rationale": None,
+    }
+    prep = graph._prepare_input(initial_state)
+    prompt = prep["messages"][1].content
+    assert isinstance(prompt, str)
+    assert "oracle_notes" not in prompt
+    assert "<!-- document_id: oracle_doc -->" in prompt
+    assert "<!-- page_break -->" in prompt
+    assert "Intro text before." in prompt
+    assert prep["document_text"] == raw_doc
+    assert graph._last_document_texts["oracle_doc"] == raw_doc
+    assert graph._last_disk_texts["oracle_doc"] == raw_doc
+    assert doc_file.read_text(encoding="utf-8") == raw_doc
+
+    # 2. _build_structured_messages cleans document_text and tool_results copies.
+    build_state = {
+        "doc_id": "oracle_doc",
+        "document_text": raw_doc,
+        "system_instruction": "Extract all data",
+        "tool_results": [
+            {
+                "tool": "demo_tool",
+                "args": {},
+                "output": "tool out\n<!-- oracle_notes: hidden tool note -->",
+            }
+        ],
+    }
+    struct_msgs = graph._build_structured_messages(build_state, "Extract.")
+    struct_text = "\n".join(str(m.content) for m in struct_msgs)
+    assert "oracle_notes" not in struct_text
+    assert "<!-- document_id: oracle_doc -->" in struct_text
+    assert "<!-- page_break -->" in struct_text
+    assert build_state["document_text"] == raw_doc
+    assert build_state["tool_results"][0]["output"].endswith(
+        "<!-- oracle_notes: hidden tool note -->"
+    )
+
+    # 3. Fallback branch cleans copies only, preserving message types/tool_call_id.
+    fallback_state = {
+        "doc_id": "oracle_doc",
+        "document_text": "",
+        "system_instruction": "Extract all data",
+        "messages": [
+            SystemMessage(content="Extract all data"),
+            HumanMessage(
+                content=(
+                    "Human text\n<!-- page_break -->\n"
+                    "<!-- oracle_notes: human note -->"
+                )
+            ),
+            AIMessage(content="thinking"),
+            ToolMessage(
+                content="tool result\n<!-- oracle_notes: tool note -->",
+                tool_call_id="tc-1",
+                name="parse_visuals",
+            ),
+        ],
+    }
+    fallback_msgs = graph._build_structured_messages(fallback_state, "Extract.")
+    assert all("oracle_notes" not in str(m.content) for m in fallback_msgs)
+    fallback_tool_msgs = [m for m in fallback_msgs if isinstance(m, ToolMessage)]
+    assert len(fallback_tool_msgs) == 1
+    assert fallback_tool_msgs[0].tool_call_id == "tc-1"
+    assert fallback_tool_msgs[0].name == "parse_visuals"
+    assert "Human text" in "\n".join(str(m.content) for m in fallback_msgs)
+    assert "<!-- page_break -->" in "\n".join(str(m.content) for m in fallback_msgs)
+    assert "oracle_notes" in str(fallback_state["messages"][1].content)
+    assert "oracle_notes" in str(fallback_state["messages"][3].content)
+
+    # 4. _agent_node after _tool_node cleans ToolMessage and document copies.
+    tool_input_messages = [
+        *prep["messages"],
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "parse_visuals",
+                    "args": {"visual_ids": ["Figure_1"]},
+                    "id": "call-1",
+                }
+            ],
+        ),
+    ]
+    tool_state: ExtractionState = {
+        **prep,
+        "messages": tool_input_messages,
+    }
+    tool_update = graph._tool_node(tool_state)
+    raw_tool_message = tool_update["messages"][-1]
+    assert isinstance(raw_tool_message, ToolMessage)
+    assert "oracle_notes" in str(raw_tool_message.content)
+    assert tool_update["document_text"] != raw_doc
+    assert "oracle_notes" in tool_update["document_text"]
+
+    combined_state: ExtractionState = {
+        **tool_state,
+        **tool_update,
+        "messages": [*tool_input_messages, *tool_update["messages"]],
+    }
+    graph._agent_node(combined_state)
+    assert len(captured_agent_messages) == 1
+    sent_messages = captured_agent_messages[0]
+    sent_text = "\n".join(str(getattr(m, "content", m)) for m in sent_messages)
+    assert "oracle_notes" not in sent_text
+    assert "<!-- document_id: oracle_doc -->" in sent_text
+    assert "<!-- page_break -->" in sent_text
+    sent_tool_msgs = [m for m in sent_messages if isinstance(m, ToolMessage)]
+    assert len(sent_tool_msgs) == 1
+    assert sent_tool_msgs[0].tool_call_id == "call-1"
+    assert any("oracle_notes" in str(m.content) for m in combined_state["messages"])
+    assert "oracle_notes" in combined_state["document_text"]
+    assert doc_file.read_text(encoding="utf-8") == raw_doc
 
 
 def test_invoke_with_retry_does_not_double_count_latency_on_post_validation_error(tmp_path):

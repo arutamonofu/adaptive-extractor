@@ -90,6 +90,7 @@ from ae.ingestion.parsers.gemini.stages.render_markdown import (
     extract_unparsed_visual_ids,
     has_unparsed_visuals,
     replace_manifest_with_enrichment,
+    strip_oracle_notes_comments,
 )
 from ae.ingestion.service import VisualParsingService
 from ae.ingestion.tool import make_visual_parsing_tool
@@ -810,6 +811,32 @@ def _classify_visual_outcome(
     if has_partial_note or bool(unparsed_in_block):
         return "partial", False
     return "completed", True
+
+
+def _strip_oracle_notes_from_message(message: Any) -> Any:
+    """Return a copy of a message with only string content stripped of oracle_notes comments."""
+    content = getattr(message, "content", None)
+    if not isinstance(content, str):
+        return message
+    cleaned = strip_oracle_notes_comments(content)
+    model_copy = getattr(message, "model_copy", None)
+    if callable(model_copy):
+        try:
+            return model_copy(update={"content": cleaned})
+        except Exception:
+            pass
+    legacy_copy = getattr(message, "copy", None)
+    if callable(legacy_copy):
+        try:
+            return legacy_copy(update={"content": cleaned})
+        except Exception:
+            pass
+    return message
+
+
+def _strip_oracle_notes_from_messages(messages: Sequence[Any]) -> list[Any]:
+    """Return a copied message list with oracle_notes comments removed from string content."""
+    return [_strip_oracle_notes_from_message(message) for message in messages]
 
 
 def _merge_tool_visuals_into_document(
@@ -1568,7 +1595,8 @@ class ExtractionGraph:
         sys_inst = state.get("system_instruction", "")
         sys_prompt = self._build_system_prompt(sys_inst)
 
-        human_prompt = f"Document `{doc_id}`:\n\n{raw_text}"
+        prompt_text = strip_oracle_notes_comments(raw_text)
+        human_prompt = f"Document `{doc_id}`:\n\n{prompt_text}"
 
         return {
             "doc_id": doc_id,
@@ -1876,11 +1904,13 @@ class ExtractionGraph:
             else:
                 agent_messages = [SystemMessage(content=routing_demos_block), *agent_messages]
 
+        llm_messages = _strip_oracle_notes_from_messages(agent_messages)
+
         def _call_agent() -> Any:
             target = self._apply_retry_temperature(
                 model_with_tools, is_retry, base_llm=target_agent_llm
             )
-            return target.invoke(agent_messages)
+            return target.invoke(llm_messages)
 
         def _on_agent_retry(_attempt: int, exc: Exception) -> None:
             nonlocal is_retry
@@ -1901,7 +1931,7 @@ class ExtractionGraph:
                 node="agent_node",
                 stage="agent_node",
                 doc_id=state["doc_id"],
-                messages=agent_messages,
+                messages=llm_messages,
                 outputs=[getattr(response, "content", response)],
                 tool_calls=getattr(response, "tool_calls", None),
                 latency_s=round(time.perf_counter() - call_start, 4),
@@ -2480,11 +2510,13 @@ class ExtractionGraph:
         user_instruction: str,
     ) -> list[BaseMessage]:
         """Build a prefix-cache-aligned prompt from enriched document_text and tool results."""
-        doc_text = state.get("document_text", "")
+        doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
         sys_inst = state.get("system_instruction", "")
         full_sys_inst = self._build_system_prompt(sys_inst, include_tool_policies=True)
 
-        tool_results_section = self._format_tool_results_section(state)
+        tool_results_section = strip_oracle_notes_comments(
+            self._format_tool_results_section(state)
+        )
         tool_results_part = f"\n\n{tool_results_section}" if tool_results_section else ""
         extraction_demos_block = self._format_extraction_demos()
 
@@ -2504,7 +2536,9 @@ class ExtractionGraph:
             return messages
 
         # Fallback for unit tests providing only messages without document_text
-        structured_messages: list[BaseMessage] = list(state.get("messages", []))
+        structured_messages: list[BaseMessage] = _strip_oracle_notes_from_messages(
+            state.get("messages", [])
+        )
         if structured_messages and isinstance(structured_messages[0], SystemMessage):
             structured_messages[0] = SystemMessage(content=full_sys_inst)
         while (
@@ -2519,7 +2553,7 @@ class ExtractionGraph:
             structured_messages.append(HumanMessage(content=extraction_demos_block))
         if not structured_messages or not isinstance(structured_messages[-1], HumanMessage):
             structured_messages.append(HumanMessage(content=user_instruction))
-        return structured_messages
+        return _strip_oracle_notes_from_messages(structured_messages)
 
     def _call_structured_model(
         self,
