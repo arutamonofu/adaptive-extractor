@@ -23,7 +23,6 @@ from typing import Any, Literal, Optional
 
 from ae.core.schema.domain_validators.chemistry import (
     _has_dative_bond,
-    _has_metal_atom,
     _is_coordination_mol,
     _is_metal_atom,
 )
@@ -1134,8 +1133,16 @@ def _has_carbene_center(mol: Any) -> bool:
     return False
 
 
-def _is_coordination_chembl_artifact(mol: Any, msg_lower: str) -> bool:
+def _is_coordination_chembl_artifact(
+    mol: Any,
+    msg_lower: str,
+    *,
+    allow_coordination_complexes: bool = False,
+    generated_2d_layout: bool = False,
+) -> bool:
     """Return True for ChEMBL findings that are expected artifacts of coordination graphs."""
+    if not allow_coordination_complexes:
+        return False
     if not _is_coordination_mol(mol):
         return False
     msg_lower = str(msg_lower).lower()
@@ -1160,6 +1167,11 @@ def _is_coordination_chembl_artifact(mol: Any, msg_lower: str) -> bool:
             for atom in radicals
         ):
             return True
+    if generated_2d_layout and (
+        "crossed bond in a ring" in msg_lower
+        or "two (or more) atoms with exactly the same coordinates" in msg_lower
+    ):
+        return True
     return False
 
 
@@ -1176,6 +1188,10 @@ def check_chembl_structure_detailed(
         from chembl_structure_pipeline import checker
         from rdkit import Chem
 
+        try:
+            generated_2d_layout = mol.GetNumConformers() == 0
+        except Exception:
+            generated_2d_layout = False
         molblock = Chem.MolToMolBlock(mol)
         issues = checker.check_molblock(molblock)
         is_macro = exempt_macrocycles and _is_macrocycle(mol)
@@ -1190,10 +1206,11 @@ def check_chembl_structure_detailed(
                 continue
             if has_carbene and ("radical" in msg_lower or "carbene" in msg_lower):
                 continue
-            if (
-                allow_coordination_complexes
-                and _is_coordination_mol(mol)
-                and _is_coordination_chembl_artifact(mol, msg_lower)
+            if _is_coordination_chembl_artifact(
+                mol,
+                msg_lower,
+                allow_coordination_complexes=allow_coordination_complexes,
+                generated_2d_layout=generated_2d_layout,
             ):
                 continue
             filtered.append((sev_int, msg))
