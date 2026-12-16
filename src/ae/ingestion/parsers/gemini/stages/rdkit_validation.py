@@ -446,18 +446,126 @@ def _is_roundtrip_risky_molecule(
 
 def _render_smiles_to_pil(
     smiles: str,
-    size: tuple[int, int] = (500, 500),
+    size: tuple[int, int] = (1000, 1000),
     *,
     allow_coordination_complexes: bool = False,
 ) -> Optional[Any]:
-    """Render a SMILES string into an in-memory PIL Image for ViCoR comparison."""
+    """Render a SMILES string into an in-memory PIL Image for ViCoR comparison.
+
+    Uses the Cairo vector drawer at high resolution with CoordGen layout when available,
+    an opaque white background, and explicit hydrogens on donor heteroatoms. Falls back
+    to RDKit's legacy ``Draw.MolToImage`` if Cairo drawing fails on a non-standard graph.
+    """
     mol = _parse_oracle_mol(smiles, allow_coordination_complexes=allow_coordination_complexes)
     if mol is None:
         return None
     try:
-        from rdkit.Chem import Draw
+        width, height = int(size[0]), int(size[1])
+    except Exception:
+        width, height = 1000, 1000
+    width = max(width, 1)
+    height = max(height, 1)
 
-        return Draw.MolToImage(mol, size=size)
+    try:
+        from rdkit import Chem
+
+        render_mol = Chem.Mol(mol)
+        # Explicitly draw hydrogens on donor heteroatoms (N, O, P, S, Se) so NH/OH/SH
+        # donors are visible in the comparison render; carbon hydrogens stay implicit.
+        try:
+            donor_idxs = [
+                atom.GetIdx()
+                for atom in render_mol.GetAtoms()
+                if atom.GetAtomicNum() in (7, 8, 15, 16, 34)
+                and atom.GetTotalNumHs() > 0
+            ]
+            if donor_idxs:
+                render_mol = Chem.AddHs(render_mol, onlyOnAtoms=donor_idxs, addCoords=False)
+        except Exception:
+            pass
+
+        try:
+            from rdkit.Chem import rdCoordGen
+
+            rdCoordGen.AddCoords(render_mol)
+        except Exception:
+            try:
+                from rdkit.Chem import rdDepictor
+
+                rdDepictor.Compute2DCoords(render_mol)
+            except Exception:
+                pass
+
+        try:
+            from io import BytesIO
+
+            from PIL import Image
+            from rdkit.Chem.Draw import rdMolDraw2D
+
+            drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
+            opts = drawer.drawOptions()
+            try:
+                opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
+                opts.clearBackground = True
+            except Exception:
+                pass
+            opts.includeRadicals = True
+            try:
+                opts.useDefaultAtomPalette()
+            except Exception:
+                pass
+            try:
+                opts.minFontSize = max(int(getattr(opts, "minFontSize", 6)), 12)
+                opts.maxFontSize = max(int(getattr(opts, "maxFontSize", 40)), 48)
+            except Exception:
+                pass
+
+            drawer.DrawMolecule(render_mol)
+            drawer.FinishDrawing()
+            png_bytes = drawer.GetDrawingText()
+            img = Image.open(BytesIO(png_bytes))
+            img.load()
+            return img.convert("RGB")
+        except Exception as cairo_exc:
+            logger.debug(
+                f"Cairo render failed for SMILES '{smiles}' ({cairo_exc}); falling back to "
+                "Draw.MolToImage/SVG rasterization."
+            )
+            try:
+                from rdkit.Chem import Draw
+
+                return Draw.MolToImage(render_mol, size=(width, height))
+            except Exception as legacy_exc:
+                logger.debug(f"Draw.MolToImage fallback failed for '{smiles}': {legacy_exc}")
+            try:
+                from io import BytesIO
+
+                import pymupdf as fitz
+                from PIL import Image
+                from rdkit.Chem.Draw import rdMolDraw2D
+
+                svg_drawer = rdMolDraw2D.MolDraw2DSVG(width, height)
+                svg_opts = svg_drawer.drawOptions()
+                try:
+                    svg_opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
+                    svg_opts.clearBackground = True
+                except Exception:
+                    pass
+                svg_drawer.DrawMolecule(render_mol)
+                svg_drawer.FinishDrawing()
+                svg_bytes = svg_drawer.GetDrawingText().encode("utf-8")
+                svg_doc = fitz.open(stream=svg_bytes, filetype="svg")
+                try:
+                    pix = svg_doc[0].get_pixmap(alpha=False)
+                    png_bytes = pix.tobytes("png")
+                finally:
+                    svg_doc.close()
+                img = Image.open(BytesIO(png_bytes))
+                img.load()
+                return img.convert("RGB")
+            except Exception as svg_exc:
+                logger.debug(f"SVG fallback failed for SMILES '{smiles}': {svg_exc}")
+                return None
     except Exception as exc:
         logger.debug(f"Could not render SMILES '{smiles}' to PIL image: {exc}")
         return None

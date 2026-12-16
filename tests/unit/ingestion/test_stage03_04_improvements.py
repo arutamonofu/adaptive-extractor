@@ -25,6 +25,7 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     compose_parse_prompt,
     split_parse_prompt,
 )
+from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_to_pil
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     _expand_clip_rect_for_border_touch,
     compute_crop_rect_and_dpi,
@@ -252,6 +253,36 @@ def test_chembl_layout_artifact_filter_only_when_coordination_enabled(
     )
     with_conf_msgs = [m.lower() for _, m in with_conf_issues]
     assert any("crossed bond in a ring" in m for m in with_conf_msgs)
+
+
+def test_render_smiles_to_pil_high_resolution_organic_and_coordination() -> None:
+    cases = [
+        ("N[C@@H](Cc1cnc[nH]1)C(=O)O", False),
+        ("[O]=[Tc+]123([O]CC[O]1)[N]1CC[N]2CC[N]3CC1", True),
+    ]
+    for smiles, allow_coord in cases:
+        img = _render_smiles_to_pil(smiles, allow_coordination_complexes=allow_coord)
+        assert img is not None
+        assert isinstance(img, Image.Image)
+        assert img.size == (1000, 1000)
+        assert img.mode == "RGB"
+        assert img.getpixel((0, 0)) == (255, 255, 255)
+        # Ensure the drawing is not blank.
+        assert img.convert("L").getextrema()[0] < 128
+
+
+def test_render_smiles_to_pil_falls_back_when_cairo_unavailable(monkeypatch) -> None:
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    class _BrokenDrawer:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("cairo unavailable")
+
+    monkeypatch.setattr(rdMolDraw2D, "MolDraw2DCairo", _BrokenDrawer)
+    img = _render_smiles_to_pil("CCO")
+    assert img is not None
+    assert isinstance(img, Image.Image)
+    assert img.mode == "RGB"
 
 
 def test_coordination_prompt_block_is_profile_gated_and_organic_prompt_unchanged() -> None:
