@@ -148,6 +148,37 @@ class TestMarkushChemistryTool:
         assert is_markush_applicable("Scaffold `Cc1nc(N[*:1])s1` with 5a `C[*:1]`") is True
         assert is_markush_applicable("Isotope dummy [2*]Cl") is True
 
+    def test_markush_applicability_filters_coordination_center_dummies(self):
+        pytest.importorskip("rdkit")
+        coordination_complex = "[O+]#C[*:1](C#[O+])(C#[O+])[c-]1cccc1"
+        coordination_doc = (
+            '<visual id="Figure_1" type="table">\n'
+            "| Chemical Entities | SMILES |\n"
+            "| --- | --- |\n"
+            f"| Complex | `{coordination_complex}` |\n"
+            "</visual>"
+        )
+        assert is_markush_applicable(coordination_doc) is False
+
+        terminal_doc = (
+            '<visual id="Figure_2" type="table">\n'
+            "| Chemical Entities | SMILES |\n"
+            "| --- | --- |\n"
+            "| Fragment | `c1ccc([*:1])cc1` |\n"
+            "</visual>"
+        )
+        assert is_markush_applicable(terminal_doc) is True
+
+        mixed_doc = (
+            '<visual id="Figure_3" type="table">\n'
+            "| Chemical Entities | SMILES |\n"
+            "| --- | --- |\n"
+            f"| Complex | `{coordination_complex}` |\n"
+            "| Substituent | `c1ccc([*:2])cc1` |\n"
+            "</visual>"
+        )
+        assert is_markush_applicable(mixed_doc) is True
+
     def test_assemble_real_acsomega_examples_and_ring_collisions(self):
         Chem = pytest.importorskip("rdkit.Chem")
         scaffold = "Cc1cc2nc(-c3ccc(-c4nnc(N[*:1])s4)cc3)[nH]c2cc1C"

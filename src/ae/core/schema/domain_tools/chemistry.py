@@ -18,6 +18,7 @@ from ae.core.schema.domain_tools import opsin_runner
 from ae.core.schema.tools import RegisteredToolProvider
 
 _MARKUSH_DUMMY_RE = re.compile(r"\[\*:\d+\]|\[\d+\*\]")
+_MARKUSH_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
 _MARKUSH_VISUAL_BLOCK_RE = re.compile(
     r"<visual\s+id=[\"'](?P<id>[^\"']+)[\"'][^>]*>(?P<body>.*?)</visual>",
     re.S | re.IGNORECASE,
@@ -419,17 +420,94 @@ def _visual_id_referenced_in_prose(visual_id: str, prose_text: str) -> bool:
     return bool(re.search(rf"\b{flexible}\b", prose_text, re.IGNORECASE))
 
 
+def _visual_backtick_markush_candidates(doc_text: str) -> Optional[List[str]]:
+    """Return backticked visual SMILES when every dummy lies inside such spans.
+
+    Returns ``None`` when at least one Markush dummy in ``doc_text`` lies outside
+    a backticked span of a ``<visual>`` block (or when there are no dummies).
+    """
+    dummy_matches = list(_MARKUSH_DUMMY_RE.finditer(doc_text))
+    if not dummy_matches:
+        return None
+    spans: List[Tuple[int, int]] = []
+    candidates: List[str] = []
+    for visual in _MARKUSH_VISUAL_BLOCK_RE.finditer(doc_text):
+        body = visual.group("body") or ""
+        body_offset = visual.start("body")
+        for code in _MARKUSH_BACKTICK_SPAN_RE.finditer(body):
+            spans.append(
+                (body_offset + code.start(), body_offset + code.end())
+            )
+            candidate = code.group(1).strip()
+            if candidate:
+                candidates.append(candidate)
+    if not spans:
+        return None
+    if not all(
+        any(start <= dummy.start() and dummy.end() <= end for start, end in spans)
+        for dummy in dummy_matches
+    ):
+        return None
+    return candidates
+
+
+def _markush_dummies_are_substitutable(candidates: List[str]) -> bool:
+    """Return False only if all parsed ``[*:n]`` dummies are coordination centers.
+
+    Uses RDKit degrees with coordination-complex parsing.  Any parse failure
+    falls back to ``True`` so a genuine Markush scaffold is never lost.
+    """
+    try:
+        from ae.core.schema.domain_validators import chemistry as dv_chem
+    except Exception:
+        return True
+
+    degrees: List[int] = []
+    for candidate in candidates:
+        if not _MARKUSH_DUMMY_RE.search(candidate):
+            continue
+        try:
+            mol, _err = dv_chem._parse_smiles_mol(
+                candidate,
+                allow_dummy_atoms=True,
+                allow_fragments=True,
+                allow_coordination_complexes=True,
+            )
+        except Exception:
+            return True
+        if mol is None:
+            return True
+        mol_degrees = [
+            atom.GetDegree()
+            for atom in mol.GetAtoms()
+            if atom.GetAtomicNum() == 0
+        ]
+        if not mol_degrees:
+            return True
+        degrees.extend(mol_degrees)
+    if not degrees:
+        return True
+    return any(degree <= 2 for degree in degrees)
+
+
 def is_markush_applicable(doc_text: str) -> bool:
     """Return True if ``doc_text`` contains an active Markush scaffold/series.
 
     Suppresses false triggers when a single incidental ``[*:n]`` dummy appears
     solely inside an unreferenced ``<visual>`` block without R-group/Markush context.
+    When all dummies live in backticked visual blocks/tables, their RDKit
+    degrees decide: degree <= 2 dummies are Markush attachment points, whereas
+    degree >= 3 dummies are generic metal coordination centers.
     """
     if not doc_text:
         return False
     all_matches = list(_MARKUSH_DUMMY_RE.finditer(doc_text))
     if not all_matches:
         return False
+
+    visual_candidates = _visual_backtick_markush_candidates(doc_text)
+    if visual_candidates is not None:
+        return _markush_dummies_are_substitutable(visual_candidates)
 
     prose_outside_visuals = _MARKUSH_VISUAL_BLOCK_RE.sub(" ", doc_text)
     if _MARKUSH_DUMMY_RE.search(prose_outside_visuals):
