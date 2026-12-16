@@ -13,7 +13,12 @@ from ae.core.config.optimization_settings import (
     IngestionConfig,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
-from ae.ingestion.parsers.gemini.schemas import VisualBox
+from ae.ingestion.parsers.gemini.schemas import ManifestVisual, VisualBox
+from ae.ingestion.parsers.gemini.stages.parse_visuals import (
+    _COORDINATION_PROMPT_BLOCK,
+    compose_parse_prompt,
+    split_parse_prompt,
+)
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     _expand_clip_rect_for_border_touch,
     compute_crop_rect_and_dpi,
@@ -171,3 +176,53 @@ def test_crop_elements_border_touch_expands_without_sibling_and_logs_blocked_sib
         artifacts_blocked.debug_dir / "Figure_Y_border_touch.json"
     )
     assert meta_blocked["events"][0]["statuses"]["left"] == "blocked_by_sibling"
+
+
+def test_coordination_prompt_block_is_profile_gated_and_organic_prompt_unchanged() -> None:
+    vis = ManifestVisual(
+        id="Figure_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Structure",
+        panel_label="A",
+    )
+    organic_sys, organic_user, _ = split_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="organic_molecules",
+    )
+    organic_composed, _ = compose_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="organic_molecules",
+    )
+    coord_sys, coord_user, _ = split_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="coordination_complexes",
+    )
+    coord_composed, _ = compose_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="coordination_complexes",
+    )
+
+    for text in (organic_sys, organic_composed):
+        assert _COORDINATION_PROMPT_BLOCK.strip() not in text
+        assert "Coordination Complex Rules" not in text
+        assert "dative bonds" not in text.lower()
+    for text in (coord_sys, coord_composed):
+        assert _COORDINATION_PROMPT_BLOCK.strip() in text
+        assert "dative bonds" in text.lower()
+        assert "[PH]" in text and "[SH]" in text
+        assert "attachment_points" in text
+    # User prompt does not change with the profile block; only static system rules do.
+    assert organic_user == coord_user

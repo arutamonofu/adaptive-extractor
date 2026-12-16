@@ -46,6 +46,21 @@ def _read_prompt(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+_COORDINATION_PROMPT_BLOCK = (
+    "\n### Coordination Complex Rules (OCSR):\n"
+    "- Use dative bonds (`->` / `<-`) for neutral donor ligands such as `PR3`, `SR2`, `NR3`, "
+    "`CO`, `H2O`, `NH`, and similar neutral donors.\n"
+    "- Do NOT add fictitious hydrogens (`[PH]`, `[SH]`) to tertiary phosphines or thioethers; "
+    "reflect explicit `NH` labels exactly as drawn.\n"
+    "- Preserve formal charges on donor atoms consistently with the drawing, and do not "
+    "aromatize non-aromatic rings (or mark aromatic rings as non-aromatic).\n"
+    "- Do not mix `attachment_points` (`[*:n]`) with a specific metal element at a generic `M` "
+    "label: if the label is generic (`M = ...`), either keep a dummy `[*:n]` mapped in "
+    "`attachment_points`, or state the chosen element without a spurious `attachment_points` "
+    "entry.\n"
+)
+
+
 def _prepare_parse_prompt_components(
     visual: ManifestVisual,
     caption: str,
@@ -102,6 +117,16 @@ def _prepare_parse_prompt_components(
         )
     elif visual.type == "molecular_structure":
         template = _read_prompt("molecular_structure.txt")
+        allow_coordination = (
+            bool(getattr(profile, "allow_coordination_complexes", False))
+            if profile is not None
+            else False
+        )
+        if allow_coordination:
+            if _COORDINATION_PROMPT_BLOCK not in template:
+                template += _COORDINATION_PROMPT_BLOCK
+        else:
+            template = template.replace(_COORDINATION_PROMPT_BLOCK, "")
         if not enable_markush:
             template = template.replace(" or expanded Markush series", "")
             template = _strip_markush_guidelines(template)

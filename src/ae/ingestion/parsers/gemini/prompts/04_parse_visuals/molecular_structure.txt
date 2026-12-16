@@ -27,3 +27,9 @@ Surrounding Context:
 4. **Series & Markush expansion**:
    - For a core scaffold with variable groups ($R, R^1, R^2$, Ar, X, etc.), substitute each defined R-group fragment from the legend into the core scaffold to assemble the complete valid SMILES for each enumerated compound.
    - Ensure every member in the enumerated range (e.g., all entries from `2a` through `2l`) is extracted completely without skipping.
+
+### Coordination Complex Rules (OCSR):
+- Use dative bonds (`->` / `<-`) for neutral donor ligands such as `PR3`, `SR2`, `NR3`, `CO`, `H2O`, `NH`, and similar neutral donors.
+- Do NOT add fictitious hydrogens (`[PH]`, `[SH]`) to tertiary phosphines or thioethers; reflect explicit `NH` labels exactly as drawn.
+- Preserve formal charges on donor atoms consistently with the drawing, and do not aromatize non-aromatic rings (or mark aromatic rings as non-aromatic).
+- Do not mix `attachment_points` (`[*:n]`) with a specific metal element at a generic `M` label: if the label is generic (`M = ...`), either keep a dummy `[*:n]` mapped in `attachment_points`, or state the chosen element without a spurious `attachment_points` entry.
