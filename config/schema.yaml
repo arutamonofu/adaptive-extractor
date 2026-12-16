@@ -1,19 +1,26 @@
 name: chelate_metal_complexes
+visual_domain_profile: coordination_complexes
 
 fields:
   compound_id:
     type: str
     required: false
+    description: "Use only an explicit identifier from the article; return null when absent and do not copy compound_name."
   compound_name:
     type: str
     required: false
+    description: "Extract all relevant complexes and ligands from figures and schemes, including unnamed compounds with no trivial name; for those return compound_name: null (they may be identified only by panel labels or compound numbers, without a trivial name)."
   SMILES:
     type: str
     required: false
+    description: 'For SMILES_type = "environment", copy the coordination complex SMILES from the Chemical Entities Registry verbatim; deterministic metal removal and ligand splitting run automatically during validation. On validation error or OCSR defect, provide metal-free ligand SMILES separated by "." (or recover the ligand from prose/IUPAC). For SMILES_type = "ligand", provide the free organic ligand SMILES.'
     validators:
       - name: smiles
         params:
           isomeric: false
+          demetallate_environment: true
+          smiles_type_field: SMILES_type
+          metal_field: null
         on_error: retry
   SMILES_type:
     type: str
@@ -24,12 +31,20 @@ fields:
   metal:
     type: str
     required: false
+    choices:
+      - "Ga"
+      - "Gd"
+      - "Tc"
+      - "Lu"
+    description: "Extract only compounds of the target metals (Ga, Gd, Tc, Lu), ignoring complexes that belong exclusively to other metals. For figures and schemes with a generic metal label (e.g., M = ...), extract each variant whose metal is in the allowed list (Ga, Gd, Tc, Lu), regardless of which example element or [*:1] appears at M in the Chemical Entities Registry. For SMILES_type = \"ligand\" (free chelate ligands depicted without a metal atom), always specify the target metal with which that ligand forms a complex, taken from the article title, section, figure caption, or stability-constant table; return null only if the article does not specify any target metal for that compound."
   target:
     type: str
     required: false
+    description: "Return null or empty when lgK is not reported; do not write the string \"NaN\"."
 
 compare_fields:
   - SMILES
+  - SMILES_type
   - metal
   - target
 

@@ -55,3 +55,57 @@ def test_production_settings_load(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-offline-key")
     settings = Settings.load(config_path=CONFIG_DIR, load_env_file=False)
     assert settings.paths.dataset
+
+
+@pytest.mark.unit
+def test_production_metal_choices_optional_literal():
+    from pydantic import ValidationError
+
+    from ae.core.schema import create_all_models
+
+    cfg = load_schema_from_yaml(CONFIG_DIR / "schema.yaml")
+    assert cfg.visual_domain_profile == "coordination_complexes"
+    assert cfg.fields["metal"].choices == ["Ga", "Gd", "Tc", "Lu"]
+
+    record_model, _ = create_all_models(cfg)
+    assert record_model(metal=None).metal is None
+    assert record_model(metal="Ga").metal == "Ga"
+    with pytest.raises(ValidationError):
+        record_model(metal="Re")
+
+
+@pytest.mark.unit
+def test_production_schema_demetallates_without_react_tool_and_has_prompt_hints():
+    cfg = load_schema_from_yaml(CONFIG_DIR / "schema.yaml")
+    tool_names = [normalize_tool_spec(t).name for t in cfg.tools]
+    assert tool_names == ["assemble_markush_smiles", "resolve_iupac_to_smiles"]
+
+    params = cfg.fields["SMILES"].validators[0].params
+    assert params["isomeric"] is False
+    assert params["demetallate_environment"] is True
+    assert params["smiles_type_field"] == "SMILES_type"
+    assert params["metal_field"] is None
+
+    smiles_desc = cfg.fields["SMILES"].description
+    assert "Chemical Entities Registry" in smiles_desc
+    assert 'SMILES_type = "environment"' in smiles_desc
+    assert 'SMILES_type = "ligand"' in smiles_desc
+    assert "metal-free ligand SMILES" in smiles_desc
+
+    compound_desc = cfg.fields["compound_name"].description
+    assert "compound_name: null" in compound_desc
+    assert "panel labels" in compound_desc
+    for article_literal in ("3C", "6A", "9A"):
+        assert article_literal not in compound_desc
+
+    metal_desc = cfg.fields["metal"].description
+    assert "M = ..." in metal_desc
+    assert 'SMILES_type = "ligand"' in metal_desc
+    assert "[*:1]" in metal_desc
+    for allowed_metal in ("Ga", "Gd", "Tc", "Lu"):
+        assert allowed_metal in metal_desc
+    assert "M = Re, Tc" not in metal_desc
+    assert 'metal: "Tc"' not in metal_desc
+    import re
+
+    assert re.search(r"\bRe\b", metal_desc) is None
