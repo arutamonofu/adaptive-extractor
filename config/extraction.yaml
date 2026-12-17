@@ -9,7 +9,11 @@ extraction:
     max_tool_iterations: 20       # Maximum tool iterations for ReAct extraction graph
     enable_cache: false           # Enable LLM response caching during extraction run
     save_llm_history: true        # Log complete LLM prompts and responses to research/experiments/_runtime/logs/llm/extraction
-    structured_output_batch_size: 0    # Max records per structured output call (0 disables batching)
+    # Preventive bounded extraction for dense documents (e.g., chelate_metal_complexes).
+    # Small documents return fewer than this limit in one call and stop without an extra
+    # continuation request; dense documents are paged in deterministic batches.
+    # Set 0 to disable preventive batching and rely only on reactive MAX_TOKENS fallback.
+    structured_output_batch_size: 20   # Max records per structured output call (0 disables batching)
     max_structured_output_batches: 50  # Max continuation batches for dense documents
     agent_thinking_level: "low"        # Thinking level for agent tool-routing node
     agent_llm: null                    # Optional model spec override for agent tool-routing node
@@ -21,8 +25,10 @@ extraction:
     enable_record_dedup: true          # Canonical post-extraction record deduplication
     enable_source_tracking: true       # Attach compact source_evidence anchor and check deterministic grounding
     source_tracking_policy: "warn"     # Policy on ungrounded source_evidence: warn | repair
+    # Optional EntityManifest -> Bounded Batch extraction mode. Keep false when single-shot
+    # preventive batching above is sufficient: manifest mode adds one manifest LLM call per doc.
     manifest_first_batching: false     # Optional EntityManifest -> Bounded Batch extraction mode
-    manifest_batch_size: 8             # Entities per bounded batch when manifest_first_batching=true
+    manifest_batch_size: 20            # Entities per bounded batch when manifest_first_batching=true
     include_schema_descriptions: true  # Include compiled field.description hints in ExtractionGraph prompt (CPSE)
 
   # ---------------------------------------------------------------------------

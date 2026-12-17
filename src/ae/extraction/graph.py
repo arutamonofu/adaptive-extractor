@@ -59,6 +59,7 @@ from ae.core.llm.history_logger import (
     extraction_log_context,
     format_error_payload,
     get_extraction_log_context,
+    normalize_finish_reason,
     update_extraction_log_context,
 )
 from ae.core.llm.provider import model_supports_sampling_params
@@ -139,9 +140,29 @@ _RETRYABLE_MSG_MARKERS = (
 )
 
 
+class StructuredOutputTruncatedError(OutputParserException):
+    """Raised when a structured LLM response is truncated by an output token limit."""
+
+    def __init__(self, finish_reason: Optional[str] = None, message: Optional[str] = None):
+        self.finish_reason = finish_reason
+        reason = finish_reason or "unknown"
+        super().__init__(
+            message
+            or f"Structured output truncated by token limit (finish_reason={reason})"
+        )
+
+
 def _is_parse_or_truncation_error(exc: Exception) -> bool:
     """Return True if exception looks like malformed/truncated structured output."""
-    if isinstance(exc, (OutputParserException, ValidationError, json.JSONDecodeError)):
+    if isinstance(
+        exc,
+        (
+            StructuredOutputTruncatedError,
+            OutputParserException,
+            ValidationError,
+            json.JSONDecodeError,
+        ),
+    ):
         return True
     msg = str(exc).lower()
     return any(
@@ -165,14 +186,20 @@ _FINISH_REASON_MSG_RE = re.compile(
 
 def _is_truncation_finish_reason(reason: Any) -> bool:
     """Return True when an LLM finish_reason / stop_reason indicates token truncation."""
-    if not isinstance(reason, str):
+    if isinstance(reason, (list, tuple)):
+        return any(_is_truncation_finish_reason(item) for item in reason)
+    normalized = normalize_finish_reason(reason)
+    if not normalized:
         return False
-    cleaned = reason.strip().lower()
-    if not cleaned:
-        return False
+    cleaned = normalized.strip().lower()
     if cleaned in _TRUNCATION_FINISH_REASONS:
         return True
-    return cleaned.endswith(".max_tokens") or cleaned.endswith(".length")
+    return (
+        cleaned.endswith(".max_tokens")
+        or cleaned.endswith(".length")
+        or cleaned.endswith("_max_tokens")
+        or cleaned.endswith("_length")
+    )
 
 
 def _extract_finish_reason_from_exc(exc: BaseException) -> Optional[str]:
@@ -182,15 +209,15 @@ def _extract_finish_reason_from_exc(exc: BaseException) -> Optional[str]:
     while cur is not None and id(cur) not in visited:
         visited.add(id(cur))
         for attr in ("finish_reason", "stop_reason"):
-            val = getattr(cur, attr, None)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+            val = normalize_finish_reason(getattr(cur, attr, None))
+            if val:
+                return val
         meta = getattr(cur, "response_metadata", None)
         if isinstance(meta, dict):
-            for key in ("finish_reason", "stop_reason"):
-                val = meta.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
+            for key in ("finish_reason", "finish_reasons", "stop_reason", "stop_reasons"):
+                val = normalize_finish_reason(meta.get(key))
+                if val:
+                    return val
         msg = str(cur)
         m = _FINISH_REASON_MSG_RE.search(msg)
         if m:
@@ -264,12 +291,12 @@ class _FinishReasonCallbackHandler(BaseCallbackHandler):
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
         finish_reason: Optional[str] = None
+        reason_keys = ("finish_reason", "finish_reasons", "stop_reason", "stop_reasons")
         llm_output = getattr(response, "llm_output", None)
         if isinstance(llm_output, dict):
-            for key in ("finish_reason", "stop_reason"):
-                val = llm_output.get(key)
-                if isinstance(val, str) and val.strip():
-                    finish_reason = val.strip()
+            for key in reason_keys:
+                finish_reason = normalize_finish_reason(llm_output.get(key))
+                if finish_reason is not None:
                     break
         if finish_reason is None:
             generations = getattr(response, "generations", None) or []
@@ -277,10 +304,9 @@ class _FinishReasonCallbackHandler(BaseCallbackHandler):
                 for gen in gen_group if isinstance(gen_group, (list, tuple)) else [gen_group]:
                     gen_info = getattr(gen, "generation_info", None)
                     if isinstance(gen_info, dict):
-                        for key in ("finish_reason", "stop_reason"):
-                            val = gen_info.get(key)
-                            if isinstance(val, str) and val.strip():
-                                finish_reason = val.strip()
+                        for key in reason_keys:
+                            finish_reason = normalize_finish_reason(gen_info.get(key))
+                            if finish_reason is not None:
                                 break
                     if finish_reason is None:
                         msg = getattr(gen, "message", None)
@@ -288,10 +314,9 @@ class _FinishReasonCallbackHandler(BaseCallbackHandler):
                             getattr(msg, "response_metadata", None) if msg is not None else None
                         )
                         if isinstance(resp_meta, dict):
-                            for key in ("finish_reason", "stop_reason"):
-                                val = resp_meta.get(key)
-                                if isinstance(val, str) and val.strip():
-                                    finish_reason = val.strip()
+                            for key in reason_keys:
+                                finish_reason = normalize_finish_reason(resp_meta.get(key))
+                                if finish_reason is not None:
                                     break
                     if finish_reason is not None:
                         break
@@ -1930,6 +1955,33 @@ class ExtractionGraph:
             "details": normalized_details,
         }
 
+    def _merge_batch_records(
+        self,
+        batch_records: Sequence[Any],
+        batch_details: Sequence[Dict[str, Any]],
+        *,
+        accumulated: list[Any],
+        all_details: list[Dict[str, Any]],
+        seen_keys: set[str],
+    ) -> list[Any]:
+        """Deterministically append unique batch records and aligned source-tracking details."""
+        new_records: list[Any] = []
+        for orig_idx, rec in enumerate(batch_records):
+            if self.enable_record_dedup:
+                key = _record_dedup_key(
+                    rec,
+                    dedup_key_fields=self.dedup_key_fields,
+                    unit_pairs=self.unit_pairs,
+                )
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            accumulated.append(rec)
+            new_records.append(rec)
+            if orig_idx < len(batch_details):
+                all_details.append(batch_details[orig_idx])
+        return new_records
+
     def _deduplicate_output(self, result: Any, *, doc_id: Optional[str] = None) -> Any:
         """Apply canonical record deduplication across all structured_output_node modes."""
         if not self.enable_record_dedup or result is None:
@@ -3046,6 +3098,12 @@ class ExtractionGraph:
             structured_messages.append(HumanMessage(content=user_instruction))
         return _strip_oracle_notes_from_messages(structured_messages)
 
+    def _raise_if_truncated_response(self) -> None:
+        """Raise when the last LLM attempt ended with a truncation finish reason."""
+        finish_reason = self._get_attempt_telemetry().get("last_finish_reason")
+        if _is_truncation_finish_reason(finish_reason):
+            raise StructuredOutputTruncatedError(normalize_finish_reason(finish_reason))
+
     def _call_structured_model(
         self,
         structured_model: Any,
@@ -3067,11 +3125,41 @@ class ExtractionGraph:
                 for chunk in structured_model.stream(messages):
                     if chunk is not None:
                         last_parsed = chunk
+            except NotImplementedError:
+                last_parsed = None
+            except Exception as exc:
+                if isinstance(exc, CircuitBreakerError):
+                    raise
+                finish_reason = self._get_attempt_telemetry().get("last_finish_reason")
+                if _is_truncation_finish_reason(finish_reason):
+                    normalized = normalize_finish_reason(finish_reason)
+                    try:
+                        setattr(exc, "finish_reason", normalized)
+                    except Exception:
+                        raise StructuredOutputTruncatedError(normalized) from exc
+                raise
+            else:
+                # Streaming PydanticOutputParser can yield a valid partial object even when the
+                # underlying response was cut off by MAX_TOKENS. Always check finish_reason
+                # before accepting the parsed result.
+                self._raise_if_truncated_response()
                 if last_parsed is not None:
                     return last_parsed
-            except NotImplementedError:
-                pass
-        return structured_model.invoke(messages)
+        try:
+            result = structured_model.invoke(messages)
+        except Exception as exc:
+            if isinstance(exc, CircuitBreakerError):
+                raise
+            finish_reason = self._get_attempt_telemetry().get("last_finish_reason")
+            if _is_truncation_finish_reason(finish_reason):
+                normalized = normalize_finish_reason(finish_reason)
+                try:
+                    setattr(exc, "finish_reason", normalized)
+                except Exception:
+                    raise StructuredOutputTruncatedError(normalized) from exc
+            raise
+        self._raise_if_truncated_response()
+        return result
 
     def _validate_structured_result(self, result: Any, state: ExtractionState) -> Any:
         (
@@ -3897,19 +3985,13 @@ class ExtractionGraph:
 
             chunk_records = _extract_records_from_result(chunk_res)
             chunk_details = list((chunk_rep or {}).get("details") or [])
-            for orig_idx, rec in enumerate(chunk_records):
-                if self.enable_record_dedup:
-                    key = _record_dedup_key(
-                        rec,
-                        dedup_key_fields=self.dedup_key_fields,
-                        unit_pairs=self.unit_pairs,
-                    )
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                if orig_idx < len(chunk_details):
-                    all_details.append(chunk_details[orig_idx])
-                accumulated.append(rec)
+            self._merge_batch_records(
+                chunk_records,
+                chunk_details,
+                accumulated=accumulated,
+                all_details=all_details,
+                seen_keys=seen_keys,
+            )
 
             if pending_chunks and chunk_idx < safety_ceiling and self.inter_batch_delay > 0:
                 time.sleep(self.inter_batch_delay)
@@ -3937,6 +4019,7 @@ class ExtractionGraph:
         *,
         batch_size_override: Optional[int] = None,
         is_source_tracked: bool = False,
+        stop_on_short_batch: Optional[bool] = None,
     ) -> Any:
         """Extract records iteratively in bounded batches for dense documents."""
         doc_id = state.get("doc_id", "unknown_document")
@@ -3945,6 +4028,10 @@ class ExtractionGraph:
             if batch_size_override is not None
             else self.structured_output_batch_size
         )
+        if stop_on_short_batch is None:
+            # Preventive mode (configured batch size) can stop without an extra empty call.
+            # Reactive fallback after truncation keeps probing until empty/converged.
+            stop_on_short_batch = batch_size_override is None
         accumulated: list[Any] = []
         seen_keys: set[str] = set()
         prev_batch_sig: Optional[str] = None
@@ -3975,7 +4062,9 @@ class ExtractionGraph:
                         "and extracted visual objects. "
                         f"If the document contains many records, return up to {current_batch_size} "
                         "complete records in document order (starting from the beginning) so the "
-                        "response stays concise and complete. Do not invent or truncate records."
+                        "response stays concise and complete. Returning fewer than "
+                        f"{current_batch_size} records means no further records remain. "
+                        "Do not invent or truncate records."
                     )
                 else:
                     cursor_block = self._format_batch_cursor_index(accumulated)
@@ -4089,27 +4178,26 @@ class ExtractionGraph:
             prev_batch_sig = batch_sig
 
             batch_details = list((batch_rep or {}).get("details") or [])
-            new_records: list[Any] = []
-            for orig_idx, rec in enumerate(batch_records):
-                if self.enable_record_dedup:
-                    key = _record_dedup_key(
-                        rec,
-                        dedup_key_fields=self.dedup_key_fields,
-                        unit_pairs=self.unit_pairs,
-                    )
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                new_records.append(rec)
-                if orig_idx < len(batch_details):
-                    all_details.append(batch_details[orig_idx])
-
-            accumulated.extend(new_records)
+            new_records = self._merge_batch_records(
+                batch_records,
+                batch_details,
+                accumulated=accumulated,
+                all_details=all_details,
+                seen_keys=seen_keys,
+            )
 
             if batch_idx > 1 and not new_records:
                 logger.info(
                     f"Batched extraction for doc '{doc_id}' converged at batch {batch_idx} "
                     f"(0 new records, total={len(accumulated)})."
+                )
+                break
+
+            if stop_on_short_batch and len(batch_records) < current_batch_size:
+                logger.info(
+                    f"Batched extraction for doc '{doc_id}' completed in {batch_idx} batch(es) "
+                    f"(short batch {len(batch_records)}/{current_batch_size}, "
+                    f"total={len(accumulated)} records)."
                 )
                 break
 

@@ -577,12 +577,12 @@ def test_circuit_breaker_error_is_not_retried(tmp_path):
     assert mock_structured.invoke.call_count == 1
 
 
-def test_batched_extraction_terminates_on_empty_batch_not_under_limit(tmp_path):
+def test_batched_extraction_stops_on_short_batch_without_extra_call(tmp_path):
     mock_llm = MagicMock()
     mock_structured = MagicMock()
     mock_llm.with_structured_output.return_value = mock_structured
-    # Batch 1 returns 3 records (< batch_size=5), so it still checks batch 2;
-    # Batch 2 returns 1 more record, and batch 3 returns empty -> stops cleanly.
+    # Batch 1 returns 3 records (< batch_size=5): preventive mode treats a short batch as
+    # the complete document and does not spend an extra empty continuation call.
     mock_structured.invoke.side_effect = [
         CollectionOutput(
             records=[
@@ -591,8 +591,6 @@ def test_batched_extraction_terminates_on_empty_batch_not_under_limit(tmp_path):
                 ItemRecord(item_id="3", value="c"),
             ]
         ),
-        CollectionOutput(records=[ItemRecord(item_id="4", value="d")]),
-        CollectionOutput(records=[]),
     ]
 
     graph = ExtractionGraph(
@@ -608,8 +606,8 @@ def test_batched_extraction_terminates_on_empty_batch_not_under_limit(tmp_path):
         document_text="<!-- document_id: doc_small -->\n\nSmall doc.",
         doc_id="doc_small",
     )
-    assert [r.item_id for r in res["extracted_data"].records] == ["1", "2", "3", "4"]
-    assert mock_structured.invoke.call_count == 3
+    assert [r.item_id for r in res["extracted_data"].records] == ["1", "2", "3"]
+    assert mock_structured.invoke.call_count == 1
 
 
 def test_batched_extraction_continuation_dedup_and_convergence(tmp_path):

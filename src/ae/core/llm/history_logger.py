@@ -77,6 +77,29 @@ def update_extraction_log_context(**kwargs: Any) -> None:
     _LOG_CONTEXT.set(updated)
 
 
+def normalize_finish_reason(value: Any) -> Optional[str]:
+    """Normalize provider finish_reason values (str, enum, or sequence) to a string."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            normalized = normalize_finish_reason(item)
+            if normalized:
+                return normalized
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    enum_value = getattr(value, "value", None)
+    if isinstance(enum_value, str) and enum_value.strip():
+        return enum_value.strip()
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
 @contextmanager
 def extraction_log_context(**kwargs: Any) -> Iterator[Dict[str, Any]]:
     """Context manager to bind extraction logging metadata (doc_id, node, stage, etc.)."""
@@ -722,6 +745,7 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         latency_s = round(time.perf_counter() - run_info["start_time"], 4)
         outputs: List[Any] = []
         tool_calls: List[Any] = []
+        raw_finish_reason: Any = None
         finish_reason: Optional[str] = None
         usage: Optional[Dict[str, Any]] = None
         model_name = run_info["model"]
@@ -730,12 +754,14 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
             for gen in gen_list:
                 msg = getattr(gen, "message", None)
                 gen_info = getattr(gen, "generation_info", None) or {}
-                if not finish_reason:
-                    finish_reason = (
+                if raw_finish_reason is None:
+                    raw_finish_reason = (
                         gen_info.get("finish_reason")
                         or gen_info.get("finish_reasons")
                         or gen_info.get("stop_reason")
+                        or gen_info.get("stop_reasons")
                     )
+                    finish_reason = normalize_finish_reason(raw_finish_reason)
                 if msg is not None:
                     content = getattr(msg, "content", "")
                     if isinstance(content, list):
@@ -764,11 +790,13 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
 
                     resp_meta = getattr(msg, "response_metadata", None) or {}
                     if not finish_reason:
-                        finish_reason = (
+                        raw_finish_reason = (
                             resp_meta.get("finish_reason")
                             or resp_meta.get("finish_reasons")
                             or resp_meta.get("stop_reason")
+                            or resp_meta.get("stop_reasons")
                         )
+                        finish_reason = normalize_finish_reason(raw_finish_reason)
                     if not model_name:
                         model_name = (
                             resp_meta.get("model_name")
@@ -786,11 +814,13 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         if getattr(response, "llm_output", None):
             llm_out = response.llm_output or {}
             if not finish_reason:
-                finish_reason = (
+                raw_finish_reason = (
                     llm_out.get("finish_reason")
                     or llm_out.get("finish_reasons")
                     or llm_out.get("stop_reason")
+                    or llm_out.get("stop_reasons")
                 )
+                finish_reason = normalize_finish_reason(raw_finish_reason)
             if not usage:
                 token_usage = llm_out.get("token_usage") or llm_out.get("usage_metadata")
                 if token_usage:
@@ -799,14 +829,8 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
                 model_name = llm_out.get("model_name") or model_name
 
         if finish_reason:
-            norm_fr = (
-                finish_reason[0]
-                if isinstance(finish_reason, (list, tuple)) and finish_reason
-                else finish_reason
-            )
-            if norm_fr:
-                self._attempt_state.last_finish_reason = str(norm_fr)
-                update_extraction_log_context(last_finish_reason=str(norm_fr))
+            self._attempt_state.last_finish_reason = finish_reason
+            update_extraction_log_context(last_finish_reason=finish_reason)
 
         cost_usd: Optional[float] = None
         if usage is not None:
@@ -889,21 +913,18 @@ class ExtractionHistoryCallbackHandler(BaseCallbackHandler):
         partial_output = "".join(run_info["stream_chunks"]) if run_info["stream_chunks"] else None
 
         resp_meta = getattr(error, "response_metadata", None)
-        finish_reason = (
+        raw_finish_reason = (
             getattr(error, "finish_reason", None)
             or getattr(error, "stop_reason", None)
             or (resp_meta.get("finish_reason") if isinstance(resp_meta, dict) else None)
+            or (resp_meta.get("finish_reasons") if isinstance(resp_meta, dict) else None)
             or (resp_meta.get("stop_reason") if isinstance(resp_meta, dict) else None)
+            or (resp_meta.get("stop_reasons") if isinstance(resp_meta, dict) else None)
         )
+        finish_reason = normalize_finish_reason(raw_finish_reason)
         if finish_reason:
-            norm_fr = (
-                finish_reason[0]
-                if isinstance(finish_reason, (list, tuple)) and finish_reason
-                else finish_reason
-            )
-            if norm_fr:
-                self._attempt_state.last_finish_reason = str(norm_fr)
-                update_extraction_log_context(last_finish_reason=str(norm_fr))
+            self._attempt_state.last_finish_reason = finish_reason
+            update_extraction_log_context(last_finish_reason=finish_reason)
 
         entry: Dict[str, Any] = {
             "timestamp": run_info["timestamp"],

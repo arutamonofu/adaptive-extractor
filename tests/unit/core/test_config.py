@@ -384,7 +384,9 @@ circuit_breaker:
 
         # Production YAML config invariants
         settings = Settings.load(load_env_file=False)
-        assert settings.extraction.execution.structured_output_batch_size == 0
+        assert settings.extraction.execution.structured_output_batch_size == 20
+        assert settings.extraction.execution.manifest_first_batching is False
+        assert settings.extraction.execution.manifest_batch_size == 20
         assert settings.ingestion.execution.use_batch_api is False
         tier_4a = settings.semantic_optimization.tier_4a_model
         assert tier_4a is not None
