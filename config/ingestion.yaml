@@ -127,8 +127,8 @@ ingestion:
           max_retries: 1          # Maximum self-correction retry cycles with error feedback
           enable_chembl_checks: true # Run ChEMBL structure pipeline checks in OCSR oracle
           chembl_severity_threshold: 5 # Minimum ChEMBL penalty severity treated as validation failure
-          chembl_exempt_macrocycles: false # Exempt macrocyclic ring-closure / crossed-bond ChEMBL warnings
-          chembl_exempt_carbenes: false # Exempt carbene / metallocarbene valence ChEMBL warnings
+          chembl_exempt_macrocycles: true # Exempt macrocyclic ring-closure / crossed-bond ChEMBL warnings
+          chembl_exempt_carbenes: true # Exempt carbene / metallocarbene valence ChEMBL warnings
           visual_roundtrip_mode: "unverified_risky" # Selective ViCoR visual round-trip check: off | unverified_risky | all_unverified
           visual_roundtrip_min_chain_carbons: 6
           visual_roundtrip_min_heavy_atoms: 35

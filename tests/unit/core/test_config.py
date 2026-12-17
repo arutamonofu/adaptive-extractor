@@ -399,8 +399,8 @@ circuit_breaker:
         mol_val = settings.ingestion.stages.parse_visuals.molecule.validation
         assert mol_val.enable_chembl_checks is True
         assert mol_val.chembl_severity_threshold == 5
-        assert mol_val.chembl_exempt_macrocycles is False
-        assert mol_val.chembl_exempt_carbenes is False
+        assert mol_val.chembl_exempt_macrocycles is True
+        assert mol_val.chembl_exempt_carbenes is True
 
     def test_visual_domain_profile_propagation_and_dataset_switching(self, tmp_path: Path):
         from ae.core.config.optimization_settings import IngestionConfig
