@@ -581,6 +581,30 @@ def _append_oracle_note(ent: Any, note: str) -> None:
     ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
 
 
+def _drops_metal_center(
+    old_smiles: str,
+    new_can: str,
+    *,
+    allow_coordination_complexes: bool,
+) -> bool:
+    """Return True if a candidate replaces a metal-containing SMILES with metal-free SMILES."""
+    if not allow_coordination_complexes:
+        return False
+    old_mol = _parse_oracle_mol(old_smiles, allow_coordination_complexes=True)
+    if old_mol is None:
+        from rdkit import Chem
+
+        old_mol = Chem.MolFromSmiles(old_smiles, sanitize=False)
+    new_mol = _parse_oracle_mol(new_can, allow_coordination_complexes=True)
+    return (
+        old_mol is not None
+        and new_mol is not None
+        and _has_metal_atom(old_mol)
+        and not _has_metal_atom(new_mol)
+        and "[*" not in new_can
+    )
+
+
 def _evaluate_roundtrip_candidate(
     ent: ChemicalEntity,
     cand_smi: str,
@@ -606,27 +630,18 @@ def _evaluate_roundtrip_candidate(
     if new_can == ent.smiles:
         return "noop", new_can, f"visual_roundtrip_mismatch: {disc}"
 
-    if allow_coordination_complexes:
-        old_mol = _parse_oracle_mol(
-            ent.smiles, allow_coordination_complexes=allow_coordination_complexes
+    if _drops_metal_center(
+        ent.smiles,
+        new_can,
+        allow_coordination_complexes=allow_coordination_complexes,
+    ):
+        # Deterministic guard: ViCoR must not silently replace a coordination
+        # complex with a metal-free organic fragment.
+        return (
+            "metal_loss",
+            new_can,
+            f"visual_roundtrip_rejected_metal_loss: {new_can}",
         )
-        new_mol = _parse_oracle_mol(
-            new_can, allow_coordination_complexes=allow_coordination_complexes
-        )
-        if (
-            old_mol is not None
-            and new_mol is not None
-            and _has_metal_atom(old_mol)
-            and not _has_metal_atom(new_mol)
-            and "[*" not in new_can
-        ):
-            # Deterministic guard: ViCoR must not silently replace a coordination
-            # complex with a metal-free organic fragment.
-            return (
-                "metal_loss",
-                new_can,
-                f"visual_roundtrip_rejected_metal_loss: {new_can}",
-            )
 
     if enable_chembl:
         old_mol = _parse_oracle_mol(
@@ -1329,6 +1344,20 @@ def validate_and_correct_entities(
                             changed_indices.add(idx)
                         else:
                             noop_indices.add(idx)
+                        continue
+
+                    if _drops_metal_center(
+                        old_smiles,
+                        can,
+                        allow_coordination_complexes=allow_coordination_complexes,
+                    ):
+                        rejection_notes.setdefault(idx, []).append(
+                            f"candidate '{can}' rejected: metal_loss (metal centre dropped "
+                            "from coordination complex)"
+                        )
+                        logger.info(
+                            f"Correction for '{ent.label}' rejected by metal-loss gate"
+                        )
                         continue
 
                     finding = findings[idx] if findings else None

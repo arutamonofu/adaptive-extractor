@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -879,3 +880,83 @@ def test_dummy_atom_charge_syntax_normalized_before_map_colon():
         "[*+:1]",
         None,
     )
+
+
+def test_correction_rejects_candidate_dropping_metal_center(no_opsin):
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1.C(C)(C)(C)(C)(C)"
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")],
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    updated, replacements = validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles=old_smiles)],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+        visual_domain_profile=profile,
+    )
+    ent = updated[0]
+    assert ent.smiles == old_smiles
+    assert ent.smiles_valid is False
+    assert "metal_loss" in (ent.oracle_notes or "")
+    assert replacements == {}
+    assert client.generate_structured.call_count == 1
+
+
+def test_correction_metal_loss_gate_inactive_without_coordination_flag(no_opsin):
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1.C(C)(C)(C)(C)(C)"
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")],
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=False,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    updated, _ = validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles=old_smiles)],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+        visual_domain_profile=profile,
+    )
+    ent = updated[0]
+    assert ent.smiles == "CCO"
+    assert ent.smiles_valid is True
+    assert "metal_loss" not in (ent.oracle_notes or "")
+
+
+def test_correction_metal_loss_gate_allows_metal_free_origin(no_opsin):
+    old_smiles = "C(C)(C)(C)(C)(C)"
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCCCCC(=O)O")],
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    updated, _ = validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles=old_smiles)],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+        visual_domain_profile=profile,
+    )
+    ent = updated[0]
+    assert ent.smiles == "CCCCCC(=O)O"
+    assert ent.smiles_valid is True
+    assert "metal_loss" not in (ent.oracle_notes or "")
