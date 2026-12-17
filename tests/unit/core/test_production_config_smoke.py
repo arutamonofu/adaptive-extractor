@@ -50,11 +50,28 @@ def test_production_core_paths_use_single_dataset():
 
 
 @pytest.mark.unit
+def test_production_semantic_optimization_paths_use_active_dataset():
+    active_ds = yaml.safe_load((CONFIG_DIR / "core.yaml").read_text(encoding="utf-8"))["paths"][
+        "dataset"
+    ]
+    sem_opt = yaml.safe_load(
+        (CONFIG_DIR / "semantic_optimization.yaml").read_text(encoding="utf-8")
+    )["semantic_optimization"]["execution"]
+    for key in ("artifacts_dir", "corrected_gt_file"):
+        assert active_ds in Path(sem_opt[key]).parts, (
+            f"semantic_optimization.execution.{key} does not point to active dataset {active_ds!r}"
+        )
+
+
+@pytest.mark.unit
 def test_production_settings_load(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-offline-key")
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-offline-key")
     settings = Settings.load(config_path=CONFIG_DIR, load_env_file=False)
     assert settings.paths.dataset
+    assert settings.ingestion.stages.parse_visuals.molecule.validation
+    assert settings.extraction.repair_llm
+    assert settings.semantic_optimization.tier_4a_model
 
 
 @pytest.mark.unit

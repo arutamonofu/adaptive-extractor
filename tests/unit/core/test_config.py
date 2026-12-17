@@ -386,7 +386,12 @@ circuit_breaker:
         settings = Settings.load(load_env_file=False)
         assert settings.extraction.execution.structured_output_batch_size == 0
         assert settings.ingestion.execution.use_batch_api is False
-        assert settings.semantic_optimization.tier_4a_model is None
+        tier_4a = settings.semantic_optimization.tier_4a_model
+        assert tier_4a is not None
+        assert tier_4a.provider == "gemini"
+        assert tier_4a.model == "gemini-3.8-flash"
+        assert tier_4a.gemini is not None
+        assert tier_4a.gemini.thinking_level == "low"
         assert settings.semantic_optimization.execution.column_batch_size == 10
         assert settings.semantic_optimization.execution.min_train_docs == 6
         assert settings.semantic_optimization.execution.strict_f1_threshold == 0.90
