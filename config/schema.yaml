@@ -38,9 +38,11 @@ fields:
       - "Lu"
     description: "Extract only target-metal complexes (Ga, Gd, Tc, Lu); ignore other metals. For generic labels (e.g., M = ...), extract each variant whose metal is allowed, regardless of the example element or [*:1] at M in the Chemical Entities Registry. For SMILES_type = \"ligand\" (free chelators drawn without metal), assign the target metal specified by the article (title, section, caption, or stability-constant table); return null only if none is specified."
   target:
-    type: str
+    type: float
     required: false
-    description: "Return null or empty when lgK is not reported; do not write the string \"NaN\"."
+    decimal_separator: ","
+    thousands_sep: false
+    description: "Return the exact numeric lgK value; return null when lgK is not reported."
 
 compare_fields:
   - SMILES

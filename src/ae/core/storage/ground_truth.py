@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Union
 import pandas as pd
 
 from ae.core.exceptions import DataNotFoundError, DataValidationError, InvalidDataFormatError
+from ae.core.schema.normalization import is_missing_value_marker
 from ae.core.utils import normalize_document_key
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,20 @@ def _load_csv(csv_path: Path) -> pd.DataFrame:
 
     # Normalize column names for consistent access
     df.columns = df.columns.str.lower().str.strip()
+    _normalize_missing_markers_in_frame(df)
     return df
+
+
+def _normalize_missing_markers_in_frame(df: pd.DataFrame) -> None:
+    """Replace string missing-value markers in GT cells with canonical pandas NA."""
+    for col in df.columns:
+        series = df[col]
+        if series.dtype == object or str(series.dtype).startswith("string"):
+            mask = series.map(
+                lambda v: isinstance(v, str) and is_missing_value_marker(v)
+            )
+            if mask.any():
+                df[col] = series.mask(mask, other=pd.NA)
 
 
 def _identify_id_column(df: pd.DataFrame, csv_path: Path) -> str:

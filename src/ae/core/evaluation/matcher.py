@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeAli
 from pydantic import BaseModel
 from tabulate import tabulate  # type: ignore[import-untyped]
 
+from ae.core.schema.normalization import is_missing_value_marker
+
 logger = logging.getLogger(__name__)
 
 _CacheK = TypeVar("_CacheK")
@@ -317,14 +319,22 @@ class RecordMatcher:
         ]
         self.dedup_key_fields: List[str] = [str(f) for f in (dedup_key_fields or [])]
         self._field_decimal_settings: Dict[str, Tuple[Optional[str], Optional[bool]]] = {}
+        self._field_numeric_names: set[str] = set()
         if field_specs:
             for fname, spec in field_specs.items():
                 if isinstance(spec, dict):
                     ds = spec.get("decimal_separator")
                     ts = spec.get("thousands_sep")
+                    raw_type = spec.get("type")
                 else:
                     ds = getattr(spec, "decimal_separator", None)
                     ts = getattr(spec, "thousands_sep", None)
+                    raw_type = getattr(spec, "type", None)
+                if raw_type in (int, float) or (
+                    isinstance(raw_type, str)
+                    and raw_type.strip().lower() in {"int", "integer", "float", "number"}
+                ):
+                    self._field_numeric_names.add(str(fname))
                 if ds is not None or ts is not None:
                     self._field_decimal_settings[str(fname)] = (ds, ts)
         for fname, specs in self.field_validators.items():
@@ -379,6 +389,8 @@ class RecordMatcher:
             payload["field_decimal_settings"] = {
                 k: list(v) for k, v in sorted(self._field_decimal_settings.items())
             }
+        if self._field_numeric_names:
+            payload["field_numeric_names"] = sorted(self._field_numeric_names)
         if self.dedup_key_fields:
             payload["dedup_key_fields"] = list(self.dedup_key_fields)
         canonical = json.dumps(payload, sort_keys=True, default=str)
@@ -498,8 +510,14 @@ class RecordMatcher:
             self._validator_compare_cache.clear()
 
     def _is_na(self, val: Any) -> bool:
-        """Return True if value is None or NaN."""
-        return val is None or (isinstance(val, float) and math.isnan(val))
+        """Return True if value is None, NaN, empty, or a string missing marker."""
+        if val is None:
+            return True
+        if isinstance(val, float) and math.isnan(val):
+            return True
+        if isinstance(val, str) and is_missing_value_marker(val):
+            return True
+        return False
 
     def _is_empty_or_na(self, val: Any) -> bool:
         """Return True if value is None, NaN, empty string, or empty collection."""
@@ -677,7 +695,8 @@ class RecordMatcher:
                         return self._compare_floats(parsed_num, float(gold))
                 return False
 
-        if ds is not None or ts is not None:
+        is_schema_numeric_field = field_name is not None and field_name in self._field_numeric_names
+        if ds is not None or ts is not None or is_schema_numeric_field:
             from ae.core.schema.quantity_validators import compare_numeric_quantity_values
 
             qty_match, _ = compare_numeric_quantity_values(

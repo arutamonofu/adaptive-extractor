@@ -40,6 +40,7 @@ from .config import (
     SchemaConfig,
     normalize_field_type,
 )
+from .normalization import is_missing_value_marker, normalize_missing_value
 from .quantity_validators import _parse_decimal_number
 from .tools import ExtractionToolSpec, normalize_tool_spec
 from .validators import FieldValidatorSpec, normalize_validator_spec
@@ -142,10 +143,10 @@ def _make_localized_float_validator(
             raise ValueError("Boolean is not a valid float")
         if v is None:
             return None
+        if is_missing_value_marker(v):
+            return None
         if isinstance(v, str):
             stripped = v.strip()
-            if not stripped:
-                return v
             try:
                 return _parse_localized_float(
                     stripped,
@@ -214,6 +215,14 @@ def _dict_json_coerce_validator(v: Any) -> Any:
 DictJsonCoerce = BeforeValidator(_dict_json_coerce_validator)
 
 
+def _normalize_missing_marker_validator(v: Any) -> Any:
+    """Canonicalize string/NaN missing-value sentinels to ``None`` before validation."""
+    return normalize_missing_value(v)
+
+
+MissingValueNormalizer = BeforeValidator(_normalize_missing_marker_validator)
+
+
 def _build_sub_record_model(
     field_name: str,
     sub_fields: Dict[str, FieldSpec],
@@ -237,11 +246,13 @@ def _build_field_entry(field_name: str, spec: FieldSpec) -> tuple[Any, Any]:
     pydantic_field = spec.to_pydantic_field()
 
     metadata_items: List[Any] = []
+    if not spec.required:
+        metadata_items.append(MissingValueNormalizer)
     if spec.type is str or spec.type == "str" or spec.type == "string":
         if spec.default is not None:
             def _make_default_coerce(def_val: Any):
                 def _coerce(v: Any) -> Any:
-                    if v is None:
+                    if is_missing_value_marker(v):
                         return def_val
                     coerced = _string_coerce_validator(v)
                     if isinstance(coerced, str) and not coerced:
@@ -252,9 +263,7 @@ def _build_field_entry(field_name: str, spec: FieldSpec) -> tuple[Any, Any]:
             metadata_items.append(BeforeValidator(_make_default_coerce(spec.default)))
         else:
             metadata_items.append(StringCoerce)
-    elif spec.type is float and (
-        spec.decimal_separator is not None or spec.thousands_sep is not None
-    ):
+    elif spec.type is float:
         metadata_items.append(
             _make_localized_float_validator(spec.decimal_separator, spec.thousands_sep)
         )
@@ -454,18 +463,11 @@ def _convert_scalar_value(value: Any, target_type: Any, spec: FieldSpec) -> Any:
     if target_type is Any:
         return value
     if target_type is float:
-        if spec.decimal_separator is not None or spec.thousands_sep is not None:
-            return _parse_localized_float(
-                value,
-                decimal_separator=spec.decimal_separator,
-                thousands_sep=spec.thousands_sep,
-            )
-        if isinstance(value, bool):
-            raise ValueError("boolean cannot be converted to float")
-        fval = float(value)
-        if not math.isfinite(fval):
-            raise ValueError(f"non-finite float: {value!r}")
-        return fval
+        return _parse_localized_float(
+            value,
+            decimal_separator=spec.decimal_separator,
+            thousands_sep=spec.thousands_sep,
+        )
     if target_type is int:
         if isinstance(value, bool):
             raise ValueError("boolean cannot be converted to int")
@@ -603,6 +605,8 @@ def _convert_value_to_type(
     Returns:
         Converted value or default on failure.
     """
+    if is_missing_value_marker(value):
+        return spec.default if not spec.required else None
     try:
         target = spec.type
         origin = get_origin(target)
@@ -730,7 +734,9 @@ def _extract_field_value(
                     )
                 except Exception:
                     is_na = False
-            if not is_na and not (isinstance(val, str) and val.strip() == ""):
+            if not is_na and is_missing_value_marker(val):
+                is_na = True
+            if not is_na:
                 value = val
                 break
 

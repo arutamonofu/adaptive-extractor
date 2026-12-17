@@ -31,6 +31,7 @@ from ae.core.schema.dynamic_models import (
     extract_field_validators,
     extract_schema_field_constraints,
 )
+from ae.core.schema.normalization import is_missing_value_marker
 from ae.core.schema.quantity_validators import (
     _extract_referenced_names,
     validate_record_compute_validators,
@@ -284,6 +285,79 @@ def _extract_nested_model_container(
     return None, None
 
 
+def _annotation_allows_none(annotation: Any) -> bool:
+    """Return True if a Pydantic field annotation accepts ``None``."""
+    if annotation is Any or annotation is type(None):
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _annotation_allows_none(args[0]) if args else False
+    if origin in (Union, types.UnionType):
+        return any(arg is type(None) for arg in get_args(annotation))
+    return False
+
+
+def normalize_output_missing_markers(
+    output: Any,
+    *,
+    output_model: Optional[Type[BaseModel]] = None,
+) -> Any:
+    """Normalize string/NaN missing-value sentinels to ``None`` in parsed output records.
+
+    Domain-agnostic post-processing safeguard: operates only on fields whose model
+    annotation accepts ``None`` (plus dict records without a model), leaving required
+    non-nullable fields untouched so schema validation can reject them.
+    """
+    records = _iter_record_objects(output)
+    if not records:
+        return output
+    record_model = _resolve_record_model(output_model) if output_model is not None else None
+
+    def _normalize_node(obj: Any, model_cls: Optional[Type[BaseModel]]) -> None:
+        if isinstance(obj, BaseModel):
+            model_fields = getattr(model_cls or type(obj), "model_fields", {}) or {}
+            for field_name, finfo in model_fields.items():
+                current = _get_record_field(obj, field_name)
+                if is_missing_value_marker(current):
+                    if _annotation_allows_none(finfo.annotation):
+                        _set_record_field(obj, field_name, None)
+                    continue
+                kind, sub_cls = _extract_nested_model_container(finfo.annotation)
+                if sub_cls is not None and current is not None:
+                    if kind == "single":
+                        _normalize_node(current, sub_cls)
+                    elif kind == "list" and isinstance(current, (list, tuple)):
+                        for item in current:
+                            _normalize_node(item, sub_cls)
+                    elif kind == "dict" and isinstance(current, dict):
+                        for item in current.values():
+                            _normalize_node(item, sub_cls)
+        elif isinstance(obj, dict):
+            model_fields = getattr(model_cls, "model_fields", {}) if model_cls else {}
+            for field_name, current in list(obj.items()):
+                finfo = model_fields.get(field_name)
+                if is_missing_value_marker(current):
+                    if finfo is None or _annotation_allows_none(finfo.annotation):
+                        obj[field_name] = None
+                    continue
+                if finfo is not None and current is not None:
+                    kind, sub_cls = _extract_nested_model_container(finfo.annotation)
+                    if sub_cls is not None:
+                        if kind == "single":
+                            _normalize_node(current, sub_cls)
+                        elif kind == "list" and isinstance(current, (list, tuple)):
+                            for item in current:
+                                _normalize_node(item, sub_cls)
+                        elif kind == "dict" and isinstance(current, dict):
+                            for item in current.values():
+                                _normalize_node(item, sub_cls)
+
+    for rec in records:
+        _normalize_node(rec, record_model)
+    return output
+
+
 def validate_output_field_validators(
     output: Any,
     *,
@@ -298,6 +372,7 @@ def validate_output_field_validators(
     if output_model is None:
         return output
 
+    output = normalize_output_missing_markers(output, output_model=output_model)
     records = _iter_record_objects(output)
     if not records:
         return output
@@ -505,6 +580,8 @@ def validate_structured_output_sanity(
                 reasons=[f"schema_validation: {exc}"],
             ) from exc
 
+    if output_model is not None:
+        output = normalize_output_missing_markers(output, output_model=output_model)
     constraints = extract_schema_field_constraints(output_model) if output_model is not None else {}
     records = _iter_record_dicts(output)
     if not records:

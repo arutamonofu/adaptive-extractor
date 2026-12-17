@@ -66,6 +66,7 @@ from ae.core.schema.dynamic_models import (
     extract_schema_field_constraints,
     extract_schema_tools,
 )
+from ae.core.schema.normalization import is_missing_value_marker
 from ae.core.schema.tools import (
     DEFAULT_TOOL_REGISTRY,
     ExtractionToolSpec,
@@ -540,7 +541,7 @@ def _normalize_scalar_for_dedup(key: str, value: Any) -> Any:
         return value
 
     cleaned = _WS_RE.sub(" ", value.translate(_DASH_TRANS)).strip()
-    if not cleaned or cleaned.lower() == "nan":
+    if is_missing_value_marker(cleaned):
         return None
 
     key_l = key.lower()

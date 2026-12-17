@@ -32,6 +32,7 @@ from .loader import (
     load_schema_with_models,
     save_schema_to_yaml,
 )
+from .normalization import is_missing_value_marker, normalize_missing_value
 from .tools import (
     ExtractionToolSpec,
     RegisteredToolProvider,
@@ -82,6 +83,9 @@ __all__ = [
     "create_row_converter",
     "extract_field_validators",
     "extract_schema_tools",
+    # Missing-value / scalar normalization
+    "is_missing_value_marker",
+    "normalize_missing_value",
     # Declarative field validators
     "FieldValidatorSpec",
     "FieldValidationResult",

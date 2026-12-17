@@ -10,6 +10,7 @@ import random
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
+from ae.core.schema.normalization import is_missing_value_marker
 from ae.core.utils import atomic_write_text_with_sidecar, json_safe_value
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,7 @@ def _is_row_val_empty(val: Any) -> bool:
         except Exception:
             pass
     if isinstance(val, str):
-        return val.strip() == ""
+        return is_missing_value_marker(val)
     return str(val).strip() == ""
 
 

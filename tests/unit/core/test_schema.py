@@ -416,7 +416,7 @@ class TestDynamicModelValidation:
 
         rec_literal = converter({"compound_id": "N/A", "target_value": None, "score": None})
         assert rec_literal is not None
-        assert rec_literal.compound_id == "N/A"
+        assert rec_literal.compound_id is None
         assert rec_literal.target_value is None
 
         rec_from_series = converter(

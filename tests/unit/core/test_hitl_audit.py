@@ -996,7 +996,7 @@ class TestBatch3HitlAuditIntegrity:
         # Compute exact RecordMatcher counts for unmatched FP and FN rows
         fp_only = matcher.evaluate_pairs([fp_row], [], task_name="t", include_diagnostics=False)
         fn_only = matcher.evaluate_pairs([], [fn_row], task_name="t", include_diagnostics=False)
-        assert fp_only["fp"] == 3  # compound_id, target_relation="-", bacteria="N/A"
+        assert fp_only["fp"] == 2  # compound_id, target_relation="-"; bacteria="N/A" is NA
         assert fn_only["fn"] == 3  # compound_id, target_relation="none", bacteria="—"
 
         report = {
@@ -1067,9 +1067,15 @@ class TestBatch3HitlAuditIntegrity:
             },
         }
         queue = build_blind_audit_queue(report, include_unmatched_rows=True)
-        for loc in queue["key_map"].values():
-            assert set(loc["row_fields"]) == {"compound_id", "target_relation", "bacteria"}
-            assert loc["field_count"] == 3
+        locs_by_status = {loc["status"]: loc for loc in queue["key_map"].values()}
+        assert set(locs_by_status["fp"]["row_fields"]) == {"compound_id", "target_relation"}
+        assert locs_by_status["fp"]["field_count"] == 2
+        assert set(locs_by_status["fn"]["row_fields"]) == {
+            "compound_id",
+            "target_relation",
+            "bacteria",
+        }
+        assert locs_by_status["fn"]["field_count"] == 3
 
         verdicts = [{**it, "verdict": "YES"} for it in queue["items"]]
         updated = apply_audit_verdicts(report, verdicts, key_map=queue["key_map"])

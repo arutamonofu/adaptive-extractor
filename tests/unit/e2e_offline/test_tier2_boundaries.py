@@ -3566,7 +3566,7 @@ def test_batch3_bug011_unmatched_row_na_nan_dict_parity() -> None:
         fields_to_compare=fields, float_tolerance=0.05, enable_semantic_judge=False
     )
     eval_fp = matcher.evaluate_pairs([fp_row], [], task_name="t", include_diagnostics=False)
-    assert eval_fp["fp"] == 3
+    assert eval_fp["fp"] == 2  # bacteria="N/A" is normalized as missing
 
     report = {
         "provenance": {"timestamp_utc": "2026-12-14T00:00:00Z"},
@@ -3631,7 +3631,7 @@ def test_batch3_bug011_unmatched_row_na_nan_dict_parity() -> None:
     }
     queue = build_blind_audit_queue(report, include_unmatched_rows=True)
     loc = next(iter(queue["key_map"].values()))
-    assert set(loc["row_fields"]) == {"compound_id", "target_relation", "bacteria"}
+    assert set(loc["row_fields"]) == {"compound_id", "target_relation"}
     updated = apply_audit_verdicts(
         report, [{**queue["items"][0], "verdict": "YES"}], key_map=queue["key_map"]
     )
