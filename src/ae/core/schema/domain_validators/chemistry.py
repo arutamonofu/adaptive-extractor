@@ -370,6 +370,8 @@ def validate_smiles(
     allow_null_sentinels: bool = True,
     allow_coordination_complexes: bool = False,
     demetallate_environment: bool = False,
+    x_donor_protonation: str = "preserve",
+    strip_inorganic_fragments: bool = False,
     smiles_type_field: str = "SMILES_type",
     metal_field: Optional[str] = "metal",
     record: Optional[Any] = None,
@@ -395,6 +397,10 @@ def validate_smiles(
         demetallate_environment: When true and ``record`` identifies this field as
             ``environment`` (via ``smiles_type_field``), run deterministic demetallation
             before validation/canonicalization and return the metal-free value.
+        x_donor_protonation: X-type donor restoration policy passed to
+            ``demetallate_coordination_smiles`` (``"preserve"`` or ``"protonate"``).
+        strip_inorganic_fragments: Opt-in removal of carbon-free inorganic residual
+            fragments during demetallation.
         smiles_type_field: Record field carrying the SMILES type (``environment`` vs ligand).
         metal_field: Optional record field carrying the target metal symbol.
         record: Optional record instance/dict used for record-aware validation.
@@ -438,6 +444,8 @@ def validate_smiles(
                 clean_smiles,
                 target_metal=target_metal,
                 isomeric=isomeric,
+                x_donor_protonation=x_donor_protonation,
+                strip_inorganic_fragments=strip_inorganic_fragments,
             )
             status = demet.get("status")
             if status in {"ok", "already_demetallated", "no_metal"}:

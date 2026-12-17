@@ -668,6 +668,77 @@ class TestDemetallationCoordinationTool:
         "(=[c]2n(C)c(C)c(C)n2C)(=[c]2n(C)c(C)c(C)n2C)"
         "=[c]2n(C)c(C)c(C)n2C)n1C"
     )
+    HBED_DATIVE = (
+        "O=C1C[N]23CC[N]45CC(=O)[O-]->[Ga+3]"
+        "<-2<-4(<-[O-]1)(<-[O-]c1ccccc1C3)<-[O-]c1ccccc1C5"
+    )
+    HBED_COVALENT = (
+        "O=C1C[N]23CC[N]45CC(=O)[O-][Ga+3]24"
+        "([O-]1)([O-]c1ccccc1C3)[O-]c1ccccc1C5"
+    )
+    HBED_PRESERVE = (
+        "O=C([O-])CN(CCN(CC(=O)[O-])Cc1ccccc1[O-])Cc1ccccc1[O-]"
+    )
+    HBED_PROTONATE = (
+        "O=C(O)CN(CCN(CC(=O)O)Cc1ccccc1O)Cc1ccccc1O"
+    )
+    PLED_DATIVE = (
+        "Cc1c2[O-]->[Ga+3]345678<-[O-]C(=O)C[N]->3"
+        "(CC[N]->4(CC(=O)[O-]->5)Cc3c(CO)c[n]->6c(C)c3[O-]->7)"
+        "Cc2c(CO)c[n]->81"
+    )
+    PLED_COVALENT = (
+        "Cc1c2[O-][Ga+3]345678[O-]C(=O)C[N]3"
+        "(CC[N]4(CC(=O)[O-]5)Cc3c(CO)c[n]6c(C)c3[O-]7)"
+        "Cc2c(CO)c[n]18"
+    )
+    PLED_PRESERVE = (
+        "Cc1ncc(CO)c(CN(CCN(CC(=O)[O-])Cc2c(CO)cnc(C)c2[O-])"
+        "CC(=O)[O-])c1[O-]"
+    )
+    PLED_PROTONATE = (
+        "Cc1ncc(CO)c(CN(CCN(CC(=O)O)Cc2c(CO)cnc(C)c2O)CC(=O)O)c1O"
+    )
+    DOTA_DATIVE = (
+        "O=C1C[N]23->[Ga+3]45678(<-[O-]1)<-[O-]C(=O)C[N]->4(CC2)"
+        "CC[N]->5(CC(=O)[O-]->6)CC[N]->7(CC(=O)[O-]->8)CC3"
+    )
+    DOTA_COVALENT = (
+        "O=C1C[N]23[Ga+3]45678([O-]1)[O-]C(=O)C[N]4(CC2)"
+        "CC[N]5(CC(=O)[O-]6)CC[N]7(CC(=O)[O-]8)CC3"
+    )
+    DOTA_PRESERVE = (
+        "O=C([O-])CN1CCN(CC(=O)[O-])CCN(CC(=O)[O-])"
+        "CCN(CC(=O)[O-])CC1"
+    )
+    DOTA_PROTONATE = (
+        "O=C(O)CN1CCN(CC(=O)O)CCN(CC(=O)O)CCN(CC(=O)O)CC1"
+    )
+    NOTA_DATIVE = (
+        "O=C1C[N]23->[Ga+3]456(<-[O-]1)<-[O-]C(=O)C[N]->4(CC2)"
+        "CC[N]->5(CC(=O)[O-]->6)CC3"
+    )
+    NOTA_COVALENT = (
+        "O=C1C[N]23[Ga+3]456([O-]1)[O-]C(=O)C[N]4(CC2)"
+        "CC[N]5(CC(=O)[O-]6)CC3"
+    )
+    NOTA_PRESERVE = (
+        "O=C([O-])CN1CCN(CC(=O)[O-])CCN(CC(=O)[O-])CC1"
+    )
+    NOTA_PROTONATE = "O=C(O)CN1CCN(CC(=O)O)CCN(CC(=O)O)CC1"
+
+    @staticmethod
+    def _assert_clean_demetallation_output(smiles: str, *, forbidden_metal: str = "Ga") -> None:
+        pytest.importorskip("rdkit")
+        from rdkit import Chem
+
+        assert isinstance(smiles, str) and smiles
+        assert forbidden_metal not in smiles
+        raw = Chem.MolFromSmiles(smiles, sanitize=False)
+        assert raw is not None
+        # Full sanitization including kekulization/aromaticity and valence checks.
+        Chem.SanitizeMol(raw)
+        assert all(atom.GetNumRadicalElectrons() == 0 for atom in raw.GetAtoms())
 
     def test_real_abram2006_examples(self):
         pytest.importorskip("rdkit")
@@ -963,6 +1034,280 @@ class TestDemetallationCoordinationTool:
         assert set(payload_str.keys()) == {"resolved", "errors"}
         assert payload_str["resolved"][0]["compound_id"] == "9b"
         assert payload_str["errors"] == []
+
+    @pytest.mark.parametrize(
+        ("complex_smiles", "expected"),
+        [
+            ("c1ccccn1[Ga](Cl)(Cl)Cl", "[Cl-].[Cl-].[Cl-].c1ccncc1"),
+            ("c1ccccn1->[Ga+3](Cl)(Cl)Cl", "[Cl-].[Cl-].[Cl-].c1ccncc1"),
+            ("c1c[nH]cn1[Ga](Cl)(Cl)Cl", "[Cl-].[Cl-].[Cl-].c1c[nH]cn1"),
+            (
+                "c1c[nH]cn1->[Ga+3](Cl)(Cl)Cl",
+                "[Cl-].[Cl-].[Cl-].c1c[nH]cn1",
+            ),
+            ("[Ga+2]1n2ccccc2-c2ccccn21", "c1ccc(-c2ccccn2)nc1"),
+            (
+                "c1cn([Ga+2]2)c3c(c1)ccc1cccn2c13",
+                "c1cnc2c(c1)ccc1cccnc12",
+            ),
+        ],
+    )
+    def test_heteroaromatic_l_donors_restored_without_extra_h(
+        self, complex_smiles, expected
+    ):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        result = demetallate_coordination_smiles(complex_smiles)
+        assert result["status"] == "ok", result
+        assert result["smiles"] == expected
+        assert result["removed_metals"] == ["Ga"]
+        self._assert_clean_demetallation_output(result["smiles"])
+
+    @pytest.mark.parametrize("metal", ["Ga", "In", "Al", "Bi", "Sn"])
+    def test_post_transition_metals_are_classified_and_removed(self, metal):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        complex_smiles = f"c1ccccn1[{metal}](Cl)(Cl)Cl"
+        result = demetallate_coordination_smiles(complex_smiles)
+        assert result["status"] == "ok", result
+        assert result["smiles"] == "[Cl-].[Cl-].[Cl-].c1ccncc1"
+        assert result["removed_metals"] == [metal]
+        self._assert_clean_demetallation_output(
+            result["smiles"], forbidden_metal=metal
+        )
+
+    @pytest.mark.parametrize(
+        ("complex_smiles", "preserve_expected", "protonate_expected"),
+        [
+            (
+                "[O-]1C(=O)c2ccccn2[Ga+2]1",
+                "O=C([O-])c1ccccn1",
+                "O=C(O)c1ccccn1",
+            ),
+            (
+                "[O-]1C(=O)c2ccccn2->[Ga+2]1",
+                "O=C([O-])c1ccccn1",
+                "O=C(O)c1ccccn1",
+            ),
+            (
+                "[O-]1c2ccccc2-c2ccccn2[Ga+2]1",
+                "[O-]c1ccccc1-c1ccccn1",
+                "Oc1ccccc1-c1ccccn1",
+            ),
+            (
+                "[O-]1c2ccccc2-c2ccccn2->[Ga+2]1",
+                "[O-]c1ccccc1-c1ccccn1",
+                "Oc1ccccc1-c1ccccn1",
+            ),
+            (HBED_DATIVE, HBED_PRESERVE, HBED_PROTONATE),
+            (HBED_COVALENT, HBED_PRESERVE, HBED_PROTONATE),
+            (PLED_DATIVE, PLED_PRESERVE, PLED_PROTONATE),
+            (PLED_COVALENT, PLED_PRESERVE, PLED_PROTONATE),
+            (DOTA_DATIVE, DOTA_PRESERVE, DOTA_PROTONATE),
+            (DOTA_COVALENT, DOTA_PRESERVE, DOTA_PROTONATE),
+            (NOTA_DATIVE, NOTA_PRESERVE, NOTA_PROTONATE),
+            (NOTA_COVALENT, NOTA_PRESERVE, NOTA_PROTONATE),
+        ],
+    )
+    def test_chelate_complexes_restore_correct_ligand_forms(
+        self, complex_smiles, preserve_expected, protonate_expected
+    ):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        preserved = demetallate_coordination_smiles(complex_smiles)
+        assert preserved["status"] == "ok", preserved
+        assert preserved["smiles"] == preserve_expected
+        assert preserved["removed_metals"] == ["Ga"]
+        self._assert_clean_demetallation_output(preserved["smiles"])
+
+        protonated = demetallate_coordination_smiles(
+            complex_smiles, x_donor_protonation="protonate"
+        )
+        assert protonated["status"] == "ok", protonated
+        assert protonated["smiles"] == protonate_expected
+        self._assert_clean_demetallation_output(protonated["smiles"])
+
+    @pytest.mark.parametrize(
+        ("complex_smiles", "preserve_expected", "protonate_expected"),
+        [
+            ("CC(=O)[O-]->[Ga+2]", "CC(=O)[O-]", "CC(=O)O"),
+            ("CC(=O)[O-][Ga+2]", "CC(=O)[O-]", "CC(=O)O"),
+            (
+                "CC(=O)O[Ga](Cl)(Cl)Cl",
+                "CC(=O)[O-].[Cl-].[Cl-].[Cl-]",
+                "CC(=O)O.[Cl-].[Cl-].[Cl-]",
+            ),
+            ("c1ccccc1[O-][Ga+2]", "[O-]c1ccccc1", "Oc1ccccc1"),
+            ("C[S-][Ga+2]", "C[S-]", "CS"),
+            (
+                "CC(=O)[N-](C)[Ga+2]",
+                "C[N-]C(C)=O",
+                "CNC(C)=O",
+            ),
+            (
+                "CC(=O)N([O-])[Ga+2]",
+                "CC(=O)[N-][O-]",
+                "CC(=O)NO",
+            ),
+            ("[Cl-][Ga+2]", "[Cl-]", "[Cl-]"),
+            (
+                "c1cn([Ga](Cl)(Cl)Cl)cn1",
+                "[Cl-].[Cl-].[Cl-].c1c[n-]cn1",
+                "[Cl-].[Cl-].[Cl-].c1c[nH]cn1",
+            ),
+            (
+                "c1cn(->[Ga+3](Cl)(Cl)Cl)cn1",
+                "[Cl-].[Cl-].[Cl-].c1c[n-]cn1",
+                "[Cl-].[Cl-].[Cl-].c1c[nH]cn1",
+            ),
+        ],
+    )
+    def test_x_donor_preserve_and_protonate_modes(
+        self, complex_smiles, preserve_expected, protonate_expected
+    ):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        preserved = demetallate_coordination_smiles(complex_smiles)
+        assert preserved["status"] == "ok", preserved
+        assert preserved["smiles"] == preserve_expected
+        self._assert_clean_demetallation_output(preserved["smiles"])
+
+        protonated = demetallate_coordination_smiles(
+            complex_smiles, x_donor_protonation="protonate"
+        )
+        assert protonated["status"] == "ok", protonated
+        assert protonated["smiles"] == protonate_expected
+        self._assert_clean_demetallation_output(protonated["smiles"])
+
+    def test_demetallation_policy_cache_and_invalid_protonation_mode(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        complex_smiles = "CC(=O)[O-]->[Ga+2]"
+        preserve = demetallate_coordination_smiles(complex_smiles)
+        protonate = demetallate_coordination_smiles(
+            complex_smiles, x_donor_protonation="protonate"
+        )
+        preserve_again = demetallate_coordination_smiles(
+            complex_smiles, x_donor_protonation="preserve"
+        )
+        assert preserve["smiles"] == "CC(=O)[O-]"
+        assert protonate["smiles"] == "CC(=O)O"
+        assert preserve_again["smiles"] == "CC(=O)[O-]"
+
+        preserve["smiles"] = "MUTATED"
+        assert (
+            demetallate_coordination_smiles(complex_smiles)["smiles"]
+            == "CC(=O)[O-]"
+        )
+
+        invalid = demetallate_coordination_smiles(
+            complex_smiles, x_donor_protonation="invalid"
+        )
+        assert invalid["status"] == "invalid_smiles"
+        assert invalid["smiles"] is None
+
+    def test_strip_inorganic_fragments_policy_and_multifragment_safety(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        complex_smiles = "c1ccccn1->[Ga+3](Cl)(Cl)Cl"
+        default = demetallate_coordination_smiles(complex_smiles)
+        assert default["smiles"] == "[Cl-].[Cl-].[Cl-].c1ccncc1"
+        assert "inorganic_fragments_stripped" not in default["warnings"]
+
+        stripped = demetallate_coordination_smiles(
+            complex_smiles, strip_inorganic_fragments=True
+        )
+        assert stripped["status"] == "ok"
+        assert stripped["smiles"] == "c1ccncc1"
+        assert "inorganic_fragments_stripped" in stripped["warnings"]
+        self._assert_clean_demetallation_output(stripped["smiles"])
+
+        # Target organic ligand is kept while inorganic oxide fragments are removed.
+        multifragment = (
+            "[O-]c1ccccc1-c1ccccn1.[O-2].[Ga+3]"
+        )
+        multifragment_default = demetallate_coordination_smiles(multifragment)
+        assert multifragment_default["smiles"] == (
+            "[O-2].[O-]c1ccccc1-c1ccccn1"
+        )
+        multifragment_stripped = demetallate_coordination_smiles(
+            multifragment, strip_inorganic_fragments=True
+        )
+        assert multifragment_stripped["smiles"] == "[O-]c1ccccc1-c1ccccn1"
+        self._assert_clean_demetallation_output(multifragment_stripped["smiles"])
+
+        # If no organic fragment exists, stripping must not erase the target.
+        all_inorganic = demetallate_coordination_smiles(
+            "[Cl-][Ga+2]", strip_inorganic_fragments=True
+        )
+        assert all_inorganic["status"] == "ok"
+        assert all_inorganic["smiles"] == "[Cl-]"
+
+        # Disconnected metal salt: preserve/protonate plus explicit strip.
+        salt = "O=C([O-])C.[Cl-].[Ga+3]"
+        salt_preserve = demetallate_coordination_smiles(salt)
+        assert salt_preserve["smiles"] == "CC(=O)[O-].[Cl-]"
+        salt_protonate = demetallate_coordination_smiles(
+            salt, x_donor_protonation="protonate"
+        )
+        assert salt_protonate["smiles"] == "CC(=O)O.[Cl-]"
+        salt_stripped = demetallate_coordination_smiles(
+            salt,
+            x_donor_protonation="protonate",
+            strip_inorganic_fragments=True,
+        )
+        assert salt_stripped["smiles"] == "CC(=O)O"
+        self._assert_clean_demetallation_output(salt_stripped["smiles"])
+
+    def test_batch_and_tool_forward_policy_parameters(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import (
+            build_demetallation_tool,
+            demetallate_batch,
+        )
+
+        direct = demetallate_batch(
+            [
+                {
+                    "compound_id": "carb",
+                    "smiles": "CC(=O)[O-]->[Ga+2]",
+                },
+                {
+                    "compound_id": "pyr",
+                    "smiles": "c1ccccn1->[Ga+3](Cl)(Cl)Cl",
+                },
+            ],
+            x_donor_protonation="protonate",
+            strip_inorganic_fragments=True,
+        )
+        resolved = {entry["compound_id"]: entry for entry in direct["resolved"]}
+        assert direct["errors"] == []
+        assert resolved["carb"]["smiles"] == "CC(=O)O"
+        assert resolved["pyr"]["smiles"] == "c1ccncc1"
+        assert "inorganic_fragments_stripped" in resolved["pyr"]["warnings"]
+
+        tool = build_demetallation_tool()
+        payload = json.loads(
+            tool.invoke(
+                {
+                    "items": [
+                        {
+                            "compound_id": "carb",
+                            "smiles": "CC(=O)[O-]->[Ga+2]",
+                        }
+                    ],
+                    "x_donor_protonation": "protonate",
+                }
+            )
+        )
+        assert payload["errors"] == []
+        assert payload["resolved"][0]["smiles"] == "CC(=O)O"
 
     def test_demetallation_applicability_and_provider_wiring(self):
         pytest.importorskip("rdkit")

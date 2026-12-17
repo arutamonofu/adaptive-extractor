@@ -1339,6 +1339,79 @@ class TestSmilesEnvironmentDemetallation:
         assert "metal-free" in str(exc_info.value).lower()
 
     @pytest.mark.parametrize(
+        ("complex_smiles", "params", "expected"),
+        [
+            (
+                "c1ccccn1->[Ga+3](Cl)(Cl)Cl",
+                {},
+                "[Cl-].[Cl-].[Cl-].c1ccncc1",
+            ),
+            (
+                "[O-]1c2ccccc2-c2ccccn2[Ga+2]1",
+                {},
+                "[O-]c1ccccc1-c1ccccn1",
+            ),
+            (
+                "[O-]1c2ccccc2-c2ccccn2[Ga+2]1",
+                {"x_donor_protonation": "protonate"},
+                "Oc1ccccc1-c1ccccn1",
+            ),
+            (
+                "c1ccccn1->[Ga+3](Cl)(Cl)Cl",
+                {"strip_inorganic_fragments": True},
+                "c1ccncc1",
+            ),
+            (
+                "O=C([O-])C.[Cl-].[Ga+3]",
+                {
+                    "x_donor_protonation": "protonate",
+                    "strip_inorganic_fragments": True,
+                },
+                "CC(=O)O",
+            ),
+        ],
+    )
+    def test_environment_demetallation_policy_params_through_validator(
+        self, complex_smiles, params, expected
+    ):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        res = validate_smiles(
+            complex_smiles,
+            canonicalize=False,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment", "metal": "Ga"},
+            **params,
+        )
+        assert res.valid is True, res.error
+        assert res.value == expected
+
+    def test_environment_demetallation_policy_cache_is_independent(self):
+        from ae.core.schema.domain_validators.chemistry import validate_smiles
+
+        complex_smiles = "[O-]1c2ccccc2-c2ccccn2[Ga+2]1"
+        preserve = validate_smiles(
+            complex_smiles,
+            canonicalize=True,
+            isomeric=False,
+            demetallate_environment=True,
+            record={"SMILES_type": "environment", "metal": "Ga"},
+        )
+        protonate = validate_smiles(
+            complex_smiles,
+            canonicalize=True,
+            isomeric=False,
+            demetallate_environment=True,
+            x_donor_protonation="protonate",
+            record={"SMILES_type": "environment", "metal": "Ga"},
+        )
+        assert preserve.valid is True, preserve.error
+        assert protonate.valid is True, protonate.error
+        assert preserve.value == "[O-]c1ccccc1-c1ccccn1"
+        assert protonate.value == "Oc1ccccc1-c1ccccn1"
+
+    @pytest.mark.parametrize(
         ("smiles", "expected"),
         [
             (

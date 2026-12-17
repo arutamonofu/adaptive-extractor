@@ -11,7 +11,7 @@ import shutil
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -1489,6 +1489,285 @@ def _collect_metal_atom_indices(
     return metal_indices, dummy_metal_indices, ordinary_dummy_indices
 
 
+def _is_pyrrole_like_azole_donor(
+    mol: Any,
+    donor_idx: int,
+    info: Dict[str, Any],
+    state: Dict[str, Any],
+    excluded_idxs: set[int],
+    Chem: Any,
+) -> bool:
+    """Return True for a pyrrole-like aromatic N whose metal bond replaced N-H/R.
+
+    Pyridine-like azole nitrogens donate a lone pair (L-type) and remain valid
+    neutral aromatic ``n`` after the metal bond is removed.  A pyrrole-like
+    aromatic N in a five-membered ring contributes two pi electrons; if its
+    only exocyclic substituent was the metal center, neutral restoration needs
+    an explicit H (``protonate``) or the deprotonated azolate ``[n-]``
+    (``preserve``), otherwise kekulization fails.
+    """
+    if str(state.get("symbol")) != "N":
+        return False
+    if not bool(state.get("aromatic")):
+        return False
+    if int(state.get("total_hs", 0)) > 0:
+        return False
+    remaining = info.get("remaining_neighbor_idxs") or []
+    if len(remaining) != 2:
+        return False
+    ring_info = mol.GetRingInfo()
+    five_rings = [
+        ring
+        for ring in ring_info.AtomRings()
+        if donor_idx in ring and len(ring) == 5
+    ]
+    if not five_rings:
+        return False
+    ring = five_rings[0]
+    ring_set = set(ring)
+    if any(nb not in ring_set for nb in remaining):
+        return False
+    donor = mol.GetAtomWithIdx(donor_idx)
+    if not all(
+        bond.GetBondType() == Chem.BondType.AROMATIC
+        for bond in donor.GetBonds()
+        if bond.GetOtherAtomIdx(donor_idx) in ring_set
+    ):
+        return False
+
+    # If the same azole ring already contains a pyrrole-like (2-electron)
+    # heteroatom -- aromatic N with H/exocyclic substituent, or O/S/Se/Te --
+    # then this donor is the pyridine-like (1-electron) nitrogen (L-type).
+    for idx in ring:
+        if idx == donor_idx:
+            continue
+        atom = mol.GetAtomWithIdx(idx)
+        if not atom.GetIsAromatic():
+            continue
+        symbol = atom.GetSymbol()
+        has_exocyclic = any(
+            nb not in ring_set and nb not in excluded_idxs
+            for nb in (
+                bond.GetOtherAtomIdx(idx) for bond in atom.GetBonds()
+            )
+        )
+        if symbol == "N":
+            total_hs = int(atom.GetTotalNumHs())
+            if total_hs > 0 or has_exocyclic:
+                return False
+        elif symbol in {"O", "S", "Se", "Te"}:
+            return False
+    return True
+
+
+def _is_amide_like_donor(
+    mol: Any,
+    donor_idx: int,
+    excluded_idxs: set[int],
+    Chem: Any,
+) -> bool:
+    """Return True if a donor N is attached to a carbonyl/thiocarbonyl/sulfonyl center."""
+    donor = mol.GetAtomWithIdx(donor_idx)
+    for bond in donor.GetBonds():
+        nb_idx = bond.GetOtherAtomIdx(donor_idx)
+        if nb_idx in excluded_idxs:
+            continue
+        nb = mol.GetAtomWithIdx(nb_idx)
+        nb_z = nb.GetAtomicNum()
+        if nb_z == 6:
+            for other_bond in nb.GetBonds():
+                if other_bond.GetOtherAtomIdx(nb_idx) == donor_idx:
+                    continue
+                if other_bond.GetBondType() != Chem.BondType.DOUBLE:
+                    continue
+                if other_bond.GetOtherAtom(nb).GetAtomicNum() in (7, 8, 16):
+                    return True
+        elif nb_z in (15, 16):
+            for other_bond in nb.GetBonds():
+                if other_bond.GetOtherAtomIdx(nb_idx) == donor_idx:
+                    continue
+                if (
+                    other_bond.GetBondType() == Chem.BondType.DOUBLE
+                    and other_bond.GetOtherAtom(nb).GetAtomicNum() == 8
+                ):
+                    return True
+    return False
+
+
+def _classify_demetallation_donor(
+    mol: Any,
+    donor_idx: int,
+    info: Dict[str, Any],
+    state: Dict[str, Any],
+    excluded_idxs: set[int],
+    Chem: Any,
+) -> str:
+    """Classify a metal-bound donor as ``"L"`` (neutral lone-pair) or ``"X"`` (anionic)."""
+    symbol = str(state["symbol"])
+    atomic_num = int(state["atomic_num"])
+    formal_charge = int(state["formal_charge"])
+    aromatic = bool(state["aromatic"])
+    total_hs = int(state["total_hs"])
+    rem_bo = float(info.get("rem_bo", 0.0))
+    neighbor_count = len(info.get("remaining_neighbor_idxs") or [])
+    covalent_order = float(info.get("covalent_order", 0.0))
+    dative = bool(info.get("dative"))
+
+    # Halides are always X-type (anionic or covalently bound leaving group).
+    if atomic_num in (9, 17, 35, 53):
+        return "X"
+    # An explicitly anionic donor (phenolate, carboxylate, thiolate, amide,
+    # halide, deprotonated Cp, ...) is X-type, regardless of DATIVE/SINGLE.
+    if formal_charge < 0:
+        return "X"
+    # A neutral pyrrole-like azole N whose ring position was capped by the
+    # metal (replacing H/substituent) is an X-type azolate donor even if the
+    # input drew the metal bond as dative.
+    if (
+        formal_charge == 0
+        and symbol == "N"
+        and aromatic
+        and _is_pyrrole_like_azole_donor(
+            mol, donor_idx, info, state, excluded_idxs, Chem
+        )
+    ):
+        return "X"
+    # A dative bond from a neutral donor carries an intact lone pair (L-type).
+    if dative and formal_charge == 0:
+        return "L"
+    # Positively charged donors are charge-separated L-type donors; any excess
+    # formal charge is normalized during restoration.
+    if formal_charge > 0:
+        return "L"
+
+    if symbol == "N":
+        if aromatic:
+            if _is_pyrrole_like_azole_donor(
+                mol, donor_idx, info, state, excluded_idxs, Chem
+            ):
+                return "X"
+            return "L"
+        # Terminal metal nitride (M#N) is an X3-type ligand.
+        if neighbor_count == 0 and total_hs == 0 and covalent_order >= 2.0 - 1e-6:
+            return "X"
+        if total_hs == 0 and rem_bo <= 2.0 + 1e-6:
+            # Deprotonated amide/hydroxamate/sulfonamide N is X-type.
+            if _is_amide_like_donor(mol, donor_idx, excluded_idxs, Chem):
+                return "X"
+            # Bracket ``[N]`` with no H denotes a deprotonated amine X-donor;
+            # a bare neutral amine (``N``/``NR2``) keeps its implicit H and is
+            # an L-type lone-pair donor.
+            if bool(state.get("no_implicit")):
+                return "X"
+            return "L"
+        # Amine/imide/nitrile neutral lone-pair donor.
+        return "L"
+
+    if symbol == "O":
+        if neighbor_count == 0:
+            # Water/coordinated H2O is L; oxo/hydroxide is X.
+            return "L" if total_hs >= 2 else "X"
+        # Carbonyl O, ether, alcohol dative (>=2 remaining bond order or
+        # two non-metal neighbors) are L-type.
+        if rem_bo >= 2.0 - 1e-6 or neighbor_count >= 2:
+            return "L"
+        # Phenolate/alkoxide/carboxylate single-bonded O without H.
+        return "X"
+
+    if symbol == "S":
+        # Preserve a protonated thiol/thioether if the H is already present;
+        # otherwise only thioether-like (rem_bo >= 2) is L-type.
+        if total_hs > 0 and neighbor_count >= 1:
+            return "L"
+        if rem_bo >= 2.0 - 1e-6:
+            return "L"
+        return "X"
+
+    if symbol == "P":
+        return "L"
+
+    if symbol == "C":
+        # Isocyanide/carbanion/Cp carbon donors are X-type (Cp handled as a
+        # special case before this classifier is applied).
+        return "X"
+
+    return "X" if covalent_order > 0 else "L"
+
+
+def _can_protonate_x_donor(
+    symbol: str,
+    neighbor_count: int,
+    total_hs: int,
+    formal_charge: int,
+) -> bool:
+    """Return True if an X-type donor can be restored to a neutral protonated form."""
+    if symbol not in {"N", "O", "S"}:
+        return False
+    if neighbor_count == 0 and total_hs == 0:
+        return False
+    if symbol == "O" and neighbor_count == 0 and formal_charge <= -2:
+        return False
+    return True
+
+
+def _x_donor_protonated_h_count(
+    symbol: str,
+    rem_bo: float,
+    total_hs: int,
+    aromatic: bool,
+) -> int:
+    """Compute the explicit H count restoring an X-type donor to neutral form."""
+    if symbol == "N" and aromatic:
+        return total_hs + 1
+    nominal_valence = 3 if symbol == "N" else 2
+    return max(total_hs, int(round(nominal_valence - rem_bo)))
+
+
+def _positive_donor_can_neutralize(
+    symbol: str,
+    rem_bo: float,
+    total_hs: int,
+    aromatic: bool,
+) -> bool:
+    """Return True if a positively charged donor has an accessible neutral valence state."""
+    if symbol == "N":
+        neutral_valence = 3.0
+    elif symbol == "O":
+        neutral_valence = 2.0
+    elif symbol == "P":
+        neutral_valence = 3.0
+    elif symbol == "S":
+        neutral_valence = 2.0
+    else:
+        return False
+    # For aromatic [nH]+, rem_bo already counts the aromatic ring bonds; the
+    # explicit H still makes the donor a genuine pyridinium cation.
+    return (rem_bo + float(total_hs)) <= neutral_valence + 1e-6
+
+
+def _stripped_inorganic_fragments(mol: Any, Chem: Any) -> Tuple[Any, bool]:
+    """Remove carbon-free (inorganic counterion/residual) fragments when safe.
+
+    A fragment is considered organic if it contains at least one carbon atom.
+    If no carbon-containing fragment remains, ``mol`` is returned unchanged so
+    an all-inorganic target is never lost.
+    """
+    frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=True)
+    if len(frags) <= 1:
+        return mol, False
+    kept = [
+        frag
+        for frag in frags
+        if any(atom.GetAtomicNum() == 6 for atom in frag.GetAtoms())
+    ]
+    if not kept or len(kept) == len(frags):
+        return mol, False
+    combined = Chem.Mol(kept[0])
+    for frag in kept[1:]:
+        combined = Chem.CombineMols(combined, frag)
+    return combined, True
+
+
 def _demetallate_coordination_uncached(
     clean_smiles: str,
     target_metal: Optional[str],
@@ -1497,6 +1776,8 @@ def _demetallate_coordination_uncached(
     allow_dummy_metal: bool,
     repair_bare_metals: bool,
     strict: bool,
+    x_donor_protonation: str = "preserve",
+    strip_inorganic_fragments: bool = False,
 ) -> Dict[str, Any]:
     from ae.core.schema.domain_validators import chemistry as dv_chem
 
@@ -1506,13 +1787,13 @@ def _demetallate_coordination_uncached(
         if code not in warnings:
             warnings.append(code)
 
-    mol, _effective_input, parse_err, parse_warnings = (
+    validated_mol, _effective_input, parse_err, parse_warnings = (
         _parse_demetallation_mol_detailed(
             clean_smiles,
             repair_bare_metals=repair_bare_metals,
         )
     )
-    if mol is None:
+    if validated_mol is None:
         return _demetallate_result(
             status="invalid_smiles",
             warnings=warnings,
@@ -1529,6 +1810,25 @@ def _demetallate_coordination_uncached(
             warnings=warnings,
             error=str(exc),
         )
+
+    # Work on an unsanitized graph so aromatic bonds/flags are not left in a
+    # partially kekulized state by the coordination-complex fallback sanitizer.
+    mol = validated_mol
+    raw_working = None
+    try:
+        raw_working = Chem.MolFromSmiles(_effective_input, sanitize=False)
+    except Exception:
+        raw_working = None
+    if raw_working is not None:
+        try:
+            Chem.FastFindRings(raw_working)
+        except Exception:
+            pass
+        try:
+            raw_working.UpdatePropertyCache(strict=False)
+        except Exception:
+            pass
+        mol = raw_working
 
     dative_types = dv_chem._dative_bond_types(Chem)
     non_metal_nums = dv_chem._NON_METAL_ATOMIC_NUMS
@@ -1560,7 +1860,7 @@ def _demetallate_coordination_uncached(
         candidate = None
         try:
             candidate = Chem.MolToSmiles(
-                Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+                Chem.Mol(validated_mol), canonical=True, isomericSmiles=isomeric
             )
         except Exception:
             candidate = None
@@ -1579,7 +1879,7 @@ def _demetallate_coordination_uncached(
     if not metal_atoms:
         try:
             canon = Chem.MolToSmiles(
-                Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+                Chem.Mol(validated_mol), canonical=True, isomericSmiles=isomeric
             )
         except Exception as exc:
             return _demetallate_result(
@@ -1587,7 +1887,11 @@ def _demetallate_coordination_uncached(
                 warnings=warnings,
                 error=f"failed to canonicalize metal-free SMILES: {exc}",
             )
-        status = "already_demetallated" if dv_chem._has_dative_bond(mol) else "no_metal"
+        status = (
+            "already_demetallated"
+            if dv_chem._has_dative_bond(validated_mol)
+            else "no_metal"
+        )
         return _demetallate_result(
             status=status,
             smiles=canon,
@@ -1614,7 +1918,7 @@ def _demetallate_coordination_uncached(
         if not selected:
             try:
                 canon = Chem.MolToSmiles(
-                    Chem.Mol(mol), canonical=True, isomericSmiles=isomeric
+                    Chem.Mol(validated_mol), canonical=True, isomericSmiles=isomeric
                 )
             except Exception:
                 canon = None
@@ -1639,6 +1943,8 @@ def _demetallate_coordination_uncached(
                 allow_dummy_metal,
                 repair_bare_metals,
                 False,
+                x_donor_protonation,
+                strip_inorganic_fragments,
             )
             if alt.get("status") in {"ok", "already_demetallated", "no_metal"}:
                 alt_smiles = alt.get("smiles")
@@ -1710,6 +2016,7 @@ def _demetallate_coordination_uncached(
             "implicit_hs": implicit_hs,
             "total_hs": total_hs,
             "aromatic": bool(atom.GetIsAromatic()),
+            "no_implicit": bool(atom.GetNoImplicit()),
         }
 
     donor_info: Dict[int, Dict[str, Any]] = {}
@@ -1963,16 +2270,118 @@ def _demetallate_coordination_uncached(
                 _warn("aromatic_anion_charge_delocalization")
                 continue
 
-        if info["dative"] and info["covalent_order"] == 0.0:
-            atom.SetFormalCharge(int(state["formal_charge"]))
-            atom.SetNoImplicit(True)
-            atom.SetNumExplicitHs(total_hs)
-        else:
-            order = float(info["covalent_order"])
-            new_charge = int(round(float(state["formal_charge"]) - order))
+        donor_kind = _classify_demetallation_donor(
+            mol,
+            donor_idx,
+            info,
+            state,
+            selected_idxs,
+            Chem,
+        )
+        remaining_neighbors = info.get("remaining_neighbor_idxs") or []
+
+        if donor_kind == "L":
+            # L-type donors carry an intact neutral lone pair (pyridine n,
+            # imidazole n, amine, imine, phosphine, thioether, carbonyl O).
+            # Breaking a covalent/dative M-L bond must not introduce a negative
+            # charge on the donor.  Positive charges resulting from a
+            # charge-separated representation (e.g. [n+]->[M-]) are normalized
+            # to the neutral donor when neutral valence is accessible.
+            new_charge = formal_charge
+            if new_charge > 0 and _positive_donor_can_neutralize(
+                symbol,
+                rem_bo,
+                total_hs,
+                is_aromatic,
+            ):
+                new_charge = 0
+            elif (
+                new_charge == 0
+                and symbol == "N"
+                and total_hs == 0
+                and rem_bo > 3.0 + 1e-6
+            ):
+                # A neutral N with four remaining bond orders (e.g. an
+                # iminium/ammonium dative donor) needs formal charge +1.
+                new_charge = 1
+                _warn("donor_charge_normalization")
             atom.SetFormalCharge(new_charge)
+            # Let RDKit recompute any implicit H after metal-bond removal while
+            # preserving explicit H such as aromatic [nH].
+            atom.SetNoImplicit(False)
+            atom.SetNumExplicitHs(int(state["explicit_hs"]))
+            continue
+
+        # X-type donor (anionic or covalent anionic ligand site): either keep
+        # the deprotonated formal charge (preserve) or restore the neutral
+        # protonated ligand (protonate), as selected by the plugin policy.
+        neighbor_count = len(remaining_neighbors)
+        if x_donor_protonation == "protonate" and _can_protonate_x_donor(
+            symbol, neighbor_count, total_hs, formal_charge
+        ):
+            target_h = _x_donor_protonated_h_count(
+                symbol, rem_bo, total_hs, is_aromatic
+            )
+            atom.SetFormalCharge(0)
             atom.SetNoImplicit(True)
-            atom.SetNumExplicitHs(total_hs)
+            atom.SetNumExplicitHs(max(0, int(target_h)))
+            continue
+
+        if formal_charge < 0:
+            # Do not subtract the coordination bond from an already-anionic
+            # donor ([O-]-M, [Cl-]-M, [S-]-M must stay -1, not -2/-3).
+            new_charge = formal_charge
+        else:
+            order = float(info.get("covalent_order", 0.0))
+            if order <= 0.0:
+                order = 1.0
+            new_charge = int(round(float(formal_charge) - order))
+        atom.SetFormalCharge(new_charge)
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(total_hs)
+
+    if x_donor_protonation == "protonate":
+        # Explicit ``protonate`` policy also restores free anionic X-donor
+        # fragments (e.g. a disconnected carboxylate/phenolate salt together
+        # with a separate metal ion) to their neutral protonated form.
+        for donor_idx, state in snap.items():
+            if donor_idx in donor_info or donor_idx in removed_set:
+                continue
+            if int(state["formal_charge"]) >= 0:
+                continue
+            symbol = str(state["symbol"])
+            if symbol not in {"N", "O", "S"}:
+                continue
+            new_idx = _new_idx(donor_idx)
+            if new_idx is None:
+                continue
+            atom = rw.GetAtomWithIdx(new_idx)
+            if symbol == "O" and any(
+                nb.GetAtomicNum() == 7 and nb.GetFormalCharge() > 0
+                for nb in atom.GetNeighbors()
+            ):
+                # Nitro/nitroso/N-oxide O- is a charge-separated resonance
+                # form, not a deprotonated X-donor ligand site.
+                continue
+            neighbor_count = atom.GetDegree()
+            rem_bo = 0.0
+            for bond in atom.GetBonds():
+                try:
+                    rem_bo += float(bond.GetBondTypeAsDouble())
+                except Exception:
+                    rem_bo += 1.0
+            total_hs = int(state["total_hs"])
+            formal_charge = int(state["formal_charge"])
+            if not _can_protonate_x_donor(
+                symbol, neighbor_count, total_hs, formal_charge
+            ):
+                continue
+            target_h = _x_donor_protonated_h_count(
+                symbol, rem_bo, total_hs, bool(state["aromatic"])
+            )
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(max(0, int(target_h)))
 
     out_mol = rw.GetMol()
     if out_mol.GetNumAtoms() == 0:
@@ -1989,6 +2398,23 @@ def _demetallate_coordination_uncached(
             warnings=warnings,
             error=f"post-demetallation sanitization failed: {exc}",
         )
+
+    if strip_inorganic_fragments:
+        stripped_mol, stripped_changed = _stripped_inorganic_fragments(out_mol, Chem)
+        if stripped_changed:
+            out_mol = stripped_mol
+            _warn("inorganic_fragments_stripped")
+            try:
+                Chem.SanitizeMol(out_mol)
+            except Exception as exc:
+                return _demetallate_result(
+                    status="ambiguous",
+                    warnings=warnings,
+                    error=(
+                        "post-demetallation sanitization failed after stripping "
+                        f"inorganic fragments: {exc}"
+                    ),
+                )
 
     if dv_chem._has_coordination_metal_atom(out_mol):
         return _demetallate_result(
@@ -2039,6 +2465,8 @@ def _demetallate_coordination_cached(
     allow_dummy_metal: bool,
     repair_bare_metals: bool,
     strict: bool,
+    x_donor_protonation: str = "preserve",
+    strip_inorganic_fragments: bool = False,
 ) -> Dict[str, Any]:
     return _demetallate_coordination_uncached(
         clean_smiles,
@@ -2048,6 +2476,8 @@ def _demetallate_coordination_cached(
         allow_dummy_metal,
         repair_bare_metals,
         strict,
+        x_donor_protonation,
+        strip_inorganic_fragments,
     )
 
 
@@ -2060,13 +2490,19 @@ def demetallate_coordination_smiles(
     allow_dummy_metal: bool = True,
     repair_bare_metals: bool = True,
     strict: bool = True,
+    x_donor_protonation: Literal["preserve", "protonate"] = "preserve",
+    strip_inorganic_fragments: bool = False,
 ) -> Dict[str, Any]:
     """Deterministically demetallate a coordination-complex SMILES string.
 
-    The algorithm is strictly rule-based on element identity, bond type, and
-    valence bookkeeping (no ligand-name lookup tables).  It restores donor
-    valences either by preserving charge/hydrogen count for dative bonds or by
-    assigning negative formal charges for removed covalent metal-ligand bonds.
+    Every metal-donor bond is classified before removal as L-type (neutral
+    lone-pair donor, including aromatic pyridine/imidazole N) or X-type
+    (anionic phenolate/carboxylate/thiolate/amide/halide).  L-type donors are
+    restored neutral without adding H; X-type donors either keep their anionic
+    charge (``x_donor_protonation="preserve"``, the default) or are restored as
+    neutral protonated ligands (``"protonate"``).  Inorganic residual fragments
+    are kept unless ``strip_inorganic_fragments=True``; even then carbon-free
+    fragments are removed only when at least one organic fragment remains.
     """
     if not isinstance(smiles, str):
         return _demetallate_result(
@@ -2076,6 +2512,14 @@ def demetallate_coordination_smiles(
     clean = smiles.strip()
     if not clean:
         return _demetallate_result(status="invalid_smiles", error="empty SMILES string")
+    if x_donor_protonation not in {"preserve", "protonate"}:
+        return _demetallate_result(
+            status="invalid_smiles",
+            error=(
+                "x_donor_protonation must be 'preserve' or 'protonate', "
+                f"got {x_donor_protonation!r}"
+            ),
+        )
 
     target_norm = (
         target_metal.strip() if isinstance(target_metal, str) and target_metal.strip() else None
@@ -2088,6 +2532,8 @@ def demetallate_coordination_smiles(
         bool(allow_dummy_metal),
         bool(repair_bare_metals),
         bool(strict),
+        x_donor_protonation,
+        bool(strip_inorganic_fragments),
     )
     # Return a fresh copy so callers cannot mutate cached lists/dict.
     return {
@@ -2154,6 +2600,20 @@ class DemetallateBatchInput(BaseModel):
         default=True,
         description="Whether to preserve stereochemistry in the canonical output SMILES",
     )
+    x_donor_protonation: Literal["preserve", "protonate"] = Field(
+        default="preserve",
+        description=(
+            "X-type donor restoration policy: 'preserve' keeps deprotonated anionic "
+            "form (e.g. carboxylate [O-]); 'protonate' returns neutral protonated ligand"
+        ),
+    )
+    strip_inorganic_fragments: bool = Field(
+        default=False,
+        description=(
+            "Opt-in removal of carbon-free inorganic counterion/residual fragments while "
+            "retaining organic ligand fragment(s)"
+        ),
+    )
 
     @field_validator("items", mode="before")
     @classmethod
@@ -2174,6 +2634,8 @@ def demetallate_batch(
     *,
     target_metal: Optional[str] = None,
     isomeric: bool = True,
+    x_donor_protonation: Literal["preserve", "protonate"] = "preserve",
+    strip_inorganic_fragments: bool = False,
     **_: Any,
 ) -> Dict[str, Any]:
     """Demetallate a batch of SMILES items and return strictly ``resolved``/``errors`` keys."""
@@ -2216,6 +2678,8 @@ def demetallate_batch(
             raw_smi,
             target_metal=effective_target,
             isomeric=isomeric,
+            x_donor_protonation=x_donor_protonation,
+            strip_inorganic_fragments=strip_inorganic_fragments,
         )
         if res["status"] in {"ok", "already_demetallated", "no_metal"}:
             entry: Dict[str, Any] = {
@@ -2254,6 +2718,8 @@ def build_demetallation_tool(**_: Any) -> Any:
         items: List[Any],
         target_metal: Optional[str] = None,
         isomeric: bool = True,
+        x_donor_protonation: Literal["preserve", "protonate"] = "preserve",
+        strip_inorganic_fragments: bool = False,
     ) -> str:
         norm_items: List[Dict[str, Any]] = []
         for it in items or []:
@@ -2265,6 +2731,8 @@ def build_demetallation_tool(**_: Any) -> Any:
             norm_items,
             target_metal=target_metal,
             isomeric=isomeric,
+            x_donor_protonation=x_donor_protonation,
+            strip_inorganic_fragments=strip_inorganic_fragments,
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 
