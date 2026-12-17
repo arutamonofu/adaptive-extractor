@@ -846,3 +846,36 @@ def test_markush_core_mismatch_retry_and_no_deterministic_override(primed_opsin)
     assert updated_no[0].smiles == canon_bad
     assert updated_no[0].provenance_status == "mismatch_flagged"
     assert "overridden" not in (updated_no[0].oracle_notes or "")
+
+
+def test_dummy_atom_charge_syntax_normalized_before_map_colon():
+    complex_smiles = "[C-]#[O+].[C-]#[O+].[C-]#[O+].C1CSCCSCCS1.[*:1+]"
+    valid, canonical, err = validate_and_canonicalize(
+        complex_smiles, allow_coordination_complexes=True
+    )
+    assert valid is True
+    assert "[*+:1]" in canonical
+    assert "[*:1+]" not in canonical
+    assert err is None
+
+    for smi in ("[*:1]", "[*+:1]", "[*+2:1]", "[*-:1]", "CCO"):
+        assert rdkit_validation._normalize_dummy_atom_charge_syntax(smi) == smi
+    assert (
+        rdkit_validation._normalize_dummy_atom_charge_syntax("[*:1+]") == "[*+:1]"
+    )
+    assert (
+        rdkit_validation._normalize_dummy_atom_charge_syntax("[*:1+2]") == "[*+2:1]"
+    )
+    assert (
+        rdkit_validation._normalize_dummy_atom_charge_syntax("[*:1-]") == "[*-:1]"
+    )
+    assert validate_and_canonicalize("[*:1]", allow_coordination_complexes=True) == (
+        True,
+        "[*:1]",
+        None,
+    )
+    assert validate_and_canonicalize("[*+:1]", allow_coordination_complexes=True) == (
+        True,
+        "[*+:1]",
+        None,
+    )

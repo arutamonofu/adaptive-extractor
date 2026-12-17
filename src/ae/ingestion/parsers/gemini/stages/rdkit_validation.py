@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,6 +134,11 @@ def _format_prose_hints(finding: Optional[OracleFinding]) -> str:
     )
 
 
+def _normalize_dummy_atom_charge_syntax(smiles: str) -> str:
+    """Move dummy-atom charges before the map colon (``[*:1+]`` -> ``[*+:1]``)."""
+    return re.sub(r"\[\*:(\d+)([+-]\d*)\]", r"[*\2:\1]", smiles)
+
+
 def validate_and_canonicalize(
     smiles: str,
     *,
@@ -146,7 +152,7 @@ def validate_and_canonicalize(
     if not smiles or not smiles.strip():
         return False, smiles, "Empty SMILES string"
 
-    clean_smiles = smiles.strip()
+    clean_smiles = _normalize_dummy_atom_charge_syntax(smiles.strip())
     try:
         from rdkit import Chem, rdBase
 
