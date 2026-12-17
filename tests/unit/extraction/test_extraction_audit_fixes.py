@@ -1401,3 +1401,104 @@ def test_schema_summary_description_truncation_threshold_and_word_boundary(tmp_p
     assert len(truncated_prefix) <= 800
     assert desc_long.startswith(truncated_prefix)
     assert desc_long[len(truncated_prefix) : len(truncated_prefix) + 1] == " "
+
+
+def test_doc_changed_tool_message_does_not_duplicate_system_tool_policy(tmp_path):
+    from ae.ingestion.parsers.gemini.schemas import VisualParseRecord
+    from ae.ingestion.service import VisualParsingService
+
+    tool_name = "test_post_visual_policy_dedup_tool"
+    policy_text = (
+        "POLICY_UNIQUE_LINE_ONE: use the tool when [*:1] appears.\n"
+        "POLICY_UNIQUE_LINE_TWO: never fabricate synthetic arguments."
+    )
+
+    @tool(tool_name)
+    def _dummy(token: str = "5a") -> str:
+        """Dummy post-visual tool."""
+        return f"ASSEMBLED_{token}"
+
+    register_extraction_tool(
+        tool_name,
+        RegisteredToolProvider(
+            name=tool_name,
+            build_tool=lambda **_: _dummy,
+            is_applicable=lambda txt: "[*:1]" in txt,
+            policy_hint=policy_text,
+            auto_remind=True,
+        ),
+    )
+    try:
+        mock_service = MagicMock(spec=VisualParsingService)
+        mock_service.parse_visuals.return_value = {
+            "Scheme_1": VisualParseRecord(
+                visual_id="Scheme_1",
+                status="success",
+                mode="single",
+                rendered_markdown="Scaffold: c1ccccc1[*:1]",
+            )
+        }
+
+        mock_llm = MagicMock()
+        mock_bound = MagicMock()
+        mock_llm.bind_tools.return_value = mock_bound
+        mock_bound.invoke.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "parse_visuals",
+                        "args": {"visual_ids": ["Scheme_1"]},
+                        "id": "v1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": tool_name,
+                        "args": {"token": "5a"},
+                        "id": "d1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="READY"),
+        ]
+        mock_structured = MagicMock()
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1a", smiles="CCO")]
+        )
+        mock_llm.with_structured_output.return_value = mock_structured
+
+        graph = ExtractionGraph(
+            llm=mock_llm,
+            output_model=_RecordOutput,
+            service=mock_service,
+            ingestion_dir=tmp_path,
+            max_tool_iterations=4,
+            tools=[tool_name],
+        )
+        doc_text = (
+            "<!-- document_id: doc_policy_dedup -->\n\n"
+            '<visual id="Scheme_1" type="molecular_structure">\n'
+            "Scheme 1\n"
+            "> Compounds\n"
+            "</visual>"
+        )
+        res = graph.run(document_text=doc_text, doc_id="doc_policy_dedup")
+        assert res["extracted_data"].records[0].compound_id == "1a"
+
+        system_msgs = [m.content for m in res["messages"] if m.type == "system"]
+        tool_msgs = [m.content for m in res["messages"] if m.type == "tool"]
+        assert any(policy_text in c for c in system_msgs)
+        assert any(
+            f"[Domain tool now active: {tool_name}]" in c for c in tool_msgs
+        )
+        assert not any(policy_text in c for c in tool_msgs)
+        all_contents = [str(m.content) for m in res["messages"]]
+        assert sum(c.count(policy_text) for c in all_contents) == 1
+    finally:
+        unregister_extraction_tool(tool_name)

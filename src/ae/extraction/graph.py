@@ -2379,9 +2379,32 @@ class ExtractionGraph:
             if newly_active_auto:
                 sent_reminder = False
             if newly_active:
-                policy_txt = self._format_domain_tools_policy(newly_active)
+                system_text = "\n".join(
+                    str(getattr(m, "content", "") or "")
+                    for m in state.get("messages", [])
+                    if isinstance(m, SystemMessage)
+                )
+                providers_needing_policy = []
+                for provider in newly_active:
+                    provider_hint = (provider.policy_hint or "").strip()
+                    provider_policy = self._format_domain_tools_policy([provider])
+                    provider_policy_body = (
+                        provider_policy.split("\n", 1)[1]
+                        if "\n" in provider_policy
+                        else provider_policy
+                    )
+                    already_in_system = bool(
+                        (provider_hint and provider_hint in system_text)
+                        or (provider_policy_body and provider_policy_body in system_text)
+                    )
+                    if not already_in_system:
+                        providers_needing_policy.append(provider)
+                policy_txt = self._format_domain_tools_policy(providers_needing_policy)
                 if policy_txt:
                     newly_active_hint = f"\n\n{policy_txt}"
+                else:
+                    active_names = ", ".join(p.name for p in newly_active)
+                    newly_active_hint = f"\n\n[Domain tool now active: {active_names}]"
         elif not ran_non_visual and not executed_batches and not sent_reminder:
             curr_active = [
                 p
