@@ -2600,6 +2600,7 @@ class ExtractionGraph:
         batch_records: Sequence[Any],
         *,
         record_indices: Optional[Sequence[int]] = None,
+        source_tracking_report: Optional[dict[str, Any]] = None,
     ) -> tuple[list[str], list[str]]:
         """Collect primary source anchors and secondary field anchors for a repair batch."""
         primary: list[str] = []
@@ -2619,7 +2620,9 @@ class ExtractionGraph:
             target.append(cleaned)
 
         tracking_details: list[dict[str, Any]] = []
-        report = state.get("source_tracking")
+        report: Any = source_tracking_report
+        if not isinstance(report, dict):
+            report = state.get("source_tracking")
         if not isinstance(report, dict):
             doc_id = str(state.get("doc_id") or "")
             if doc_id:
@@ -2691,6 +2694,7 @@ class ExtractionGraph:
         repair_instruction: str,
         *,
         record_indices: Optional[Sequence[int]] = None,
+        source_tracking_report: Optional[dict[str, Any]] = None,
     ) -> list[BaseMessage]:
         """Build compact repair messages localized around the defective records' anchors."""
         full_doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
@@ -2698,6 +2702,7 @@ class ExtractionGraph:
             state,
             batch_records,
             record_indices=record_indices,
+            source_tracking_report=source_tracking_report,
         )
         paragraph_spans = (
             self._document_paragraph_spans(full_doc_text) if full_doc_text else []
@@ -2940,6 +2945,7 @@ class ExtractionGraph:
         exc: StructuredOutputSanityError,
         *,
         is_retry: bool = False,
+        source_tracking_report: Optional[dict[str, Any]] = None,
     ) -> Optional[Any]:
         """Attempt batched field-level repair of failing records without full regeneration."""
         partial = exc.partial_output
@@ -3051,6 +3057,7 @@ class ExtractionGraph:
                 [records[idx] for idx in batch_indices],
                 repair_instruction,
                 record_indices=batch_indices,
+                source_tracking_report=source_tracking_report,
             )
             is_repair_retry = is_retry
 
@@ -3142,6 +3149,7 @@ class ExtractionGraph:
         raw_res: Any,
         state: ExtractionState,
         max_local_repairs: int = 1,
+        source_tracking_report: Optional[dict[str, Any]] = None,
     ) -> Any:
         """Validate structured output, attempting local record repair before full retry."""
         try:
@@ -3154,6 +3162,7 @@ class ExtractionGraph:
                         state,
                         current_exc,
                         is_retry=repair_attempt > 0,
+                        source_tracking_report=source_tracking_report,
                     )
                     if repaired is not None:
                         return repaired
@@ -3647,7 +3656,11 @@ class ExtractionGraph:
                     allow_source_repair=allow_repair,
                     record_tracking=False,
                 )
-                validated = self._validate_or_repair_structured_result(clean_res, state)
+                validated = self._validate_or_repair_structured_result(
+                    clean_res,
+                    state,
+                    source_tracking_report=rep,
+                )
                 return validated, rep
 
             def _on_chunk_retry(_attempt: int, exc: Exception) -> None:
@@ -3815,7 +3828,11 @@ class ExtractionGraph:
                     allow_source_repair=not source_repair_done,
                     record_tracking=False,
                 )
-                return self._validate_or_repair_structured_result(clean_res, state), rep
+                return self._validate_or_repair_structured_result(
+                    clean_res,
+                    state,
+                    source_tracking_report=rep,
+                ), rep
 
             def _on_batch_retry(attempt: int, exc: Exception) -> None:
                 nonlocal current_batch_size, retry_feedback, is_batch_retry, source_repair_done
@@ -3997,7 +4014,11 @@ class ExtractionGraph:
                             allow_source_repair=not source_repair_done,
                             record_tracking=False,
                         )
-                        validated_res = self._validate_or_repair_structured_result(clean_res, state)
+                        validated_res = self._validate_or_repair_structured_result(
+                            clean_res,
+                            state,
+                            source_tracking_report=single_rep,
+                        )
                         return validated_res, single_rep
 
                     def _on_single_retry(_attempt: int, exc: Exception) -> None:

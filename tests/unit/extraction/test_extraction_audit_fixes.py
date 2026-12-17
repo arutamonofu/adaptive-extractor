@@ -7,7 +7,7 @@ import sys
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import MagicMock
 
 from langchain_core.exceptions import OutputParserException
@@ -1450,6 +1450,139 @@ def test_localized_repair_primary_source_evidence_ignores_short_secondary_fields
         m.content
         for m in repair_messages_seen[0]
         if getattr(m, "content", "").startswith("Document `doc_localized_primary_anchor`")
+    )
+    assert '<visual id="Figure_3"' in repair_doc_msg
+    assert "| row_c | 42 |" in repair_doc_msg
+    assert '<visual id="Figure_1"' not in repair_doc_msg
+    assert "SHOULD_NOT_BE_IN_LOCALIZED_CONTEXT." not in repair_doc_msg
+    assert len(repair_doc_msg) < 0.7 * len(full_doc)
+
+
+def test_localized_repair_uses_source_tracking_report_without_schema_field(tmp_path):
+    cfg = SchemaConfig(
+        name="localized_repair_source_tracking_test",
+        fields={
+            "compound_id": FieldSpec(type=str, required=True),
+            "smiles": FieldSpec(type=str, required=True, validators=["smiles"]),
+            "short_label": FieldSpec(type=str, required=False),
+            "short_code": FieldSpec(type=str, required=False),
+        },
+        compare_fields=["compound_id"],
+    )
+    rec_model, out_model = create_all_models(cfg)
+    assert "source_evidence" not in rec_model.model_fields
+
+    main_llm = MagicMock()
+    main_inner_seen: list[Any] = []
+
+    class _MainStructured:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def invoke(self, _msgs):
+            inner = self.schema.model_fields["records"].annotation.__args__[0]
+            main_inner_seen.append(inner)
+            return self.schema(
+                records=[
+                    inner(
+                        compound_id="row_a",
+                        smiles="CC",
+                        short_label="C",
+                        short_code="Tc",
+                        source_evidence="Figure 3",
+                    ),
+                    inner(
+                        compound_id="row_b",
+                        smiles="CCC",
+                        short_label="C",
+                        short_code="Tc",
+                        source_evidence="Figure 3",
+                    ),
+                    inner(
+                        compound_id="row_c",
+                        smiles="c1ccc([*:1])cc1",
+                        short_label="C",
+                        short_code="Tc",
+                        source_evidence="Figure 3",
+                    ),
+                    inner(
+                        compound_id="row_d",
+                        smiles="CCCC",
+                        short_label="C",
+                        short_code="Tc",
+                        source_evidence="Figure 3",
+                    ),
+                ]
+            )
+
+    main_llm.with_structured_output.side_effect = lambda schema: _MainStructured(schema)
+
+    repair_llm = MagicMock()
+    repair_messages_seen: list[list] = []
+
+    def _repair_structured(schema):
+        repair_mock = MagicMock()
+        item_cls = schema.model_fields["repairs"].annotation.__args__[0]
+
+        def _invoke(msgs):
+            repair_messages_seen.append(msgs)
+            return schema(
+                repairs=[item_cls(index=2, patches={"smiles": "c1ccccc1"})]
+            )
+
+        repair_mock.invoke.side_effect = _invoke
+        return repair_mock
+
+    repair_llm.with_structured_output.side_effect = _repair_structured
+
+    graph = ExtractionGraph(
+        llm=main_llm,
+        repair_llm=repair_llm,
+        output_model=out_model,
+        ingestion_dir=tmp_path,
+        max_tool_iterations=0,
+        enable_source_tracking=True,
+        max_retries=1,
+        retry_delay=0.0,
+    )
+
+    filler = "\n\n".join(
+        f"Filler paragraph {i} mentions C and Tc labels with no target identifiers."
+        for i in range(20)
+    )
+    target_visual = (
+        '<visual id="Figure_3" type="table">\n'
+        "Figure 3\n"
+        "| compound_id | value |\n"
+        "|---|---|\n"
+        "| row_c | 42 |\n"
+        "</visual>"
+    )
+    unrelated_visual = (
+        '<visual id="Figure_1" type="chart">\nFigure 1\n> Unrelated chart\n</visual>'
+    )
+    full_doc = (
+        "<!-- document_id: doc_localized_source_tracking -->\n\n"
+        f"{unrelated_visual}\n\n"
+        f"{filler}\n\n"
+        f"{target_visual}\n\n"
+        f"{filler}\n\n"
+        "SHOULD_NOT_BE_IN_LOCALIZED_CONTEXT."
+    )
+    res = graph.run(document_text=full_doc, doc_id="doc_localized_source_tracking")
+    assert [r.smiles for r in res["extracted_data"].records] == [
+        "CC",
+        "CCC",
+        "c1ccccc1",
+        "CCCC",
+    ]
+    assert "source_evidence" not in type(res["extracted_data"].records[0]).model_fields
+    assert main_inner_seen and "source_evidence" in main_inner_seen[0].model_fields
+    assert len(repair_messages_seen) == 1
+    repair_doc_msg = next(
+        m.content
+        for m in repair_messages_seen[0]
+        if getattr(m, "content", "").startswith("Document `doc_localized_source_tracking`")
     )
     assert '<visual id="Figure_3"' in repair_doc_msg
     assert "| row_c | 42 |" in repair_doc_msg
