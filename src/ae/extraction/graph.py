@@ -2393,8 +2393,11 @@ class ExtractionGraph:
                 )
                 newly_active_hint = (
                     f"[ACTION REQUIRED: {status_prefix}"
-                    f"({pending_names}) have not been called yet. Call `{pending_names}` before "
-                    "finalizing.]"
+                    f"({pending_names}) have not been called yet. If this tool is genuinely "
+                    f"needed for the target (non-excluded) record(s), call `{pending_names}` now. "
+                    "If all matching fragments belong to excluded records or otherwise do not "
+                    "require this tool, do not fabricate or call it with synthetic arguments — "
+                    "immediately call finalize_evidence. again to proceed.]"
                 )
                 if policy_txt:
                     newly_active_hint += f"\n{policy_txt}"

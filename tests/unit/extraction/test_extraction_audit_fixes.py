@@ -1315,3 +1315,61 @@ def test_localized_repair_sends_compact_visual_slice_and_falls_back_without_anch
     )
     assert "Completely unrelated prose" in fallback_doc_msg
     assert "SECOND_FALLBACK_PARAGRAPH_SENTINEL." in fallback_doc_msg
+
+
+def test_domain_reminder_allows_immediate_second_finalize_without_tool(tmp_path):
+    tool_name = "test_conditional_domain_reminder_tool"
+    called = {"count": 0}
+
+    @tool(tool_name)
+    def _dummy(cid: str = "1a") -> str:
+        """Dummy domain tool."""
+        called["count"] += 1
+        return json.dumps({"assembled": [{"compound_id": cid}], "errors": []})
+
+    register_extraction_tool(
+        tool_name,
+        RegisteredToolProvider(
+            name=tool_name,
+            build_tool=lambda **_: _dummy,
+            is_applicable=lambda txt: "[*:1]" in txt,
+            policy_hint="Call tool only when genuinely needed.",
+            auto_remind=True,
+        ),
+    )
+    try:
+        mock_llm = MagicMock()
+        mock_bound = MagicMock()
+        mock_bound.invoke.return_value = AIMessage(
+            content="",
+            tool_calls=[{"name": "finalize_evidence", "args": {"confirm": True}, "id": "fe"}],
+        )
+        mock_llm.bind_tools.return_value = mock_bound
+        mock_structured = MagicMock()
+        mock_structured.invoke.return_value = _RecordOutput(
+            records=[_Record(compound_id="1a", smiles="CCO")]
+        )
+        mock_llm.with_structured_output.return_value = mock_structured
+
+        graph = ExtractionGraph(
+            llm=mock_llm,
+            output_model=_RecordOutput,
+            ingestion_dir=tmp_path,
+            max_tool_iterations=3,
+            tools=[tool_name],
+        )
+        res = graph.run(
+            document_text="<!-- document_id: doc_cond_reminder -->\n\nScaffold [*:1].",
+            doc_id="doc_cond_reminder",
+        )
+        assert res["extracted_data"].records[0].compound_id == "1a"
+        assert called["count"] == 0
+        assert mock_bound.invoke.call_count == 2
+        assert mock_structured.invoke.call_count == 1
+        tool_msgs = [m.content for m in res["messages"] if m.type == "tool"]
+        assert any("ACTION REQUIRED" in c for c in tool_msgs)
+        assert any("If this tool is genuinely needed" in c for c in tool_msgs)
+        assert any("call finalize_evidence." in c for c in tool_msgs)
+        assert not res.get("tool_results")
+    finally:
+        unregister_extraction_tool(tool_name)
