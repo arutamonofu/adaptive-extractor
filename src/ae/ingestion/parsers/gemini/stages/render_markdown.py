@@ -6,6 +6,13 @@ import logging
 import re
 from typing import Any, Optional
 
+from ae.core.storage.artifact_status import (
+    ArtifactStatusEntry,
+    ArtifactStatusRegistry,
+    merge_artifact_status_entries,
+    normalize_artifact_statuses,
+    save_artifact_status_registry,
+)
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
@@ -56,6 +63,219 @@ def count_mismatch_flagged_from_markdown(rendered_markdown: str) -> int:
     for match in _ORACLE_NOTES_COMMENT_RE.finditer(rendered_markdown):
         total += len(_MISMATCH_ENTRY_RE.findall(match.group(1)))
     return total
+
+
+_ORACLE_NOTE_ENTRY_SPLIT_RE = re.compile(
+    r";\s*(?=[^;]*?:\s*(?:mismatch_flagged|oracle_note|invalid_value|"
+    r"verification_mismatch|verification_warning|override_note)\b)"
+)
+
+
+def _split_oracle_note_entries(payload: str) -> list[str]:
+    """Split oracle_notes entries even when details contain parentheses/semicolons."""
+    return [
+        piece.strip()
+        for piece in _ORACLE_NOTE_ENTRY_SPLIT_RE.split(payload or "")
+        if piece.strip()
+    ]
+
+
+def _parse_oracle_note_entry(
+    raw_entry: str, *, visual_id: Optional[str] = None
+) -> Optional[ArtifactStatusEntry]:
+    match = re.match(
+        r"^(?P<label>.+?):\s*(?P<tag>[a-z][a-z0-9_]*)\b"
+        r"(?:\s*\((?P<detail>.*)\))?\s*$",
+        raw_entry.strip(),
+        re.DOTALL,
+    )
+    if not match:
+        return None
+    label = match.group("label").strip()
+    tag = match.group("tag").strip()
+    detail = (match.group("detail") or "").strip() or None
+    if not label:
+        return None
+    if tag == "mismatch_flagged":
+        return ArtifactStatusEntry(
+            visual_id=visual_id,
+            entity_id=label,
+            valid=True,
+            mismatch=True,
+            code="verification_mismatch",
+            detail=detail,
+        )
+    if tag == "oracle_note":
+        return ArtifactStatusEntry(
+            visual_id=visual_id,
+            entity_id=label,
+            valid=True,
+            mismatch=False,
+            code="override_note",
+            detail=detail,
+        )
+    if tag == "invalid_value":
+        return ArtifactStatusEntry(
+            visual_id=visual_id,
+            entity_id=label,
+            valid=False,
+            mismatch=False,
+            code="invalid_value",
+            detail=detail,
+        )
+    return ArtifactStatusEntry(
+        visual_id=visual_id,
+        entity_id=label,
+        valid=True,
+        mismatch=("mismatch" in tag.lower()),
+        code=tag,
+        detail=detail,
+    )
+
+
+def collect_entity_artifact_statuses(
+    entities: list[Any],
+    *,
+    visual_id: Optional[str] = None,
+    element_id: Optional[str] = None,
+) -> list[ArtifactStatusEntry]:
+    """Map entity validation/OCSR diagnostics to the domain-independent status contract.
+
+    Only problematic entities produce entries; valid entities keep prompts compact.
+    """
+    entries: list[ArtifactStatusEntry] = []
+    for ent in entities or []:
+        label = str(getattr(ent, "label", "") or "").strip()
+        if not label:
+            continue
+        status = getattr(ent, "provenance_status", None)
+        notes = (getattr(ent, "oracle_notes", None) or "").strip()
+        notes_lower = notes.lower()
+        is_override = "overrid" in notes_lower
+        has_vicor_note = "visual_roundtrip_" in notes_lower
+        smiles_valid = getattr(ent, "smiles_valid", True) is not False
+        is_mismatch = status == "mismatch_flagged"
+        if smiles_valid and not is_mismatch and not is_override and not has_vicor_note:
+            continue
+        if not smiles_valid:
+            code = "invalid_value"
+        elif is_mismatch:
+            code = "verification_mismatch"
+        else:
+            code = "override_note"
+        detail = notes or (getattr(ent, "rdkit_error", None) or "").strip() or None
+        entries.append(
+            ArtifactStatusEntry(
+                visual_id=visual_id,
+                element_id=element_id,
+                entity_id=label,
+                valid=smiles_valid,
+                mismatch=is_mismatch,
+                code=code,
+                detail=detail,
+            )
+        )
+    return normalize_artifact_statuses(entries)
+
+
+def extract_artifact_statuses_from_markdown(
+    markdown: str,
+    *,
+    visual_id: Optional[str] = None,
+) -> list[ArtifactStatusEntry]:
+    """Best-effort structured extraction from legacy ``<!-- oracle_notes: ... -->`` comments."""
+    if not markdown:
+        return []
+    visual_spans: list[tuple[int, int, str]] = []
+    if visual_id is None:
+        for block in _SINGLE_VISUAL_BLOCK_RE.finditer(markdown):
+            visual_spans.append(
+                (block.start(), block.end(), (block.group("id") or "").strip())
+            )
+    entries: list[ArtifactStatusEntry] = []
+    for comment in _ORACLE_NOTES_COMMENT_RE.finditer(markdown):
+        resolved_visual_id = visual_id
+        if resolved_visual_id is None:
+            pos = comment.start()
+            for start, end, span_visual_id in visual_spans:
+                if start <= pos < end:
+                    resolved_visual_id = span_visual_id
+                    break
+        for raw_entry in _split_oracle_note_entries(comment.group(1)):
+            parsed = _parse_oracle_note_entry(raw_entry, visual_id=resolved_visual_id)
+            if parsed is not None:
+                entries.append(parsed)
+    return normalize_artifact_statuses(entries)
+
+
+def collect_visual_artifact_statuses(
+    parse_result: Any,
+    *,
+    visual_id: Optional[str] = None,
+    rendered_markdown: Optional[str] = None,
+) -> list[ArtifactStatusEntry]:
+    """Collect statuses from a parse result object and/or its rendered markdown."""
+    entries: list[ArtifactStatusEntry] = []
+    if hasattr(parse_result, "entities") and getattr(parse_result, "entities", None):
+        entries.extend(
+            collect_entity_artifact_statuses(
+                list(parse_result.entities),
+                visual_id=visual_id,
+            )
+        )
+    if isinstance(parse_result, VisualParseRecord):
+        entries.extend(
+            extract_artifact_statuses_from_markdown(
+                parse_result.rendered_markdown,
+                visual_id=visual_id,
+            )
+        )
+        for inv in parse_result.invalid_smiles or []:
+            if not isinstance(inv, dict):
+                continue
+            label = str(inv.get("label") or "").strip()
+            if not label:
+                continue
+            entries.append(
+                ArtifactStatusEntry(
+                    visual_id=visual_id,
+                    element_id=(str(inv.get("element_id")) if inv.get("element_id") else None),
+                    entity_id=label,
+                    valid=False,
+                    mismatch=False,
+                    code="invalid_value",
+                    detail=str(inv.get("error") or "").strip() or None,
+                )
+            )
+    elif not entries and rendered_markdown:
+        entries.extend(
+            extract_artifact_statuses_from_markdown(
+                rendered_markdown,
+                visual_id=visual_id,
+            )
+        )
+    return normalize_artifact_statuses(entries)
+
+
+def save_visual_entity_status_registry(
+    artifacts: ArtifactManager,
+    entries: list[Any],
+    *,
+    doc_id: Optional[str] = None,
+) -> ArtifactStatusRegistry:
+    """Persist the structured per-document status sidecar next to the markdown."""
+    return save_artifact_status_registry(
+        artifacts.visual_entity_status_path,
+        entries,
+        doc_id=doc_id or artifacts.doc_name,
+    )
+
+
+def merge_visual_entity_status_entries(
+    groups: list[list[Any]],
+) -> list[ArtifactStatusEntry]:
+    """Re-export of the core merge helper for ingestion callers."""
+    return merge_artifact_status_entries(*groups)
 
 
 def extract_unparsed_visual_ids(doc_text: str) -> list[str]:
@@ -159,9 +379,13 @@ def _render_entities_table(entities: list[Any]) -> list[str]:
         notes_lower = oracle_notes.lower()
         is_override = "overrid" in notes_lower
         has_vicor_note = "visual_roundtrip_" in notes_lower
-        if status == "mismatch_flagged" or is_override or has_vicor_note:
-            tag = status or "oracle_note"
-            detail = oracle_notes.replace("--", "-")
+        is_invalid = getattr(ent, "smiles_valid", True) is False
+        if status == "mismatch_flagged" or is_override or has_vicor_note or is_invalid:
+            if is_invalid and status != "mismatch_flagged":
+                tag = "invalid_value"
+            else:
+                tag = status or "oracle_note"
+            detail = (oracle_notes or (getattr(ent, "rdkit_error", None) or "")).replace("--", "-")
             entry = f"{ent.label}: {tag}" + (f" ({detail})" if detail else "")
             notes.append(entry)
     if notes:
@@ -530,6 +754,17 @@ def run_render(
         enriched_md = doc_header + enriched_md
 
     artifacts.save_text(artifacts.document_md_path, enriched_md)
+
+    status_entries: list[ArtifactStatusEntry] = []
+    for vis_id, parsed_res in parsed_visuals.items():
+        status_entries.extend(
+            collect_visual_artifact_statuses(parsed_res, visual_id=vis_id)
+        )
+    save_visual_entity_status_registry(
+        artifacts,
+        status_entries,
+        doc_id=artifacts.doc_name,
+    )
 
     summary = PipelineSummary()
     summary.total_placeholders = len(caption_map)

@@ -292,6 +292,15 @@ class ArtifactManager:
     def summary_json_path(self) -> Path:
         return self.debug_dir / "summary.json"
 
+    @property
+    def visual_entity_status_path(self) -> Path:
+        """Document-level structured registry of problematic visual entity statuses.
+
+        Stored at the document artifact root (independent of ``parse_visuals_subdir``)
+        so extraction consumers can reliably locate it next to the rendered markdown.
+        """
+        return self.artifact_dir / "visual_entity_status.json"
+
     # ------------------------------------------------------------------
     # Stage readiness
     # ------------------------------------------------------------------

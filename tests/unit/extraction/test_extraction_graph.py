@@ -2692,3 +2692,223 @@ def test_format_tool_results_section_hides_failed_and_deduplicates_last_write_wi
     assert "NEW_5B" in formatted_iupac
     assert "Plain text tool result" in formatted_iupac
     assert formatted_iupac.count("[resolve_iupac_to_smiles]") == 1
+
+
+def test_artifact_status_chain_reaches_extraction_and_local_repair(tmp_path):
+    from types import SimpleNamespace
+
+    from ae.core.storage.artifact_status import (
+        ArtifactStatusEntry,
+        save_artifact_status_registry,
+    )
+    from ae.extraction.sanity import StructuredOutputSanityError
+    from ae.ingestion.parsers.gemini.schemas import ChemicalEntity, MolecularParseResult
+    from ae.ingestion.parsers.gemini.stages.render_markdown import render_parse_body
+
+    class _Rec(BaseModel):
+        compound_id: str
+        smiles: str
+
+    class _RecOutput(BaseModel):
+        records: list[_Rec] = Field(default_factory=list)
+
+    entities = [
+        ChemicalEntity(
+            label="1a",
+            smiles="C1CC(",
+            smiles_valid=False,
+            rdkit_error="SMILES Parse Error: unclosed ring",
+            provenance_status="mismatch_flagged",
+            oracle_notes="RDKit parse failed for 'C1CC('",
+        ),
+        ChemicalEntity(
+            label="2a",
+            smiles="CCO",
+            provenance_status="mismatch_flagged",
+            oracle_notes="Formula mismatch",
+        ),
+        ChemicalEntity(label="3a", smiles="CCC"),
+    ]
+    raw_doc = (
+        "<!-- document_id: status_doc -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\n'
+        "Caption: compounds 1a and 2a\n\n"
+        f"{render_parse_body(MolecularParseResult(entities=entities))}\n"
+        "</visual>\n"
+    )
+    doc_file = tmp_path / "status_doc" / "status_doc.md"
+    doc_file.parent.mkdir(parents=True, exist_ok=True)
+    doc_file.write_text(raw_doc, encoding="utf-8")
+    save_artifact_status_registry(
+        tmp_path / "status_doc" / "visual_entity_status.json",
+        [
+            ArtifactStatusEntry(
+                visual_id="Scheme_1",
+                entity_id="1a",
+                valid=False,
+                mismatch=True,
+                code="invalid_value",
+                detail="RDKit parse failed for 'C1CC('",
+            ),
+            ArtifactStatusEntry(
+                visual_id="Scheme_1",
+                entity_id="2a",
+                valid=True,
+                mismatch=True,
+                code="verification_mismatch",
+                detail="Formula mismatch",
+            ),
+        ],
+        doc_id="status_doc",
+    )
+
+    graph = ExtractionGraph(
+        llm=MagicMock(),
+        output_model=_RecOutput,
+        ingestion_dir=tmp_path,
+        max_tool_iterations=0,
+    )
+    state = {
+        "doc_id": "status_doc",
+        "document_text": raw_doc,
+        "system_instruction": "Extract compounds.",
+    }
+    prep = graph._prepare_input(state)
+    prompt = prep["messages"][1].content
+    assert isinstance(prompt, str)
+    assert "oracle_notes" not in prompt
+    assert "<!-- oracle_notes" not in prompt
+    assert "ARTIFACT VALIDATION WARNINGS (structured):" in prompt
+    assert "artifact=Scheme_1 entity=1a valid=false mismatch=true code=invalid_value" in prompt
+    assert (
+        "artifact=Scheme_1 entity=2a valid=true mismatch=true code=verification_mismatch"
+        in prompt
+    )
+    assert "entity=3a" not in prompt
+    assert prep["document_text"] == raw_doc
+    assert doc_file.read_text(encoding="utf-8") == raw_doc
+    assert {e["entity_id"] for e in prep["artifact_statuses"]} == {"1a", "2a"}
+
+    struct_msgs = graph._build_structured_messages({**prep}, "Extract.")
+    struct_text = "\n".join(str(m.content) for m in struct_msgs)
+    assert "oracle_notes" not in struct_text
+    assert "artifact=Scheme_1 entity=1a valid=false mismatch=true code=invalid_value" in struct_text
+
+    captured: list[list[object]] = []
+
+    class _FakeRepairStructured:
+        def invoke(self, messages):
+            captured.append(list(messages))
+            return SimpleNamespace(
+                repairs=[SimpleNamespace(index=0, patches={"smiles": "CC(=O)O"})]
+            )
+
+        def stream(self, messages):
+            yield self.invoke(messages)
+
+    graph.repair_llm = MagicMock()
+    graph.repair_llm.with_structured_output.return_value = _FakeRepairStructured()
+    partial = _RecOutput(
+        records=[
+            _Rec(compound_id="1a", smiles="C1CC("),
+            _Rec(compound_id="2a", smiles="CCO"),
+            _Rec(compound_id="3a", smiles="CCC"),
+        ]
+    )
+    exc = StructuredOutputSanityError(
+        "invalid smiles in record 0",
+        reasons=["record 0 smiles is invalid: SMILES Parse Error"],
+        field_names=["smiles"],
+        failed_record_indices=[0],
+        partial_output=partial,
+    )
+    repaired = graph._attempt_local_record_repair(prep, exc)
+    assert repaired is not None
+    assert captured, "local record repair should invoke the repair model"
+    repair_text = "\n".join(str(getattr(m, "content", m)) for m in captured[-1])
+    assert "oracle_notes" not in repair_text
+    assert "<!-- oracle_notes" not in repair_text
+    assert "ARTIFACT VALIDATION WARNINGS (structured):" in repair_text
+    assert "artifact=Scheme_1 entity=1a valid=false mismatch=true code=invalid_value" in repair_text
+
+
+def test_valid_only_document_does_not_add_artifact_status_block(tmp_path):
+    raw_doc = (
+        "<!-- document_id: valid_doc -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\n'
+        "#### Chemical Entities\n"
+        "| Label | SMILES |\n"
+        "| :--- | :--- |\n"
+        "| **1a** | `CCO` |\n"
+        "</visual>\n"
+    )
+    doc_file = tmp_path / "valid_doc" / "valid_doc.md"
+    doc_file.parent.mkdir(parents=True, exist_ok=True)
+    doc_file.write_text(raw_doc, encoding="utf-8")
+    graph = ExtractionGraph(
+        llm=MagicMock(),
+        output_model=DummyOutput,
+        ingestion_dir=tmp_path,
+        max_tool_iterations=0,
+    )
+    prep = graph._prepare_input(
+        {
+            "doc_id": "valid_doc",
+            "document_text": raw_doc,
+            "system_instruction": "Extract.",
+        }
+    )
+    prompt = prep["messages"][1].content
+    assert "ARTIFACT VALIDATION WARNINGS" not in prompt
+    assert prep["artifact_statuses"] == []
+    struct_msgs = graph._build_structured_messages({**prep}, "Extract.")
+    struct_text = "\n".join(str(m.content) for m in struct_msgs)
+    assert "ARTIFACT VALIDATION WARNINGS" not in struct_text
+
+
+def test_legacy_markdown_comment_yields_structured_status_without_sidecar(tmp_path):
+    raw_doc = (
+        "<!-- document_id: legacy_doc -->\n\n"
+        '<visual id="Scheme_1" type="molecular_structure">\n'
+        "#### Chemical Entities\n"
+        "| Label | SMILES |\n"
+        "| :--- | :--- |\n"
+        "| **1a** | `C1CC(` |\n"
+        "<!-- oracle_notes: 1a: invalid_value (RDKit parse failed) -->\n"
+        "</visual>\n"
+    )
+    doc_file = tmp_path / "legacy_doc" / "legacy_doc.md"
+    doc_file.parent.mkdir(parents=True, exist_ok=True)
+    doc_file.write_text(raw_doc, encoding="utf-8")
+    graph = ExtractionGraph(
+        llm=MagicMock(),
+        output_model=DummyOutput,
+        ingestion_dir=tmp_path,
+        max_tool_iterations=0,
+    )
+    prep = graph._prepare_input(
+        {
+            "doc_id": "legacy_doc",
+            "document_text": raw_doc,
+            "system_instruction": "Extract.",
+        }
+    )
+    prompt = prep["messages"][1].content
+    assert "oracle_notes" not in prompt
+    assert "<!-- oracle_notes" not in prompt
+    assert "ARTIFACT VALIDATION WARNINGS (structured):" in prompt
+    assert "artifact=Scheme_1 entity=1a valid=false mismatch=false code=invalid_value" in prompt
+    assert prep["document_text"] == raw_doc
+
+    bare_state = {
+        "doc_id": "legacy_doc",
+        "document_text": raw_doc,
+        "system_instruction": "Extract.",
+    }
+    struct_msgs = graph._build_structured_messages(bare_state, "Extract.")
+    struct_text = "\n".join(str(m.content) for m in struct_msgs)
+    assert "oracle_notes" not in struct_text
+    assert (
+        "artifact=Scheme_1 entity=1a valid=false mismatch=false code=invalid_value"
+        in struct_text
+    )

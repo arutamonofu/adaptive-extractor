@@ -870,6 +870,15 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(
     loaded_sum = PipelineSummary.model_validate(artifacts.load_json(artifacts.summary_json_path))
     assert loaded_sum.mismatch_flagged_smiles == 2
 
+    from ae.core.storage.artifact_status import load_artifact_status_registry
+
+    status_registry = load_artifact_status_registry(artifacts.visual_entity_status_path)
+    assert status_registry is not None
+    status_by_entity = {entry.entity_id: entry for entry in status_registry.entries}
+    assert set(status_by_entity) == {"1a", "2"}
+    assert status_by_entity["1a"].mismatch is True
+    assert status_by_entity["1a"].code == "verification_mismatch"
+
     # Re-running against cached visuals must be idempotent (no double counting)
     service.parse_visuals(doc_id, ["Scheme_1", "Scheme_2"])
     loaded_sum2 = PipelineSummary.model_validate(artifacts.load_json(artifacts.summary_json_path))

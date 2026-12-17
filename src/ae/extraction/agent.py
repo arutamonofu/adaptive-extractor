@@ -456,11 +456,45 @@ class UniversalExtractor(BaseAgent, dspy.Module, metaclass=UniversalExtractorMet
 
     def _run_dspy_fallback(self, document_text: str) -> dspy.Prediction:
         """Execute DSPy ChainOfThought fallback, respecting client adapter if configured."""
+        from ae.core.storage.artifact_status import (
+            ARTIFACT_STATUS_FILENAME,
+            filter_artifact_statuses_for_document,
+            format_artifact_status_block,
+            load_artifact_status_registry,
+            merge_artifact_status_entries,
+        )
         from ae.ingestion.parsers.gemini.stages.render_markdown import (
+            extract_artifact_statuses_from_markdown,
             strip_oracle_notes_comments,
         )
 
+        status_entries: list[Any] = []
+        try:
+            status_entries.extend(extract_artifact_statuses_from_markdown(document_text))
+        except Exception:
+            pass
+        doc_match = _DOC_ID_RE.search(document_text or "")
+        if doc_match:
+            doc_id = doc_match.group(1).strip()
+            ingestion_dir = self._ingestion_dir
+            if ingestion_dir is None:
+                raw_client_ing = getattr(self._client, "ingestion_dir", None)
+                if isinstance(raw_client_ing, (str, Path)):
+                    ingestion_dir = Path(raw_client_ing)
+            if ingestion_dir is not None and doc_id:
+                registry = load_artifact_status_registry(
+                    Path(ingestion_dir) / doc_id / ARTIFACT_STATUS_FILENAME
+                )
+                if registry and registry.entries:
+                    status_entries.extend(registry.entries)
+        merged_statuses = filter_artifact_statuses_for_document(
+            merge_artifact_status_entries(status_entries),
+            document_text,
+        )
+        status_block = format_artifact_status_block(merged_statuses)
         llm_document_text = strip_oracle_notes_comments(document_text)
+        if status_block:
+            llm_document_text = f"{llm_document_text}\n\n{status_block}"
         if self._client is not None and hasattr(self._client, "get_dspy_adapter"):
             try:
                 adapter = self._client.get_dspy_adapter()

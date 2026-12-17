@@ -16,6 +16,7 @@ from typing import Any, Literal, Optional, Union
 import pymupdf as fitz
 
 from ae.core.config.settings import IngestionConfig
+from ae.core.storage.artifact_status import load_artifact_status_registry
 from ae.core.utils import get_doc_file_lock
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
@@ -50,10 +51,15 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     parse_single_visual,
 )
 from ae.ingestion.parsers.gemini.stages.render_markdown import (
+    collect_entity_artifact_statuses,
+    collect_visual_artifact_statuses,
     count_mismatch_flagged_from_markdown,
+    extract_artifact_statuses_from_markdown,
+    merge_visual_entity_status_entries,
     render_composite_block,
     render_parse_body,
     replace_manifest_with_enrichment,
+    save_visual_entity_status_registry,
 )
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     compute_crop_rect_and_dpi,
@@ -527,6 +533,13 @@ class VisualParsingService:
         # Snapshot usage counters for this doc_name so we only add deltas to summary.json
         mismatch_by_visual: dict[str, int] = {}
         visual_runtime_state: dict[str, dict[str, Any]] = {}
+        existing_status_registry = load_artifact_status_registry(
+            artifacts.visual_entity_status_path
+        )
+        existing_status_entries = (
+            list(existing_status_registry.entries) if existing_status_registry else []
+        )
+        visual_status_by_id: dict[str, list[Any]] = {}
         prev_usage: dict[str, StageUsage] = {}
         prev_counters: dict[str, int] = {}
         if self._client is not None and hasattr(self._client, "get_all_stage_usage"):
@@ -604,6 +617,15 @@ class VisualParsingService:
                                         cached_enr,
                                     )
                                     pending_enrichments.append((visual_id, cached_enr))
+                                existing_for_visual = [
+                                    e for e in existing_status_entries if e.visual_id == visual_id
+                                ]
+                                cached_statuses = collect_visual_artifact_statuses(
+                                    rec, visual_id=visual_id
+                                )
+                                visual_status_by_id[visual_id] = merge_visual_entity_status_entries(
+                                    [existing_for_visual, cached_statuses]
+                                )
                                 continue
                         except Exception as err:
                             logger.warning(
@@ -1212,6 +1234,23 @@ class VisualParsingService:
                         mismatch_by_visual[visual_id] = _count_mismatch_flagged_in_entities(
                             all_comp_entities, dedup=True
                         )
+                        comp_status_entries = []
+                        for elem_id, elem_res in element_results.items():
+                            if hasattr(elem_res, "entities") and elem_res.entities:
+                                comp_status_entries.extend(
+                                    collect_entity_artifact_statuses(
+                                        list(elem_res.entities),
+                                        visual_id=visual_id,
+                                        element_id=elem_id,
+                                    )
+                                )
+                        if not comp_status_entries:
+                            comp_status_entries = extract_artifact_statuses_from_markdown(
+                                rendered_content, visual_id=visual_id
+                            )
+                        visual_status_by_id[visual_id] = merge_visual_entity_status_entries(
+                            [comp_status_entries]
+                        )
                         parsed_element_ids = [
                             e.element_id for e in decomp.elements if e.element_id in element_results
                         ]
@@ -1225,6 +1264,12 @@ class VisualParsingService:
                             if not unparsed_element_ids
                             else ("partial" if parsed_element_ids else "failed")
                         )
+                        if parse_status == "failed":
+                            existing_for_visual = [
+                                e for e in existing_status_entries if e.visual_id == visual_id
+                            ]
+                            if existing_for_visual:
+                                visual_status_by_id[visual_id] = existing_for_visual
 
                     else:
                         # Single visual
@@ -1284,6 +1329,17 @@ class VisualParsingService:
                         )
 
                         rendered_content = render_parse_body(single_res)
+                        if single_entities:
+                            single_status_entries = collect_entity_artifact_statuses(
+                                list(single_entities), visual_id=visual_id
+                            )
+                        else:
+                            single_status_entries = extract_artifact_statuses_from_markdown(
+                                rendered_content, visual_id=visual_id
+                            )
+                        visual_status_by_id[visual_id] = merge_visual_entity_status_entries(
+                            [single_status_entries]
+                        )
                         single_status = getattr(single_res, "status", "success")
                         parse_status = (
                             "failed"
@@ -1291,6 +1347,12 @@ class VisualParsingService:
                             or rendered_content == "*[Parsing failed]*"
                             else "success"
                         )
+                        if parse_status == "failed":
+                            existing_for_visual = [
+                                e for e in existing_status_entries if e.visual_id == visual_id
+                            ]
+                            if existing_for_visual:
+                                visual_status_by_id[visual_id] = existing_for_visual
 
                     full_enrichment = _format_enrichment(
                         visual_id, caption, rendered_content, visual_type
@@ -1517,11 +1579,36 @@ class VisualParsingService:
                 mismatch_by_visual[v_id] = _count_mismatch_flagged_in_entities(
                     all_comp_ents, dedup=True
                 )
+                cross_status_entries = []
+                for elem_id, elem_res in flagged_state["element_results"].items():
+                    if hasattr(elem_res, "entities") and elem_res.entities:
+                        cross_status_entries.extend(
+                            collect_entity_artifact_statuses(
+                                list(elem_res.entities),
+                                visual_id=v_id,
+                                element_id=elem_id,
+                            )
+                        )
+                if not cross_status_entries:
+                    cross_status_entries = extract_artifact_statuses_from_markdown(
+                        new_rendered, visual_id=v_id
+                    )
+                visual_status_by_id[v_id] = merge_visual_entity_status_entries(
+                    [cross_status_entries]
+                )
             else:
                 single_res = flagged_state["single_res"]
                 new_rendered = render_parse_body(single_res)
                 single_ents = getattr(single_res, "entities", None) or []
                 mismatch_by_visual[v_id] = _count_mismatch_flagged_in_entities(single_ents)
+                cross_status_entries = collect_entity_artifact_statuses(
+                    list(single_ents), visual_id=v_id
+                ) if single_ents else extract_artifact_statuses_from_markdown(
+                    new_rendered, visual_id=v_id
+                )
+                visual_status_by_id[v_id] = merge_visual_entity_status_entries(
+                    [cross_status_entries]
+                )
 
             rec = flagged_state["record"]
             rec.rendered_markdown = new_rendered
@@ -1550,6 +1637,25 @@ class VisualParsingService:
                     for v_id_enr, enr_text in pending_enrichments:
                         disk_md = replace_manifest_with_enrichment(disk_md, v_id_enr, enr_text)
                     artifacts.save_text(artifacts.document_md_path, disk_md)
+
+        # Persist structured visual-entity statuses next to the rendered markdown.
+        try:
+            merged_registry_entries: list[Any] = [
+                e
+                for e in existing_status_entries
+                if getattr(e, "visual_id", None) not in visual_status_by_id
+            ]
+            for v_id_status in visual_status_by_id:
+                merged_registry_entries.extend(visual_status_by_id[v_id_status])
+            save_visual_entity_status_registry(
+                artifacts,
+                merged_registry_entries,
+                doc_id=artifacts.doc_name,
+            )
+        except Exception as status_err:
+            logger.warning(
+                f"Could not update visual_entity_status registry for '{doc_name}': {status_err}"
+            )
 
         if stage3_touched:
             artifacts.write_stage_meta("segment_and_crop_visuals_elements", fp_s3)

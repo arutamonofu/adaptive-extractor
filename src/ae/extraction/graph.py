@@ -73,6 +73,15 @@ from ae.core.schema.tools import (
     RegisteredToolProvider,
     normalize_tool_spec,
 )
+from ae.core.storage.artifact_status import (
+    ARTIFACT_STATUS_FILENAME,
+    ArtifactStatusEntry,
+    filter_artifact_statuses_for_document,
+    format_artifact_status_block,
+    load_artifact_status_registry,
+    merge_artifact_status_entries,
+    normalize_artifact_statuses,
+)
 from ae.core.storage.documents import DocumentRepository
 from ae.core.utils import (
     atomic_write_text as _atomic_write_text,
@@ -88,6 +97,7 @@ from ae.extraction.sanity import (
     validate_structured_output_sanity,
 )
 from ae.ingestion.parsers.gemini.stages.render_markdown import (
+    extract_artifact_statuses_from_markdown,
     extract_unparsed_visual_ids,
     has_unparsed_visuals,
     replace_manifest_with_enrichment,
@@ -814,25 +824,32 @@ def _classify_visual_outcome(
     return "completed", True
 
 
+def _copy_message_with_content(message: Any, content: str) -> Any:
+    """Return a shallow copy of a message with replaced string content."""
+    model_copy = getattr(message, "model_copy", None)
+    if callable(model_copy):
+        try:
+            return model_copy(update={"content": content})
+        except Exception:
+            pass
+    legacy_copy = getattr(message, "copy", None)
+    if callable(legacy_copy):
+        try:
+            return legacy_copy(update={"content": content})
+        except Exception:
+            pass
+    return message
+
+
 def _strip_oracle_notes_from_message(message: Any) -> Any:
     """Return a copy of a message with only string content stripped of oracle_notes comments."""
     content = getattr(message, "content", None)
     if not isinstance(content, str):
         return message
     cleaned = strip_oracle_notes_comments(content)
-    model_copy = getattr(message, "model_copy", None)
-    if callable(model_copy):
-        try:
-            return model_copy(update={"content": cleaned})
-        except Exception:
-            pass
-    legacy_copy = getattr(message, "copy", None)
-    if callable(legacy_copy):
-        try:
-            return legacy_copy(update={"content": cleaned})
-        except Exception:
-            pass
-    return message
+    if cleaned == content:
+        return message
+    return _copy_message_with_content(message, cleaned)
 
 
 def _strip_oracle_notes_from_messages(messages: Sequence[Any]) -> list[Any]:
@@ -874,6 +891,7 @@ class ExtractionState(TypedDict):
     document_text: str
     system_instruction: str
     messages: Annotated[list[BaseMessage], operator.add]
+    artifact_statuses: NotRequired[list[dict[str, Any]]]
     tool_iterations: int
     attempted_visuals: list[str]
     completed_visuals: NotRequired[list[str]]
@@ -1548,6 +1566,110 @@ class ExtractionGraph:
             parts.append(domain_tools_policy)
         return "\n\n".join(parts).strip()
 
+    def _collect_artifact_status_entries(
+        self,
+        doc_id: str,
+        raw_text: str,
+        doc_file: Optional[Path] = None,
+    ) -> list[ArtifactStatusEntry]:
+        """Collect structured artifact warnings before comments are stripped from prompts."""
+        entries: list[Any] = []
+        try:
+            entries.extend(extract_artifact_statuses_from_markdown(raw_text))
+        except Exception as exc:
+            logger.debug(f"Could not extract legacy artifact statuses from markdown: {exc}")
+
+        candidate_paths: list[Path] = []
+        if doc_file is not None:
+            candidate_paths.append(Path(doc_file).parent / ARTIFACT_STATUS_FILENAME)
+        if doc_id and self.ingestion_dir:
+            candidate_paths.append(Path(self.ingestion_dir) / doc_id / ARTIFACT_STATUS_FILENAME)
+        seen_paths: set[Path] = set()
+        for path in candidate_paths:
+            try:
+                resolved = path.resolve()
+            except Exception:
+                resolved = path
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            registry = load_artifact_status_registry(path)
+            if registry and registry.entries:
+                entries.extend(registry.entries)
+                break
+
+        merged = merge_artifact_status_entries(entries)
+        return filter_artifact_statuses_for_document(merged, raw_text)
+
+    def _artifact_statuses_from_state(
+        self,
+        state: ExtractionState,
+        *,
+        include_messages: bool = False,
+    ) -> list[ArtifactStatusEntry]:
+        """Resolve compact artifact warnings from state, comments, and optional sidecar."""
+        raw_state_entries = state.get("artifact_statuses") or []
+        entries: list[Any] = list(raw_state_entries)
+        doc_text = state.get("document_text", "") or ""
+        try:
+            entries.extend(extract_artifact_statuses_from_markdown(doc_text))
+        except Exception:
+            pass
+        if include_messages:
+            for msg in state.get("messages", []) or []:
+                content = getattr(msg, "content", "")
+                if isinstance(content, str) and "oracle_notes" in content:
+                    try:
+                        entries.extend(extract_artifact_statuses_from_markdown(content))
+                    except Exception:
+                        pass
+        if not raw_state_entries:
+            doc_id = state.get("doc_id") or ""
+            if doc_id and self.ingestion_dir:
+                path = Path(self.ingestion_dir) / doc_id / ARTIFACT_STATUS_FILENAME
+                registry = load_artifact_status_registry(path)
+                if registry and registry.entries:
+                    entries.extend(registry.entries)
+        return normalize_artifact_statuses(entries)
+
+    @staticmethod
+    def _serialize_artifact_statuses(
+        entries: Sequence[ArtifactStatusEntry],
+    ) -> list[dict[str, Any]]:
+        return [
+            entry.model_dump(mode="json")
+            for entry in normalize_artifact_statuses(entries)
+        ]
+
+    @staticmethod
+    def _select_repair_artifact_statuses(
+        entries: Sequence[ArtifactStatusEntry],
+        batch_records: Sequence[Any],
+        repair_instruction: str,
+    ) -> list[ArtifactStatusEntry]:
+        if not entries:
+            return []
+        parts = [str(repair_instruction or "")]
+        for rec in batch_records or []:
+            dumped: Any
+            if isinstance(rec, BaseModel):
+                dumped = rec.model_dump(mode="json")
+            elif isinstance(rec, dict):
+                dumped = rec
+            else:
+                dumped = str(rec)
+            try:
+                parts.append(json.dumps(dumped, ensure_ascii=False))
+            except Exception:
+                parts.append(str(dumped))
+        haystack = " ".join(parts).casefold()
+        matched = [
+            entry
+            for entry in entries
+            if entry.entity_id and entry.entity_id.casefold() in haystack
+        ]
+        return matched or list(entries)
+
     def _prepare_input(self, state: ExtractionState) -> dict[str, Any]:
         """Extract doc_id, re-read fresh document from disk, and init message sequence."""
         raw_text = state.get("document_text", "")
@@ -1602,12 +1724,19 @@ class ExtractionGraph:
         sys_inst = state.get("system_instruction", "")
         sys_prompt = self._build_system_prompt(sys_inst)
 
+        artifact_status_entries = self._collect_artifact_status_entries(
+            doc_id, raw_text, doc_file
+        )
+        status_block = format_artifact_status_block(artifact_status_entries)
         prompt_text = strip_oracle_notes_comments(raw_text)
         human_prompt = f"Document `{doc_id}`:\n\n{prompt_text}"
+        if status_block:
+            human_prompt = f"{human_prompt}\n\n{status_block}"
 
         return {
             "doc_id": doc_id,
             "document_text": raw_text,
+            "artifact_statuses": self._serialize_artifact_statuses(artifact_status_entries),
             "tool_iterations": 0,
             "attempted_visuals": list(state.get("attempted_visuals", [])),
             "completed_visuals": list(state.get("completed_visuals", [])),
@@ -1912,6 +2041,20 @@ class ExtractionGraph:
                 agent_messages = [SystemMessage(content=routing_demos_block), *agent_messages]
 
         llm_messages = _strip_oracle_notes_from_messages(agent_messages)
+        agent_status_entries = self._artifact_statuses_from_state(state)
+        agent_status_block = format_artifact_status_block(agent_status_entries)
+        if agent_status_block:
+            joined_agent_text = "\n".join(
+                str(getattr(msg, "content", "") or "") for msg in llm_messages
+            )
+            if agent_status_block not in joined_agent_text and llm_messages:
+                last_idx = len(llm_messages) - 1
+                last_content = getattr(llm_messages[last_idx], "content", "")
+                if isinstance(last_content, str):
+                    llm_messages[last_idx] = _copy_message_with_content(
+                        llm_messages[last_idx],
+                        f"{last_content}\n\n{agent_status_block}",
+                    )
 
         def _call_agent() -> Any:
             target = self._apply_retry_temperature(
@@ -2358,6 +2501,10 @@ class ExtractionGraph:
         with self._state_cache_lock:
             self._last_document_texts[doc_id] = updated_doc_text
 
+        tool_artifact_statuses = self._collect_artifact_status_entries(
+            doc_id, updated_doc_text, doc_file
+        )
+
         eligible_remaining = self._eligible_unparsed_visuals(
             updated_doc_text,
             set(attempted),
@@ -2497,6 +2644,7 @@ class ExtractionGraph:
         out_state: dict[str, Any] = {
             "messages": tool_messages,
             "document_text": updated_doc_text,
+            "artifact_statuses": self._serialize_artifact_statuses(tool_artifact_statuses),
             "tool_iterations": new_iterations,
             "attempted_visuals": attempted,
             "completed_visuals": completed,
@@ -2698,6 +2846,13 @@ class ExtractionGraph:
         source_tracking_report: Optional[dict[str, Any]] = None,
     ) -> list[BaseMessage]:
         """Build compact repair messages localized around the defective records' anchors."""
+        all_status_entries = self._artifact_statuses_from_state(state)
+        repair_status_entries = self._select_repair_artifact_statuses(
+            all_status_entries,
+            batch_records,
+            repair_instruction,
+        )
+        repair_status_block = format_artifact_status_block(repair_status_entries)
         full_doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
         primary_anchors, secondary_anchors = self._collect_repair_anchors(
             state,
@@ -2802,6 +2957,7 @@ class ExtractionGraph:
             self._format_tool_results_section(state)
         )
         tool_results_part = f"\n\n{tool_results_section}" if tool_results_section else ""
+        status_part = f"\n\n{repair_status_block}" if repair_status_block else ""
         extraction_demos_block = self._format_extraction_demos()
         doc_id = state.get("doc_id") or "unknown_document"
 
@@ -2810,7 +2966,9 @@ class ExtractionGraph:
             messages.append(SystemMessage(content=full_sys_inst))
         messages.append(
             HumanMessage(
-                content=f"Document `{doc_id}`:\n\n{localized_text}{tool_results_part}"
+                content=(
+                    f"Document `{doc_id}`:\n\n{localized_text}{status_part}{tool_results_part}"
+                )
             )
         )
         if extraction_demos_block:
@@ -2826,6 +2984,8 @@ class ExtractionGraph:
         include_tool_policies: bool = True,
     ) -> list[BaseMessage]:
         """Build a prefix-cache-aligned prompt from enriched document_text and tool results."""
+        status_entries = self._artifact_statuses_from_state(state)
+        status_block = format_artifact_status_block(status_entries)
         doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
         sys_inst = state.get("system_instruction", "")
         full_sys_inst = self._build_system_prompt(
@@ -2837,6 +2997,7 @@ class ExtractionGraph:
             self._format_tool_results_section(state)
         )
         tool_results_part = f"\n\n{tool_results_section}" if tool_results_section else ""
+        status_part = f"\n\n{status_block}" if status_block else ""
         extraction_demos_block = self._format_extraction_demos()
 
         if doc_text and doc_text.strip():
@@ -2846,7 +3007,9 @@ class ExtractionGraph:
             doc_id = state.get("doc_id") or "unknown_document"
             messages.append(
                 HumanMessage(
-                    content=f"Document `{doc_id}`:\n\n{doc_text}{tool_results_part}"
+                    content=(
+                        f"Document `{doc_id}`:\n\n{doc_text}{status_part}{tool_results_part}"
+                    )
                 )
             )
             if extraction_demos_block:
@@ -2866,6 +3029,15 @@ class ExtractionGraph:
             and not getattr(structured_messages[-1], "tool_calls", None)
         ):
             structured_messages.pop()
+        fallback_status_block = format_artifact_status_block(
+            self._artifact_statuses_from_state(state, include_messages=True)
+        )
+        if fallback_status_block:
+            joined_existing = "\n".join(
+                str(getattr(msg, "content", "") or "") for msg in structured_messages
+            )
+            if fallback_status_block not in joined_existing:
+                structured_messages.append(HumanMessage(content=fallback_status_block))
         if tool_results_section:
             structured_messages.append(HumanMessage(content=tool_results_section))
         if extraction_demos_block:
