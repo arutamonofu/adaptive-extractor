@@ -36,7 +36,7 @@ fields:
       - "Gd"
       - "Tc"
       - "Lu"
-    description: "Extract only compounds of the target metals (Ga, Gd, Tc, Lu), ignoring complexes that belong exclusively to other metals. For figures and schemes with a generic metal label (e.g., M = ...), extract each variant whose metal is in the allowed list (Ga, Gd, Tc, Lu), regardless of which example element or [*:1] appears at M in the Chemical Entities Registry. For SMILES_type = \"ligand\" (free chelate ligands depicted without a metal atom), always specify the target metal with which that ligand forms a complex, taken from the article title, section, figure caption, or stability-constant table; return null only if the article does not specify any target metal for that compound."
+    description: "Extract only target-metal complexes (Ga, Gd, Tc, Lu); ignore other metals. For generic labels (e.g., M = ...), extract each variant whose metal is allowed, regardless of the example element or [*:1] at M in the Chemical Entities Registry. For SMILES_type = \"ligand\" (free chelators drawn without metal), assign the target metal specified by the article (title, section, caption, or stability-constant table); return null only if none is specified."
   target:
     type: str
     required: false
