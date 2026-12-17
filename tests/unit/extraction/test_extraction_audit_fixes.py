@@ -1196,3 +1196,122 @@ def test_apply_retry_temperature_preserves_higher_base_temperature(tmp_path):
     res = graph_t0._apply_retry_temperature(runnable_0, is_retry=True)
     runnable_0.bind.assert_called_once_with(temperature=0.7)
     assert res is runnable_0.bind.return_value
+
+
+def test_localized_repair_sends_compact_visual_slice_and_falls_back_without_anchors(tmp_path):
+    cfg = SchemaConfig(
+        name="localized_repair_test",
+        fields={
+            "compound_id": FieldSpec(type=str, required=True),
+            "smiles": FieldSpec(type=str, required=True, validators=["smiles"]),
+        },
+        compare_fields=["compound_id"],
+    )
+    rec_model, out_model = create_all_models(cfg)
+    initial_out = out_model(
+        records=[
+            rec_model(compound_id="1a", smiles="C"),
+            rec_model(compound_id="1b", smiles="CC"),
+            rec_model(compound_id="1c", smiles="c1ccc([*:1])cc1"),
+            rec_model(compound_id="1d", smiles="CCCC"),
+        ]
+    )
+
+    main_llm = MagicMock()
+    main_structured = MagicMock()
+    main_structured.invoke.return_value = initial_out
+    main_llm.with_structured_output.return_value = main_structured
+
+    repair_llm = MagicMock()
+    repair_messages_seen: list[list] = []
+
+    def _repair_structured(schema):
+        repair_mock = MagicMock()
+        item_cls = schema.model_fields["repairs"].annotation.__args__[0]
+
+        def _invoke(msgs):
+            repair_messages_seen.append(msgs)
+            return schema(
+                repairs=[
+                    item_cls(index=2, record=rec_model(compound_id="1c", smiles="c1ccccc1"))
+                ]
+            )
+
+        repair_mock.invoke.side_effect = _invoke
+        return repair_mock
+
+    repair_llm.with_structured_output.side_effect = _repair_structured
+
+    graph = ExtractionGraph(
+        llm=main_llm,
+        repair_llm=repair_llm,
+        output_model=out_model,
+        ingestion_dir=tmp_path,
+        max_retries=1,
+        retry_delay=0.0,
+    )
+
+    filler = "\n\n".join(
+        f"Filler paragraph {i} with unrelated discussion and no target identifiers."
+        for i in range(20)
+    )
+    target_visual = (
+        '<visual id="Figure_3" type="table">\n'
+        "Figure 3\n"
+        "| compound_id | value |\n"
+        "|---|---|\n"
+        "| 1c | 42 |\n"
+        "</visual>"
+    )
+    unrelated_visual = (
+        '<visual id="Figure_1" type="chart">\nFigure 1\n> Unrelated chart\n</visual>'
+    )
+    full_doc = (
+        "<!-- document_id: doc_localized_repair -->\n\n"
+        "Intro paragraph.\n\n"
+        f"{unrelated_visual}\n\n"
+        f"{filler}\n\n"
+        f"{target_visual}\n\n"
+        f"{filler}\n\n"
+        "UNIQUE_FAR_SENTENCE_AT_THE_END."
+    )
+    res = graph.run(document_text=full_doc, doc_id="doc_localized_repair")
+    assert [r.smiles for r in res["extracted_data"].records] == [
+        "C",
+        "CC",
+        "c1ccccc1",
+        "CCCC",
+    ]
+    assert len(repair_messages_seen) == 1
+    repair_doc_msg = next(
+        m.content
+        for m in repair_messages_seen[0]
+        if getattr(m, "content", "").startswith("Document `doc_localized_repair`")
+    )
+    assert '<visual id="Figure_3"' in repair_doc_msg
+    assert "| 1c | 42 |" in repair_doc_msg
+    assert '<visual id="Figure_1"' not in repair_doc_msg
+    assert "UNIQUE_FAR_SENTENCE_AT_THE_END." not in repair_doc_msg
+    assert len(repair_doc_msg) < len(full_doc)
+
+    # No anchors matched in this document -> transparent fallback to the full document.
+    fallback_doc = (
+        "<!-- document_id: doc_repair_no_anchor -->\n\n"
+        "Completely unrelated prose without any record identifiers.\n\n"
+        "SECOND_FALLBACK_PARAGRAPH_SENTINEL."
+    )
+    res_fallback = graph.run(document_text=fallback_doc, doc_id="doc_repair_no_anchor")
+    assert [r.smiles for r in res_fallback["extracted_data"].records] == [
+        "C",
+        "CC",
+        "c1ccccc1",
+        "CCCC",
+    ]
+    assert len(repair_messages_seen) == 2
+    fallback_doc_msg = next(
+        m.content
+        for m in repair_messages_seen[1]
+        if getattr(m, "content", "").startswith("Document `doc_repair_no_anchor`")
+    )
+    assert "Completely unrelated prose" in fallback_doc_msg
+    assert "SECOND_FALLBACK_PARAGRAPH_SENTINEL." in fallback_doc_msg

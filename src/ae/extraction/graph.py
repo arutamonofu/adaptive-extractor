@@ -2504,15 +2504,221 @@ class ExtractionGraph:
             return "agent"
         return "structured_output"
 
+    @staticmethod
+    def _anchor_match_pattern(anchor: str) -> Optional[re.Pattern[str]]:
+        """Compile a separator-tolerant regex for an anchor (e.g. `Figure 3` ~ `Figure_3`)."""
+        tokens = [t for t in re.split(r"[\s_]+", anchor.strip()) if t]
+        if not tokens:
+            return None
+        body = r"[\s_]+".join(re.escape(t) for t in tokens)
+        prefix = r"(?<![A-Za-z0-9])" if tokens[0][0].isalnum() else ""
+        suffix = r"(?![A-Za-z0-9])" if tokens[-1][-1].isalnum() else ""
+        try:
+            return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE)
+        except re.error:
+            return None
+
+    @staticmethod
+    def _document_paragraph_spans(doc_text: str) -> list[tuple[int, int]]:
+        """Return trimmed (start, end) offsets of blank-line-separated paragraphs."""
+        spans: list[tuple[int, int]] = []
+        pos = 0
+        text_len = len(doc_text)
+        for match in re.finditer(r"\n[ \t]*\n+", doc_text):
+            sep_start, sep_end = match.span()
+            if sep_start > pos:
+                chunk = doc_text[pos:sep_start]
+                stripped = chunk.strip()
+                if stripped:
+                    left = pos + (len(chunk) - len(chunk.lstrip()))
+                    right = sep_start - (len(chunk) - len(chunk.rstrip()))
+                    spans.append((left, right))
+            pos = sep_end
+        if pos < text_len:
+            chunk = doc_text[pos:text_len]
+            if chunk.strip():
+                left = pos + (len(chunk) - len(chunk.lstrip()))
+                right = text_len - (len(chunk) - len(chunk.rstrip()))
+                spans.append((left, right))
+        return spans
+
+    def _collect_repair_anchors(
+        self,
+        state: ExtractionState,
+        batch_records: Sequence[Any],
+        *,
+        record_indices: Optional[Sequence[int]] = None,
+    ) -> list[str]:
+        """Collect source/identifier anchors for records in a repair batch."""
+        anchors: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: Any) -> None:
+            if not isinstance(raw, str):
+                return
+            cleaned = re.sub(r"\s+", " ", raw.strip())
+            if not cleaned or len(cleaned) > 200:
+                return
+            key = cleaned.lower()
+            if key in seen:
+                return
+            seen.add(key)
+            anchors.append(cleaned)
+
+        tracking_details: list[dict[str, Any]] = []
+        report = state.get("source_tracking")
+        if not isinstance(report, dict):
+            doc_id = str(state.get("doc_id") or "")
+            if doc_id:
+                with self._state_cache_lock:
+                    report = self._last_source_tracking.get(doc_id)
+        if isinstance(report, dict):
+            tracking_details = [
+                dict(entry)
+                for entry in (report.get("details") or [])
+                if isinstance(entry, dict)
+            ]
+        if tracking_details:
+            by_index: dict[int, dict[str, Any]] = {}
+            for position, entry in enumerate(tracking_details):
+                raw_idx = entry.get("index", position)
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                    by_index[raw_idx] = entry
+            if record_indices:
+                for idx in record_indices:
+                    entry = by_index.get(idx)
+                    if entry:
+                        _add(entry.get("evidence"))
+            else:
+                for entry in tracking_details:
+                    _add(entry.get("evidence"))
+
+        for rec in batch_records:
+            if isinstance(rec, BaseModel):
+                data: dict[str, Any] = rec.model_dump(mode="python")
+            elif isinstance(rec, dict):
+                data = rec
+            elif isinstance(rec, str):
+                _add(rec)
+                continue
+            else:
+                continue
+            _add(data.get("source_evidence"))
+            for key, value in data.items():
+                if key == "source_evidence":
+                    continue
+                if isinstance(value, str):
+                    _add(value)
+        return anchors
+
+    def _build_localized_repair_messages(
+        self,
+        state: ExtractionState,
+        batch_records: Sequence[Any],
+        repair_instruction: str,
+        *,
+        record_indices: Optional[Sequence[int]] = None,
+    ) -> list[BaseMessage]:
+        """Build compact repair messages localized around the defective records' anchors."""
+        full_doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
+        anchors = self._collect_repair_anchors(
+            state,
+            batch_records,
+            record_indices=record_indices,
+        )
+        patterns = [
+            pattern
+            for anchor in anchors
+            if (pattern := self._anchor_match_pattern(anchor)) is not None
+        ]
+        localized_text = ""
+        if full_doc_text and patterns:
+            paragraph_spans = self._document_paragraph_spans(full_doc_text)
+            selected_paragraphs: set[int] = set()
+
+            for match in _VISUAL_BLOCK_EXTRACT_RE.finditer(full_doc_text):
+                visual_id_text = match.group("id") or ""
+                block_text = match.group(0)
+                if not any(
+                    pattern.search(visual_id_text) or pattern.search(block_text)
+                    for pattern in patterns
+                ):
+                    continue
+                start, end = match.span()
+                overlapping = [
+                    idx
+                    for idx, (para_start, para_end) in enumerate(paragraph_spans)
+                    if para_start < end and para_end > start
+                ]
+                if overlapping:
+                    lo = max(0, min(overlapping) - 2)
+                    hi = min(len(paragraph_spans) - 1, max(overlapping) + 2)
+                    selected_paragraphs.update(range(lo, hi + 1))
+
+            for pattern in patterns:
+                for match in pattern.finditer(full_doc_text):
+                    pos = match.start()
+                    for idx, (para_start, para_end) in enumerate(paragraph_spans):
+                        if para_start <= pos < para_end:
+                            lo = max(0, idx - 2)
+                            hi = min(len(paragraph_spans) - 1, idx + 2)
+                            selected_paragraphs.update(range(lo, hi + 1))
+                            break
+
+            if selected_paragraphs:
+                localized_text = "\n\n".join(
+                    full_doc_text[paragraph_spans[idx][0] : paragraph_spans[idx][1]]
+                    for idx in sorted(selected_paragraphs)
+                )
+
+        # Fall back to full structured messages when localization fails or is not compact.
+        if (
+            not localized_text
+            or not full_doc_text
+            or len(localized_text) > 0.7 * len(full_doc_text)
+        ):
+            return self._build_structured_messages(
+                state,
+                repair_instruction,
+                include_tool_policies=False,
+            )
+
+        sys_inst = state.get("system_instruction", "")
+        full_sys_inst = self._build_system_prompt(sys_inst, include_tool_policies=False)
+        tool_results_section = strip_oracle_notes_comments(
+            self._format_tool_results_section(state)
+        )
+        tool_results_part = f"\n\n{tool_results_section}" if tool_results_section else ""
+        extraction_demos_block = self._format_extraction_demos()
+        doc_id = state.get("doc_id") or "unknown_document"
+
+        messages: list[BaseMessage] = []
+        if full_sys_inst:
+            messages.append(SystemMessage(content=full_sys_inst))
+        messages.append(
+            HumanMessage(
+                content=f"Document `{doc_id}`:\n\n{localized_text}{tool_results_part}"
+            )
+        )
+        if extraction_demos_block:
+            messages.append(HumanMessage(content=extraction_demos_block))
+        messages.append(HumanMessage(content=repair_instruction))
+        return messages
+
     def _build_structured_messages(
         self,
         state: ExtractionState,
         user_instruction: str,
+        *,
+        include_tool_policies: bool = True,
     ) -> list[BaseMessage]:
         """Build a prefix-cache-aligned prompt from enriched document_text and tool results."""
         doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
         sys_inst = state.get("system_instruction", "")
-        full_sys_inst = self._build_system_prompt(sys_inst, include_tool_policies=True)
+        full_sys_inst = self._build_system_prompt(
+            sys_inst,
+            include_tool_policies=include_tool_policies,
+        )
 
         tool_results_section = strip_oracle_notes_comments(
             self._format_tool_results_section(state)
@@ -2733,7 +2939,12 @@ class ExtractionGraph:
                 "record(s) at their exact 0-based index using the document and tool results. "
                 "Return `{index, patches}` entries in `repairs`."
             )
-            repair_messages = self._build_structured_messages(state, repair_instruction)
+            repair_messages = self._build_localized_repair_messages(
+                state,
+                [records[idx] for idx in batch_indices],
+                repair_instruction,
+                record_indices=batch_indices,
+            )
             is_repair_retry = is_retry
 
             def _call_repair() -> Any:
