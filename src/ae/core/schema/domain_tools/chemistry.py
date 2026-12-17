@@ -1197,31 +1197,146 @@ def _repair_bare_metal_symbols(smiles: str) -> str:
     return "".join(out)
 
 
-def _parse_demetallation_mol(
+def _is_pseudo_metal_dummy_atom(atom: Any, dative_types: set[Any]) -> bool:
+    """Return True for a generic dummy atom behaving as a coordination metal center."""
+    if atom.GetAtomicNum() != 0:
+        return False
+    if atom.GetFormalCharge() > 0 or atom.GetDegree() >= 3:
+        return True
+    atom_idx = atom.GetIdx()
+    return any(
+        bond.GetBondType() in dative_types and bond.GetEndAtomIdx() == atom_idx
+        for bond in atom.GetBonds()
+    )
+
+
+def _has_demetallation_coordination_context(
+    raw: Any,
+    dv_chem: Any,
+    Chem: Any,
+    *,
+    include_salt_metals: bool = False,
+) -> bool:
+    """Return True when an unsanitized mol has metal/dative/coordination context."""
+    if dv_chem._has_dative_bond(raw):
+        return True
+    if include_salt_metals:
+        if dv_chem._has_metal_atom(raw):
+            return True
+    elif dv_chem._has_coordination_metal_atom(raw):
+        return True
+    dative_types = dv_chem._dative_bond_types(Chem)
+    return any(
+        _is_pseudo_metal_dummy_atom(atom, dative_types)
+        for atom in raw.GetAtoms()
+    )
+
+
+def _is_bare_cp_ring_fragment(fragment: str, Chem: Any) -> bool:
+    """Return True for an isolated bare 5-carbon aromatic ring needing Cp-anion form."""
+    raw = Chem.MolFromSmiles(fragment, sanitize=False)
+    if raw is None or raw.GetNumAtoms() != 5 or raw.GetNumBonds() != 5:
+        return False
+    for atom in raw.GetAtoms():
+        if (
+            atom.GetAtomicNum() != 6
+            or not atom.GetIsAromatic()
+            or atom.GetFormalCharge() != 0
+            or atom.GetDegree() != 2
+        ):
+            return False
+    if not all(
+        bond.GetBondType() == Chem.BondType.AROMATIC
+        for bond in raw.GetBonds()
+    ):
+        return False
+    try:
+        Chem.SanitizeMol(Chem.Mol(raw))
+    except Exception as exc:
+        text = str(exc).lower()
+        return "kekul" in text or type(exc).__name__.lower().startswith("kekul")
+    return False
+
+
+def _normalize_demetallation_cp_fragment(
+    smiles: str,
+    dv_chem: Any,
+    Chem: Any,
+) -> Tuple[str, bool]:
+    """Normalize disconnected bare ``c1cccc1`` in a metal complex to ``c1cc[cH-]c1``."""
+    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    if raw is None:
+        return smiles, False
+    if not _has_demetallation_coordination_context(
+        raw, dv_chem, Chem, include_salt_metals=False
+    ):
+        return smiles, False
+    parts = smiles.split(".")
+    normalized_parts: List[str] = []
+    changed = False
+    for part in parts:
+        if _is_bare_cp_ring_fragment(part, Chem):
+            normalized_parts.append("c1cc[cH-]c1")
+            changed = True
+        else:
+            normalized_parts.append(part)
+    if not changed:
+        return smiles, False
+    return ".".join(normalized_parts), True
+
+
+def _parse_demetallation_mol_detailed(
     clean_smiles: str,
     *,
     repair_bare_metals: bool,
-) -> Tuple[Optional[Any], str, Optional[str], Optional[str]]:
-    """Parse a SMILES for demetallation, optionally repairing bare metal symbols.
-
-    Returns ``(mol, effective_input, parse_error, repair_warning)``.
-    """
+) -> Tuple[Optional[Any], str, Optional[str], List[str]]:
+    """Parse a SMILES for demetallation, returning all preprocessing warnings."""
     from ae.core.schema.domain_validators import chemistry as dv_chem
 
+    warnings: List[str] = []
+
+    def _add_warning(code: str) -> None:
+        if code not in warnings:
+            warnings.append(code)
+
+    try:
+        from rdkit import Chem
+    except ImportError:
+        Chem = None
+
+    effective = clean_smiles
+    if Chem is not None:
+        effective, cp_changed = _normalize_demetallation_cp_fragment(
+            effective, dv_chem, Chem
+        )
+        if cp_changed:
+            _add_warning("aromatic_anion_charge_delocalization")
+
     mol, err = dv_chem._parse_smiles_mol(
-        clean_smiles,
+        effective,
         allow_dummy_atoms=True,
         allow_fragments=True,
         allow_coordination_complexes=True,
     )
     if mol is not None:
-        return mol, clean_smiles, None, None
+        return mol, effective, None, warnings
     if not repair_bare_metals:
-        return None, clean_smiles, err, None
+        return None, effective, err, warnings
 
-    repaired = _repair_bare_metal_symbols(clean_smiles)
-    repair_warning = "bare_metal_repair_used" if repaired != clean_smiles else None
-    if repaired != clean_smiles:
+    repaired = _repair_bare_metal_symbols(effective)
+    if repaired != effective:
+        _add_warning("bare_metal_repair_used")
+    else:
+        repaired = effective
+
+    if Chem is not None:
+        repaired, cp_changed_after_repair = _normalize_demetallation_cp_fragment(
+            repaired, dv_chem, Chem
+        )
+        if cp_changed_after_repair:
+            _add_warning("aromatic_anion_charge_delocalization")
+
+    if repaired != effective:
         mol, err2 = dv_chem._parse_smiles_mol(
             repaired,
             allow_dummy_atoms=True,
@@ -1229,22 +1344,22 @@ def _parse_demetallation_mol(
             allow_coordination_complexes=True,
         )
         if mol is not None:
-            return mol, repaired, None, repair_warning
+            return mol, repaired, None, warnings
         err = err2 or err
     else:
-        repaired = clean_smiles
+        repaired = effective
 
-    try:
-        from rdkit import Chem
-    except ImportError:
-        return None, repaired, err, repair_warning
+    if Chem is None:
+        return None, repaired, err, warnings
 
     raw = Chem.MolFromSmiles(repaired, sanitize=False)
     if raw is None:
-        return None, repaired, err, repair_warning
+        return None, repaired, err, warnings
 
-    if not (dv_chem._has_metal_atom(raw) or dv_chem._has_dative_bond(raw)):
-        return None, repaired, err, repair_warning
+    if not _has_demetallation_coordination_context(
+        raw, dv_chem, Chem, include_salt_metals=True
+    ):
+        return None, repaired, err, warnings
 
     flags = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
     sanitized = False
@@ -1270,7 +1385,23 @@ def _parse_demetallation_mol(
             raw.UpdatePropertyCache(strict=False)
         except Exception:
             pass
-    return raw, repaired, None, repair_warning
+    return raw, repaired, None, warnings
+
+
+def _parse_demetallation_mol(
+    clean_smiles: str,
+    *,
+    repair_bare_metals: bool,
+) -> Tuple[Optional[Any], str, Optional[str], Optional[str]]:
+    """Parse a SMILES for demetallation, optionally repairing bare metal symbols.
+
+    Returns ``(mol, effective_input, parse_error, repair_warning)``.
+    """
+    mol, effective, err, warnings = _parse_demetallation_mol_detailed(
+        clean_smiles,
+        repair_bare_metals=repair_bare_metals,
+    )
+    return mol, effective, err, (warnings[0] if warnings else None)
 
 
 def _demetallate_result(
@@ -1374,9 +1505,11 @@ def _demetallate_coordination_uncached(
         if code not in warnings:
             warnings.append(code)
 
-    mol, _effective_input, parse_err, repair_warn = _parse_demetallation_mol(
-        clean_smiles,
-        repair_bare_metals=repair_bare_metals,
+    mol, _effective_input, parse_err, parse_warnings = (
+        _parse_demetallation_mol_detailed(
+            clean_smiles,
+            repair_bare_metals=repair_bare_metals,
+        )
     )
     if mol is None:
         return _demetallate_result(
@@ -1384,8 +1517,8 @@ def _demetallate_coordination_uncached(
             warnings=warnings,
             error=parse_err or f"invalid SMILES syntax or valence: {clean_smiles!r}",
         )
-    if repair_warn:
-        _warn(repair_warn)
+    for parse_warning in parse_warnings:
+        _warn(parse_warning)
 
     try:
         Chem, _ = dv_chem._import_rdkit()
@@ -1750,6 +1883,41 @@ def _demetallate_coordination_uncached(
             )
         ):
             atom.SetFormalCharge(0)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            continue
+
+        # Neutral dative-only nitrogen with four non-metal bond orders (e.g.
+        # an iminium/ammonium donor written C=[N]->M with two additional
+        # single bonds): restoring the dative bond leaves a quaternary N that
+        # requires formal charge +1 for a valid valence.
+        if (
+            symbol == "N"
+            and formal_charge == 0
+            and total_hs == 0
+            and bool(info.get("dative"))
+            and float(info.get("covalent_order", 0.0)) == 0.0
+            and abs(rem_bo - 4.0) < 1e-6
+        ):
+            atom.SetFormalCharge(1)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            _warn("donor_charge_normalization")
+            continue
+
+        # Pre-charged anionic carbon donor written with an ordinary covalent
+        # M-C single bond (e.g. charge-separated carbonyl [C-]#[O+]-M): after
+        # removing the metal bond, keep the original -1 charge rather than
+        # subtracting the coordination bond a second time.
+        if (
+            symbol == "C"
+            and not is_aromatic
+            and formal_charge == -1
+            and total_hs == 0
+            and abs(rem_bo - 3.0) < 1e-6
+            and abs(float(info.get("covalent_order", 0.0)) - 1.0) < 1e-6
+        ):
+            atom.SetFormalCharge(-1)
             atom.SetNoImplicit(True)
             atom.SetNumExplicitHs(0)
             continue

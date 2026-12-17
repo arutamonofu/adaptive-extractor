@@ -823,6 +823,44 @@ class TestDemetallationCoordinationTool:
         assert nhc["status"] == "unsupported_graph"
         assert "carbene_or_aromatic_metal_bond" in nhc["warnings"]
 
+    def test_dative_quaternary_nitrogen_charge_normalization(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        complex_3c = (
+            "COCCC[P](CCCOC)(CCCOC)->[Tc+3]123(<-[O-]C4=C(C=[N]->1(C)CC"
+            "[N]->2(C)=CC1=C([O-]->3)C(C)(C)OC1(C)C)C(C)(C)OC4(C)C)"
+            "<-[P](CCCOC)(CCCOC)CCCOC"
+        )
+        result = demetallate_coordination_smiles(complex_3c)
+        assert result["status"] == "ok"
+        assert result["smiles"] is not None
+        assert (
+            "C[N+](=CC1=C([O-])C(C)(C)OC1(C)C)CC[N+](C)=CC1=C([O-])C(C)(C)OC1(C)C"
+            in result["smiles"]
+        )
+        assert "donor_charge_normalization" in result["warnings"]
+
+    def test_disconnected_cyclopentadienyl_fragment_normalization(self):
+        pytest.importorskip("rdkit")
+        from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+        cases = [
+            "[O+]#[C-][*:1]([C-]#[O+])([C-]#[O+]).c1cccc1",
+            "[O+]#[C-][Tc]([C-]#[O+])([C-]#[O+]).c1cccc1",
+            "[O+]#[C-]->[Re+](<-[C-]#[O+])(<-[C-]#[O+]).c1cccc1",
+        ]
+        for smiles in cases:
+            result = demetallate_coordination_smiles(smiles)
+            assert result["status"] == "ok", result
+            assert result["smiles"] is not None
+            assert "c1cc[cH-]c1" in result["smiles"]
+            assert "aromatic_anion_charge_delocalization" in result["warnings"]
+
+        # Without a coordination/metal context, c1cccc1 remains an invalid SMILES.
+        invalid = demetallate_coordination_smiles("c1cccc1")
+        assert invalid["status"] == "invalid_smiles"
+
     def test_salt_counterions_preserved_and_explicit_target_metal_respected(self):
         pytest.importorskip("rdkit")
         from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
