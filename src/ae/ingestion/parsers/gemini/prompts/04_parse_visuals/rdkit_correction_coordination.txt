@@ -1,0 +1,1 @@
+When correcting coordination complexes, never delete the central metal atom or reduce the complex to a ligand fragment; preserve the coordination sphere via dative bonds `->`/`<-` and write charges on dummy atoms before the colon (`[*+:1]`).

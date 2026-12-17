@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pymupdf as fitz
@@ -13,7 +14,9 @@ from ae.core.config.optimization_settings import (
     GeminiParserConfig,
     IngestionConfig,
 )
+from ae.core.schema.config import resolve_visual_domain_profile
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import ManifestVisual, VisualBox
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     _is_coordination_chembl_artifact,
@@ -22,6 +25,7 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
 )
 from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     _COORDINATION_PROMPT_BLOCK,
+    _read_prompt,
     compose_parse_prompt,
     split_parse_prompt,
 )
@@ -328,8 +332,102 @@ def test_coordination_prompt_block_is_profile_gated_and_organic_prompt_unchanged
         assert "dative bonds" not in text.lower()
     for text in (coord_sys, coord_composed):
         assert _COORDINATION_PROMPT_BLOCK.strip() in text
+        assert text.count("### Coordination Complex Rules (OCSR):") == 1
+        assert text.count(_COORDINATION_PROMPT_BLOCK.strip()) == 1
+        assert text.count("- Use dative bonds") == 1
         assert "dative bonds" in text.lower()
         assert "[PH]" in text and "[SH]" in text
         assert "attachment_points" in text
     # User prompt does not change with the profile block; only static system rules do.
     assert organic_user == coord_user
+
+
+def test_organic_molecular_prompt_equals_domain_neutral_base() -> None:
+    base = _read_prompt("molecular_structure.txt")
+    assert "Coordination Complex Rules" not in base
+    assert "dative bonds" not in base.lower()
+    assert "central metal" not in base.lower()
+
+    idx_cap = base.index("Caption:")
+    idx_rules = base.index("\n### ", idx_cap)
+    expected_static = f"{base[:idx_cap].strip()}\n\n{base[idx_rules:].strip()}"
+
+    vis = ManifestVisual(
+        id="Figure_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Structure",
+        panel_label="A",
+    )
+    organic_sys, _, _ = split_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="organic_molecules",
+    )
+    organic_composed, _ = compose_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile="organic_molecules",
+    )
+    assert organic_sys == expected_static
+    assert organic_composed.startswith(base.split("Caption:", 1)[0])
+    assert "Coordination Complex Rules" not in organic_composed
+    assert "dative bonds" not in organic_composed.lower()
+
+
+def test_coordination_molecular_prompt_has_no_duplicate_block_when_markush_disabled() -> None:
+    vis = ManifestVisual(
+        id="Figure_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Structure",
+        panel_label="A",
+    )
+    profile = resolve_visual_domain_profile(
+        {"name": "coordination_complexes", "enable_markush": False}
+    )
+    coord_sys, coord_user, _ = split_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile=profile,
+    )
+    coord_composed, _ = compose_parse_prompt(
+        vis,
+        "Caption",
+        1,
+        context="Context",
+        visual_domain_profile=profile,
+    )
+    for text in (coord_sys, coord_composed):
+        assert text.count("### Coordination Complex Rules (OCSR):") == 1
+        assert text.count(_COORDINATION_PROMPT_BLOCK.strip()) == 1
+        assert "Series & Markush expansion" not in text
+    assert "Coordination Complex Rules" not in coord_user
+
+
+def test_stage04_fingerprint_hashes_both_molecular_prompt_files() -> None:
+    fp_org = build_stage_fingerprint(
+        "parse_visuals", _cfg(), visual_domain_profile="organic_molecules"
+    )
+    fp_coord = build_stage_fingerprint(
+        "parse_visuals", _cfg(), visual_domain_profile="coordination_complexes"
+    )
+    prompt_files = {
+        "molecular_structure": "molecular_structure.txt",
+        "molecular_structure_coordination": "molecular_structure_coordination.txt",
+        "rdkit_correction": "rdkit_correction.txt",
+        "rdkit_correction_coordination": "rdkit_correction_coordination.txt",
+    }
+    for fp in (fp_org, fp_coord):
+        hashes = fp["prompts_sha256"]
+        for key, filename in prompt_files.items():
+            expected = hashlib.sha256(_read_prompt(filename).encode("utf-8")).hexdigest()[:16]
+            assert hashes[key] == expected
+    assert fp_org["visual_domain_profile"] != fp_coord["visual_domain_profile"]
+    assert fp_org != fp_coord

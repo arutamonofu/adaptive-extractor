@@ -46,19 +46,17 @@ def _read_prompt(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-_COORDINATION_PROMPT_BLOCK = (
-    "\n### Coordination Complex Rules (OCSR):\n"
-    "- Use dative bonds (`->` / `<-`) for neutral donor ligands such as `PR3`, `SR2`, `NR3`, "
-    "`CO`, `H2O`, `NH`, and similar neutral donors.\n"
-    "- Do NOT add fictitious hydrogens (`[PH]`, `[SH]`) to tertiary phosphines or thioethers; "
-    "reflect explicit `NH` labels exactly as drawn.\n"
-    "- Preserve formal charges on donor atoms consistently with the drawing, and do not "
-    "aromatize non-aromatic rings (or mark aromatic rings as non-aromatic).\n"
-    "- Do not mix `attachment_points` (`[*:n]`) with a specific metal element at a generic `M` "
-    "label: if the label is generic (`M = ...`), either keep a dummy `[*:n]` mapped in "
-    "`attachment_points`, or state the chosen element without a spurious `attachment_points` "
-    "entry.\n"
-)
+_COORDINATION_PROMPT_FRAGMENT = "molecular_structure_coordination.txt"
+_COORDINATION_PROMPT_HEADER = "### Coordination Complex Rules (OCSR):"
+_COORDINATION_PROMPT_BLOCK = _read_prompt(_COORDINATION_PROMPT_FRAGMENT)
+
+
+def _append_coordination_block(template: str) -> str:
+    """Append the coordination-complex prompt fragment exactly once."""
+    block = _COORDINATION_PROMPT_BLOCK.strip()
+    if not block or _COORDINATION_PROMPT_HEADER in template:
+        return template
+    return f"{template.rstrip()}\n\n{block}\n"
 
 
 def _prepare_parse_prompt_components(
@@ -122,14 +120,11 @@ def _prepare_parse_prompt_components(
             if profile is not None
             else False
         )
-        if allow_coordination:
-            if _COORDINATION_PROMPT_BLOCK not in template:
-                template += _COORDINATION_PROMPT_BLOCK
-        else:
-            template = template.replace(_COORDINATION_PROMPT_BLOCK, "")
         if not enable_markush:
             template = template.replace(" or expanded Markush series", "")
             template = _strip_markush_guidelines(template)
+        if allow_coordination:
+            template = _append_coordination_block(template)
         if panel_lbl:
             if enable_markush:
                 suffix_notes += (
@@ -199,6 +194,11 @@ def compose_parse_prompt(
 
 def _strip_markush_guidelines(sys_prompt: str) -> str:
     """Remove Markush/R-group expansion rules when enable_markush is False."""
+    coordination_block = ""
+    coord_idx = sys_prompt.find(_COORDINATION_PROMPT_HEADER)
+    if coord_idx != -1:
+        coordination_block = sys_prompt[coord_idx:].strip()
+        sys_prompt = sys_prompt[:coord_idx].rstrip()
     if "4. **Series & Markush expansion**:" in sys_prompt:
         sys_prompt = sys_prompt.split("4. **Series & Markush expansion**:", 1)[0].rstrip()
     filtered = [
@@ -206,7 +206,10 @@ def _strip_markush_guidelines(sys_prompt: str) -> str:
         for ln in sys_prompt.splitlines()
         if "markush" not in ln.lower() and "[*:1]" not in ln and "attachment_points" not in ln
     ]
-    return "\n".join(filtered).strip()
+    stripped = "\n".join(filtered).strip()
+    if coordination_block:
+        return f"{stripped}\n\n{coordination_block}".strip()
+    return stripped
 
 
 def split_parse_prompt(

@@ -10,6 +10,10 @@ from ae.core.schema.config import VisualDomainProfileConfig, resolve_visual_doma
 
 _PROMPTS_ROOT = Path(__file__).resolve().parent / "prompts"
 
+# Bump whenever deterministic OCSR/RDKit oracle logic changes in a way that is
+# not already captured by prompt file hashes or configuration fields.
+ORACLE_LOGIC_VERSION: int = 2
+
 _VALID_MANIFEST_VISUAL_TYPES = frozenset(
     {"table", "chart", "molecular_structure", "mixed", "microscopy"}
 )
@@ -256,7 +260,7 @@ def build_stage_fingerprint(
     )
     return {
         "stage": "parse_visuals",
-        "oracle_logic_version": 2,
+        "oracle_logic_version": ORACLE_LOGIC_VERSION,
         "parse_visuals_subdir": resolved_subdir,
         "table": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "table")),
         "chart": _stage_model_dict(_get_stage_cfg_safe(config, "parse_visuals", "chart")),
@@ -277,6 +281,12 @@ def build_stage_fingerprint(
             "table": _prompt_sha256("04_parse_visuals/table.txt"),
             "chart": _prompt_sha256("04_parse_visuals/chart.txt"),
             "molecular_structure": _prompt_sha256("04_parse_visuals/molecular_structure.txt"),
+            "molecular_structure_coordination": _prompt_sha256(
+                "04_parse_visuals/molecular_structure_coordination.txt"
+            ),
             "rdkit_correction": _prompt_sha256("04_parse_visuals/rdkit_correction.txt"),
+            "rdkit_correction_coordination": _prompt_sha256(
+                "04_parse_visuals/rdkit_correction_coordination.txt"
+            ),
         },
     }

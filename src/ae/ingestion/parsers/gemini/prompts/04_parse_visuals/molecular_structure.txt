@@ -28,11 +28,3 @@ Surrounding Context:
    - For a core scaffold with variable groups ($R, R^1, R^2$, Ar, X, etc.), substitute each defined R-group fragment from the legend into the core scaffold to assemble the complete valid SMILES for each enumerated compound.
    - Ensure every member in the enumerated range (e.g., all entries from `2a` through `2l`) is extracted completely without skipping.
 
-### Coordination Complex Rules (OCSR):
-- Use dative bonds (`->` / `<-`) for neutral donor ligands such as `PR3`, `SR2`, `NR3`, `CO`, `H2O`, `NH`, and similar neutral donors.
-- For a generic metal `M` represented as dummy `[*:1]`, use dative bonds `->[*:1]` from neutral donors (`CO`, thioethers, phosphines, amines) just as for an explicit metal, and write charges before the colon (`[*+:1]`, not `[*:1+]`).
-- Do NOT add fictitious hydrogens (`[PH]`, `[SH]`) to tertiary phosphines or thioethers; reflect explicit `NH` labels exactly as drawn.
-- Preserve formal charges on donor atoms consistently with the drawing, and do not aromatize non-aromatic rings (or mark aromatic rings as non-aromatic).
-- Do not mix `attachment_points` (`[*:n]`) with a specific metal element at a generic `M` label: if the label is generic (`M = ...`), either keep a dummy `[*:n]` mapped in `attachment_points`, or state the chosen element without a spurious `attachment_points` entry.
-- Represent η⁵-cyclopentadienyl (Cp) rings in half-sandwich/metallocene complexes as the valid aromatic anion `c1cc[cH-]c1` (or with the appropriate ring substituent), never as invalid `c1cccc1` or a neutral non-aromatic diene.
-- When `Surrounding Context` explicitly names a coordinated ligand (e.g., a standard amino acid or known chelator), match its carbon skeleton length to the drawing so perspective-chain bends do not introduce extra methylene groups.

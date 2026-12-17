@@ -16,6 +16,7 @@ from ae.core.config.optimization_settings import (
     ParseVisualsStagesConfig,
     StageModelConfig,
 )
+from ae.core.schema.config import resolve_visual_domain_profile
 from ae.ingestion.parsers.gemini.schemas import ChemicalEntity, PipelineSummary
 from ae.ingestion.parsers.gemini.stages import ocsr_oracle, rdkit_validation
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
@@ -27,6 +28,7 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
 from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
     SmilesCorrectionItem,
     SmilesCorrectionResponse,
+    _compose_rdkit_correction_prompt,
     _read_rdkit_correction_prompt,
     validate_and_canonicalize,
     validate_and_correct_entities,
@@ -584,6 +586,52 @@ def test_prompt_allows_keeping_drawing_on_unrelated_prose():
     prompt = _read_rdkit_correction_prompt()
     assert "different compound" in prompt.lower()
     assert "keep the structure" in prompt.lower()
+    assert "When correcting coordination complexes" not in prompt
+    assert "central metal" not in prompt
+
+
+def test_compose_rdkit_correction_prompt_gates_coordination_fragment() -> None:
+    organic = _compose_rdkit_correction_prompt(False)
+    coord = _compose_rdkit_correction_prompt(True)
+
+    assert organic == _read_rdkit_correction_prompt()
+    assert "When correcting coordination complexes" not in organic
+    assert "central metal" not in organic
+    assert coord.count("When correcting coordination complexes") == 1
+    assert "central metal" in coord
+    assert coord.count("[*+:1]") == 1
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "expect_coordination"),
+    [
+        ("organic_molecules", False),
+        ("coordination_complexes", True),
+    ],
+)
+def test_rdkit_correction_prompt_is_profile_gated(
+    profile_name: str, expect_coordination: bool
+) -> None:
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="Cpd", corrected_smiles="CCO")]
+    )
+    validate_and_correct_entities(
+        entities=[ChemicalEntity(label="Cpd", smiles="INVALID(((")],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        visual_domain_profile=resolve_visual_domain_profile(profile_name),
+    )
+    sys_prompt = client.generate_structured.call_args.kwargs.get("system_instruction", "")
+    assert "Re-examine the image(s)" in sys_prompt
+    if expect_coordination:
+        assert sys_prompt.count("When correcting coordination complexes") == 1
+        assert "central metal" in sys_prompt
+    else:
+        assert "When correcting coordination complexes" not in sys_prompt
+        assert "central metal" not in sys_prompt
 
 
 def test_pipeline_summary_mismatch_flagged_smiles_field():

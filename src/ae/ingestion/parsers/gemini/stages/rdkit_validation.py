@@ -83,6 +83,27 @@ def _read_rdkit_correction_prompt() -> str:
     return prompt_file.read_text(encoding="utf-8")
 
 
+def _read_rdkit_coordination_fragment() -> str:
+    prompt_file = (
+        Path(__file__).resolve().parent.parent
+        / "prompts"
+        / "04_parse_visuals"
+        / "rdkit_correction_coordination.txt"
+    )
+    return prompt_file.read_text(encoding="utf-8").strip()
+
+
+def _compose_rdkit_correction_prompt(allow_coordination_complexes: bool) -> str:
+    """Append the coordination-complex correction fragment only when enabled."""
+    template = _read_rdkit_correction_prompt()
+    if not allow_coordination_complexes:
+        return template
+    fragment = _read_rdkit_coordination_fragment()
+    if not fragment or fragment in template:
+        return template
+    return f"{template.rstrip()}\n\n{fragment}\n"
+
+
 def _split_rdkit_correction_prompt(template: str) -> tuple[str, str]:
     """Split rdkit_correction.txt into static system_instruction and dynamic user prompt."""
     marker = "\nRe-examine the image(s)"
@@ -1219,7 +1240,7 @@ def validate_and_correct_entities(
                     f"- Label '{prompt_label}': SMILES '{ent.smiles}' "
                     f"(Validation Error: {error_note}){_format_prose_hints(finding)}"
                 )
-            template = _read_rdkit_correction_prompt()
+            template = _compose_rdkit_correction_prompt(allow_coordination_complexes)
             static_sys_prompt, user_tpl = _split_rdkit_correction_prompt(template)
             ctx_text = context.strip() if context and context.strip() else "(none)"
             prompt = user_tpl.replace("{invalid_items_list}", "\n".join(items_lines)).replace(
