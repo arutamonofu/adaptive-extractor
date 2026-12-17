@@ -186,7 +186,7 @@ def test_finalize_evidence_triggers_one_time_domain_reminder_and_budget_note(tmp
         # Check tool messages for reminder and budget note text (no contradictory finalized message)
         tool_msgs = [m for m in res["messages"] if m.type == "tool"]
         assert any("ACTION REQUIRED" in m.content for m in tool_msgs)
-        assert any("call finalize_evidence." in m.content for m in tool_msgs)
+        assert any("call finalize_evidence again" in m.content for m in tool_msgs)
         assert not any("Evidence gathering finalized." in m.content for m in tool_msgs)
         assert not any("reply READY" in m.content for m in tool_msgs)
     finally:
@@ -1204,16 +1204,17 @@ def test_localized_repair_sends_compact_visual_slice_and_falls_back_without_anch
         fields={
             "compound_id": FieldSpec(type=str, required=True),
             "smiles": FieldSpec(type=str, required=True, validators=["smiles"]),
+            "source_evidence": FieldSpec(type=str, required=False),
         },
         compare_fields=["compound_id"],
     )
     rec_model, out_model = create_all_models(cfg)
     initial_out = out_model(
         records=[
-            rec_model(compound_id="1a", smiles="C"),
-            rec_model(compound_id="1b", smiles="CC"),
-            rec_model(compound_id="1c", smiles="c1ccc([*:1])cc1"),
-            rec_model(compound_id="1d", smiles="CCCC"),
+            rec_model(compound_id="1a", smiles="C", source_evidence="Figure 3"),
+            rec_model(compound_id="1b", smiles="CC", source_evidence="Figure 3"),
+            rec_model(compound_id="1c", smiles="c1ccc([*:1])cc1", source_evidence="Figure 3"),
+            rec_model(compound_id="1d", smiles="CCCC", source_evidence="Figure 3"),
         ]
     )
 
@@ -1233,7 +1234,14 @@ def test_localized_repair_sends_compact_visual_slice_and_falls_back_without_anch
             repair_messages_seen.append(msgs)
             return schema(
                 repairs=[
-                    item_cls(index=2, record=rec_model(compound_id="1c", smiles="c1ccccc1"))
+                    item_cls(
+                        index=2,
+                        record=rec_model(
+                            compound_id="1c",
+                            smiles="c1ccccc1",
+                            source_evidence="Figure 3",
+                        ),
+                    )
                 ]
             )
 
@@ -1317,6 +1325,139 @@ def test_localized_repair_sends_compact_visual_slice_and_falls_back_without_anch
     assert "SECOND_FALLBACK_PARAGRAPH_SENTINEL." in fallback_doc_msg
 
 
+def test_localized_repair_primary_source_evidence_ignores_short_secondary_fields(tmp_path):
+    cfg = SchemaConfig(
+        name="localized_repair_primary_anchor_test",
+        fields={
+            "compound_id": FieldSpec(type=str, required=True),
+            "smiles": FieldSpec(type=str, required=True, validators=["smiles"]),
+            "source_evidence": FieldSpec(type=str, required=False),
+            "short_label": FieldSpec(type=str, required=False),
+            "short_code": FieldSpec(type=str, required=False),
+        },
+        compare_fields=["compound_id"],
+    )
+    rec_model, out_model = create_all_models(cfg)
+    source_evidence = "Figure 3"
+    initial_out = out_model(
+        records=[
+            rec_model(
+                compound_id="row_a",
+                smiles="CC",
+                source_evidence=source_evidence,
+                short_label="C",
+                short_code="Tc",
+            ),
+            rec_model(
+                compound_id="row_b",
+                smiles="CCC",
+                source_evidence=source_evidence,
+                short_label="C",
+                short_code="Tc",
+            ),
+            rec_model(
+                compound_id="row_c",
+                smiles="c1ccc([*:1])cc1",
+                source_evidence=source_evidence,
+                short_label="C",
+                short_code="Tc",
+            ),
+            rec_model(
+                compound_id="row_d",
+                smiles="CCCC",
+                source_evidence=source_evidence,
+                short_label="C",
+                short_code="Tc",
+            ),
+        ]
+    )
+
+    main_llm = MagicMock()
+    main_structured = MagicMock()
+    main_structured.invoke.return_value = initial_out
+    main_llm.with_structured_output.return_value = main_structured
+
+    repair_llm = MagicMock()
+    repair_messages_seen: list[list] = []
+
+    def _repair_structured(schema):
+        repair_mock = MagicMock()
+        item_cls = schema.model_fields["repairs"].annotation.__args__[0]
+
+        def _invoke(msgs):
+            repair_messages_seen.append(msgs)
+            return schema(
+                repairs=[
+                    item_cls(
+                        index=2,
+                        record=rec_model(
+                            compound_id="row_c",
+                            smiles="c1ccccc1",
+                            source_evidence=source_evidence,
+                            short_label="C",
+                            short_code="Tc",
+                        ),
+                    )
+                ]
+            )
+
+        repair_mock.invoke.side_effect = _invoke
+        return repair_mock
+
+    repair_llm.with_structured_output.side_effect = _repair_structured
+
+    graph = ExtractionGraph(
+        llm=main_llm,
+        repair_llm=repair_llm,
+        output_model=out_model,
+        ingestion_dir=tmp_path,
+        max_retries=1,
+        retry_delay=0.0,
+    )
+
+    filler = "\n\n".join(
+        f"Filler paragraph {i} mentions C and Tc labels with no target identifiers."
+        for i in range(20)
+    )
+    target_visual = (
+        '<visual id="Figure_3" type="table">\n'
+        "Figure 3\n"
+        "| compound_id | value |\n"
+        "|---|---|\n"
+        "| row_c | 42 |\n"
+        "</visual>"
+    )
+    unrelated_visual = (
+        '<visual id="Figure_1" type="chart">\nFigure 1\n> Unrelated chart\n</visual>'
+    )
+    full_doc = (
+        "<!-- document_id: doc_localized_primary_anchor -->\n\n"
+        f"{unrelated_visual}\n\n"
+        f"{filler}\n\n"
+        f"{target_visual}\n\n"
+        f"{filler}\n\n"
+        "SHOULD_NOT_BE_IN_LOCALIZED_CONTEXT."
+    )
+    res = graph.run(document_text=full_doc, doc_id="doc_localized_primary_anchor")
+    assert [r.smiles for r in res["extracted_data"].records] == [
+        "CC",
+        "CCC",
+        "c1ccccc1",
+        "CCCC",
+    ]
+    assert len(repair_messages_seen) == 1
+    repair_doc_msg = next(
+        m.content
+        for m in repair_messages_seen[0]
+        if getattr(m, "content", "").startswith("Document `doc_localized_primary_anchor`")
+    )
+    assert '<visual id="Figure_3"' in repair_doc_msg
+    assert "| row_c | 42 |" in repair_doc_msg
+    assert '<visual id="Figure_1"' not in repair_doc_msg
+    assert "SHOULD_NOT_BE_IN_LOCALIZED_CONTEXT." not in repair_doc_msg
+    assert len(repair_doc_msg) < 0.7 * len(full_doc)
+
+
 def test_domain_reminder_allows_immediate_second_finalize_without_tool(tmp_path):
     tool_name = "test_conditional_domain_reminder_tool"
     called = {"count": 0}
@@ -1369,7 +1510,7 @@ def test_domain_reminder_allows_immediate_second_finalize_without_tool(tmp_path)
         tool_msgs = [m.content for m in res["messages"] if m.type == "tool"]
         assert any("ACTION REQUIRED" in c for c in tool_msgs)
         assert any("If this tool is genuinely needed" in c for c in tool_msgs)
-        assert any("call finalize_evidence." in c for c in tool_msgs)
+        assert any("call finalize_evidence again" in c for c in tool_msgs)
         assert not res.get("tool_results")
     finally:
         unregister_extraction_tool(tool_name)

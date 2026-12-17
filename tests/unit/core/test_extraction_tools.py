@@ -231,6 +231,18 @@ class TestMarkushChemistryTool:
         )
         assert is_markush_applicable(r_group_doc) is True
 
+    def test_markush_applicability_ignores_html_comments(self):
+        pytest.importorskip("rdkit")
+        doc = (
+            "<!-- oracle_notes: mismatch_flagged (dummy [*:1] in comment) -->\n"
+            '<visual id="Figure_15" type="table">\n'
+            "| Label | SMILES | Attachment Points |\n"
+            "| --- | --- | --- |\n"
+            "| Tri-substituted | `C[*:1](C)C` | `[*:1]` = M |\n"
+            "</visual>"
+        )
+        assert is_markush_applicable(doc) is False
+
     def test_assemble_real_acsomega_examples_and_ring_collisions(self):
         Chem = pytest.importorskip("rdkit.Chem")
         scaffold = "Cc1cc2nc(-c3ccc(-c4nnc(N[*:1])s4)cc3)[nH]c2cc1C"

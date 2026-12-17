@@ -656,6 +656,7 @@ def is_markush_applicable(doc_text: str) -> bool:
     """
     if not doc_text:
         return False
+    doc_text = re.sub(r"<!--.*?-->", "", doc_text, flags=re.S)
     all_matches = list(_MARKUSH_DUMMY_RE.finditer(doc_text))
     if not all_matches:
         return False

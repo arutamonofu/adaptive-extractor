@@ -2414,7 +2414,27 @@ class ExtractionGraph:
             pending_providers = [p for p in curr_active if p.name not in set(non_visual_called)]
             if pending_providers:
                 pending_names = ", ".join(p.name for p in pending_providers)
-                policy_txt = self._format_domain_tools_policy(pending_providers)
+                system_text = "\n".join(
+                    str(getattr(m, "content", "") or "")
+                    for m in state.get("messages", [])
+                    if isinstance(m, SystemMessage)
+                )
+                providers_needing_policy = []
+                for provider in pending_providers:
+                    provider_hint = (provider.policy_hint or "").strip()
+                    provider_policy = self._format_domain_tools_policy([provider])
+                    provider_policy_body = (
+                        provider_policy.split("\n", 1)[1]
+                        if "\n" in provider_policy
+                        else provider_policy
+                    )
+                    already_in_system = bool(
+                        (provider_hint and provider_hint in system_text)
+                        or (provider_policy_body and provider_policy_body in system_text)
+                    )
+                    if not already_in_system:
+                        providers_needing_policy.append(provider)
+                policy_txt = self._format_domain_tools_policy(providers_needing_policy)
                 status_prefix = (
                     "Visual parsing is complete, but active domain tool(s) "
                     if not eligible_remaining
@@ -2426,7 +2446,7 @@ class ExtractionGraph:
                     f"needed for the target (non-excluded) record(s), call `{pending_names}` now. "
                     "If all matching fragments belong to excluded records or otherwise do not "
                     "require this tool, do not fabricate or call it with synthetic arguments — "
-                    "immediately call finalize_evidence. again to proceed.]"
+                    "immediately call finalize_evidence again to proceed.]"
                 )
                 if policy_txt:
                     newly_active_hint += f"\n{policy_txt}"
@@ -2580,12 +2600,13 @@ class ExtractionGraph:
         batch_records: Sequence[Any],
         *,
         record_indices: Optional[Sequence[int]] = None,
-    ) -> list[str]:
-        """Collect source/identifier anchors for records in a repair batch."""
-        anchors: list[str] = []
+    ) -> tuple[list[str], list[str]]:
+        """Collect primary source anchors and secondary field anchors for a repair batch."""
+        primary: list[str] = []
+        secondary: list[str] = []
         seen: set[str] = set()
 
-        def _add(raw: Any) -> None:
+        def _add(raw: Any, target: list[str]) -> None:
             if not isinstance(raw, str):
                 return
             cleaned = re.sub(r"\s+", " ", raw.strip())
@@ -2595,7 +2616,7 @@ class ExtractionGraph:
             if key in seen:
                 return
             seen.add(key)
-            anchors.append(cleaned)
+            target.append(cleaned)
 
         tracking_details: list[dict[str, Any]] = []
         report = state.get("source_tracking")
@@ -2620,10 +2641,10 @@ class ExtractionGraph:
                 for idx in record_indices:
                     entry = by_index.get(idx)
                     if entry:
-                        _add(entry.get("evidence"))
+                        _add(entry.get("evidence"), primary)
             else:
                 for entry in tracking_details:
-                    _add(entry.get("evidence"))
+                    _add(entry.get("evidence"), primary)
 
         for rec in batch_records:
             if isinstance(rec, BaseModel):
@@ -2631,17 +2652,37 @@ class ExtractionGraph:
             elif isinstance(rec, dict):
                 data = rec
             elif isinstance(rec, str):
-                _add(rec)
+                _add(rec, primary)
                 continue
             else:
                 continue
-            _add(data.get("source_evidence"))
+            _add(data.get("source_evidence"), primary)
             for key, value in data.items():
                 if key == "source_evidence":
                     continue
                 if isinstance(value, str):
-                    _add(value)
-        return anchors
+                    _add(value, secondary)
+        return primary, secondary
+
+    def _schema_choice_values(self) -> set[str]:
+        """Return normalized schema enum/choices values for secondary anchor filtering."""
+        values: set[str] = set()
+        constraints = extract_schema_field_constraints(self.output_model)
+        for info in constraints.values():
+            for choice in info.get("enum") or []:
+                if isinstance(choice, str):
+                    cleaned = choice.strip().casefold()
+                    if cleaned:
+                        values.add(cleaned)
+        fields = getattr(self.schema_config, "fields", None)
+        if isinstance(fields, dict):
+            for spec in fields.values():
+                for choice in getattr(spec, "choices", None) or []:
+                    if isinstance(choice, str):
+                        cleaned = choice.strip().casefold()
+                        if cleaned:
+                            values.add(cleaned)
+        return values
 
     def _build_localized_repair_messages(
         self,
@@ -2653,19 +2694,25 @@ class ExtractionGraph:
     ) -> list[BaseMessage]:
         """Build compact repair messages localized around the defective records' anchors."""
         full_doc_text = strip_oracle_notes_comments(state.get("document_text", ""))
-        anchors = self._collect_repair_anchors(
+        primary_anchors, secondary_anchors = self._collect_repair_anchors(
             state,
             batch_records,
             record_indices=record_indices,
         )
-        patterns = [
-            pattern
-            for anchor in anchors
-            if (pattern := self._anchor_match_pattern(anchor)) is not None
-        ]
-        localized_text = ""
-        if full_doc_text and patterns:
-            paragraph_spans = self._document_paragraph_spans(full_doc_text)
+        paragraph_spans = (
+            self._document_paragraph_spans(full_doc_text) if full_doc_text else []
+        )
+
+        def _compile_patterns(anchors: Sequence[str]) -> list[re.Pattern[str]]:
+            return [
+                pattern
+                for anchor in anchors
+                if (pattern := self._anchor_match_pattern(anchor)) is not None
+            ]
+
+        def _localize(patterns: Sequence[re.Pattern[str]]) -> str:
+            if not full_doc_text or not patterns or not paragraph_spans:
+                return ""
             selected_paragraphs: set[int] = set()
 
             for match in _VISUAL_BLOCK_EXTRACT_RE.finditer(full_doc_text):
@@ -2697,11 +2744,39 @@ class ExtractionGraph:
                             selected_paragraphs.update(range(lo, hi + 1))
                             break
 
-            if selected_paragraphs:
-                localized_text = "\n\n".join(
-                    full_doc_text[paragraph_spans[idx][0] : paragraph_spans[idx][1]]
-                    for idx in sorted(selected_paragraphs)
-                )
+            if not selected_paragraphs:
+                return ""
+            return "\n\n".join(
+                full_doc_text[paragraph_spans[idx][0] : paragraph_spans[idx][1]]
+                for idx in sorted(selected_paragraphs)
+            )
+
+        primary_patterns = _compile_patterns(primary_anchors)
+        localized_text = _localize(primary_patterns)
+
+        if not localized_text and secondary_anchors:
+            schema_choices = self._schema_choice_values()
+            total_paragraphs = len(paragraph_spans)
+            secondary_patterns: list[re.Pattern[str]] = []
+            for anchor in secondary_anchors:
+                cleaned_anchor = anchor.strip()
+                if len(cleaned_anchor) < 3:
+                    continue
+                if cleaned_anchor.casefold() in schema_choices:
+                    continue
+                pattern = self._anchor_match_pattern(cleaned_anchor)
+                if pattern is None:
+                    continue
+                if total_paragraphs:
+                    matched_paragraphs = sum(
+                        1
+                        for para_start, para_end in paragraph_spans
+                        if pattern.search(full_doc_text[para_start:para_end])
+                    )
+                    if matched_paragraphs / total_paragraphs > 0.30:
+                        continue
+                secondary_patterns.append(pattern)
+            localized_text = _localize(secondary_patterns)
 
         # Fall back to full structured messages when localization fails or is not compact.
         if (
