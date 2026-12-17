@@ -28,6 +28,14 @@ _MARKUSH_CONTEXT_RE = re.compile(
     r"(?:Attachment\s+Points|substituent|Markush|\bR\s*[1-9]\b|\bR_[1-9]\b)",
     re.IGNORECASE,
 )
+_MARKUSH_ATTACHMENT_ROLE_RE = re.compile(
+    r"`?\[(?P<token>\*:\d+|\d+\*)\]`?\s*=\s*(?P<role>[^;\n|<]+)"
+)
+_MARKUSH_NONEXPANDABLE_ROLE_RE = re.compile(
+    r"\b(?:polymer\w*|biomolecule\w*|peptide\w*|protein\w*|antibod\w*)\b",
+    re.IGNORECASE,
+)
+_MARKUSH_METAL_ROLE_RE = re.compile(r"^(?:m|metal)\b", re.IGNORECASE)
 _KEY_INT_RE = re.compile(r"(\d+)")
 _HYDROGEN_TOKENS = frozenset({"h", "[h]", "*-h", "h-*"})
 
@@ -421,11 +429,128 @@ def _visual_id_referenced_in_prose(visual_id: str, prose_text: str) -> bool:
     return bool(re.search(rf"\b{flexible}\b", prose_text, re.IGNORECASE))
 
 
+def _is_service_markush_candidate(candidate: str) -> bool:
+    """Return True for isolated service tokens such as ``[*:1]`` or ``[*:1].[*:2]``."""
+    if not _MARKUSH_DUMMY_RE.search(candidate):
+        return False
+    try:
+        from ae.core.schema.domain_validators import chemistry as dv_chem
+
+        mol, _err = dv_chem._parse_smiles_mol(
+            candidate,
+            allow_dummy_atoms=True,
+            allow_fragments=True,
+            allow_coordination_complexes=True,
+        )
+    except Exception:
+        return bool(_MARKUSH_DUMMY_RE.fullmatch(candidate.strip()))
+    if mol is None:
+        return False
+    dummy_atoms = [
+        atom for atom in mol.GetAtoms() if atom.GetAtomicNum() == 0
+    ]
+    if not dummy_atoms:
+        return False
+    if mol.GetNumAtoms() == 1:
+        return True
+    return all(atom.GetDegree() == 0 for atom in dummy_atoms)
+
+
+def _markush_role_is_non_expandable(role: str) -> bool:
+    """Return True when an Attachment Points role denotes a non-expandable cap."""
+    cleaned = role.strip().strip("`*_ ").strip().lower()
+    if not cleaned:
+        return False
+    if _MARKUSH_NONEXPANDABLE_ROLE_RE.search(cleaned):
+        return True
+    return bool(_MARKUSH_METAL_ROLE_RE.match(cleaned))
+
+
+def _visual_attachment_role_maps(
+    doc_text: str,
+) -> Tuple[Dict[str, Dict[int, List[str]]], Dict[int, List[str]]]:
+    """Extract ``map_num -> role`` mappings from Markdown tables inside ``<visual>``.
+
+    Returns ``(roles_by_candidate, global_roles)`` where ``roles_by_candidate``
+    associates a backticked SMILES cell with the roles declared on the same
+    table row.  ``global_roles`` is a fallback for tables without SMILES-column
+    matching.
+    """
+    roles_by_candidate: Dict[str, Dict[int, List[str]]] = {}
+    global_roles: Dict[int, List[str]] = {}
+    for visual in _MARKUSH_VISUAL_BLOCK_RE.finditer(doc_text):
+        body = visual.group("body") or ""
+        for match in _MARKUSH_ATTACHMENT_ROLE_RE.finditer(body):
+            map_num = _parse_attachment_map_num(match.group("token"))
+            if map_num is None:
+                continue
+            role = match.group("role").strip().rstrip("|").strip()
+            if role:
+                global_roles.setdefault(map_num, []).append(role)
+
+        smiles_col: Optional[int] = None
+        attachment_col: Optional[int] = None
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if "|" not in line:
+                smiles_col = None
+                attachment_col = None
+                continue
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            normalized = [
+                cell.strip().strip("*_` ").lower() for cell in cells
+            ]
+            if any("smiles" in cell for cell in normalized) and any(
+                "attachment" in cell for cell in normalized
+            ):
+                smiles_col = next(
+                    idx for idx, cell in enumerate(normalized) if "smiles" in cell
+                )
+                attachment_col = next(
+                    idx
+                    for idx, cell in enumerate(normalized)
+                    if "attachment" in cell
+                )
+                continue
+            if all(
+                not cell
+                or re.fullmatch(r":?-{2,}:?", cell.replace(" ", ""))
+                for cell in cells
+            ):
+                continue
+            if smiles_col is None or attachment_col is None:
+                continue
+            if len(cells) <= max(smiles_col, attachment_col):
+                continue
+            smiles_cell = cells[smiles_col]
+            code = _MARKUSH_BACKTICK_SPAN_RE.search(smiles_cell)
+            candidate = (
+                code.group(1).strip()
+                if code
+                else smiles_cell.strip().strip("`").strip()
+            )
+            if not _MARKUSH_DUMMY_RE.search(candidate):
+                continue
+            per_candidate = roles_by_candidate.setdefault(candidate, {})
+            for match in _MARKUSH_ATTACHMENT_ROLE_RE.finditer(
+                cells[attachment_col]
+            ):
+                map_num = _parse_attachment_map_num(match.group("token"))
+                if map_num is None:
+                    continue
+                role = match.group("role").strip().strip("|").strip()
+                if role:
+                    per_candidate.setdefault(map_num, []).append(role)
+    return roles_by_candidate, global_roles
+
+
 def _visual_backtick_markush_candidates(doc_text: str) -> Optional[List[str]]:
     """Return backticked visual SMILES when every dummy lies inside such spans.
 
     Returns ``None`` when at least one Markush dummy in ``doc_text`` lies outside
     a backticked span of a ``<visual>`` block (or when there are no dummies).
+    Isolated service tokens from an ``Attachment Points`` column are ignored as
+    candidates because they have degree 0 and carry no scaffold.
     """
     dummy_matches = list(_MARKUSH_DUMMY_RE.finditer(doc_text))
     if not dummy_matches:
@@ -440,7 +565,7 @@ def _visual_backtick_markush_candidates(doc_text: str) -> Optional[List[str]]:
                 (body_offset + code.start(), body_offset + code.end())
             )
             candidate = code.group(1).strip()
-            if candidate:
+            if candidate and not _is_service_markush_candidate(candidate):
                 candidates.append(candidate)
     if not spans:
         return None
@@ -452,18 +577,25 @@ def _visual_backtick_markush_candidates(doc_text: str) -> Optional[List[str]]:
     return candidates
 
 
-def _markush_dummies_are_substitutable(candidates: List[str]) -> bool:
-    """Return False only if all parsed ``[*:n]`` dummies are coordination centers.
+def _markush_dummies_are_substitutable(
+    candidates: List[str],
+    roles_by_candidate: Optional[Dict[str, Dict[int, List[str]]]] = None,
+    global_roles: Optional[Dict[int, List[str]]] = None,
+) -> bool:
+    """Return True if at least one parsed dummy is a real Markush attachment site.
 
-    Uses RDKit degrees with coordination-complex parsing.  Any parse failure
-    falls back to ``True`` so a genuine Markush scaffold is never lost.
+    Standalone service tokens (degree 0) are ignored.  Dummies with degree 1 or
+    2 are accepted unless their Attachment Points role denotes a non-expandable
+    cap (polymer/biomolecule/peptide/protein/antibody/metal) or their degree is
+    >= 3 (generic metal coordination center).  Any parse failure of a
+    non-trivial SMILES falls back to ``True`` so a genuine Markush scaffold is
+    never lost.
     """
     try:
         from ae.core.schema.domain_validators import chemistry as dv_chem
     except Exception:
         return True
 
-    degrees: List[int] = []
     for candidate in candidates:
         if not _MARKUSH_DUMMY_RE.search(candidate):
             continue
@@ -478,17 +610,38 @@ def _markush_dummies_are_substitutable(candidates: List[str]) -> bool:
             return True
         if mol is None:
             return True
-        mol_degrees = [
-            atom.GetDegree()
-            for atom in mol.GetAtoms()
-            if atom.GetAtomicNum() == 0
+        dummy_atoms = [
+            atom for atom in mol.GetAtoms() if atom.GetAtomicNum() == 0
         ]
-        if not mol_degrees:
+        if not dummy_atoms:
             return True
-        degrees.extend(mol_degrees)
-    if not degrees:
-        return True
-    return any(degree <= 2 for degree in degrees)
+        if mol.GetNumAtoms() == 1 or all(
+            atom.GetDegree() == 0 for atom in dummy_atoms
+        ):
+            continue
+
+        per_candidate = (
+            roles_by_candidate.get(candidate)
+            if roles_by_candidate
+            else None
+        )
+        for atom in dummy_atoms:
+            degree = atom.GetDegree()
+            if degree not in (1, 2):
+                continue
+            map_num = atom.GetAtomMapNum() or int(atom.GetIsotope())
+            roles: List[str] = []
+            if per_candidate and map_num in per_candidate:
+                roles = per_candidate[map_num]
+            elif global_roles and map_num in global_roles:
+                roles = global_roles[map_num]
+            if roles and any(
+                _markush_role_is_non_expandable(role) for role in roles
+            ):
+                continue
+            return True
+
+    return False
 
 
 def is_markush_applicable(doc_text: str) -> bool:
@@ -497,8 +650,9 @@ def is_markush_applicable(doc_text: str) -> bool:
     Suppresses false triggers when a single incidental ``[*:n]`` dummy appears
     solely inside an unreferenced ``<visual>`` block without R-group/Markush context.
     When all dummies live in backticked visual blocks/tables, their RDKit
-    degrees decide: degree <= 2 dummies are Markush attachment points, whereas
-    degree >= 3 dummies are generic metal coordination centers.
+    degrees and Attachment Points roles decide: degree 1/2 sites without a
+    non-expandable cap role are Markush attachment points, whereas degree >= 3
+    or polymer/biomolecule/metal-capped dummies are not.
     """
     if not doc_text:
         return False
@@ -508,7 +662,12 @@ def is_markush_applicable(doc_text: str) -> bool:
 
     visual_candidates = _visual_backtick_markush_candidates(doc_text)
     if visual_candidates is not None:
-        return _markush_dummies_are_substitutable(visual_candidates)
+        roles_by_candidate, global_roles = _visual_attachment_role_maps(doc_text)
+        return _markush_dummies_are_substitutable(
+            visual_candidates,
+            roles_by_candidate=roles_by_candidate,
+            global_roles=global_roles,
+        )
 
     prose_outside_visuals = _MARKUSH_VISUAL_BLOCK_RE.sub(" ", doc_text)
     if _MARKUSH_DUMMY_RE.search(prose_outside_visuals):

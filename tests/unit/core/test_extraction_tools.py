@@ -179,6 +179,58 @@ class TestMarkushChemistryTool:
         )
         assert is_markush_applicable(mixed_doc) is True
 
+    def test_markush_applicability_filters_attachment_point_roles(self):
+        pytest.importorskip("rdkit")
+        non_expandable_docs = [
+            (
+                '<visual id="Figure_10" type="table">\n'
+                "| Label | SMILES | Attachment Points |\n"
+                "| :--- | :--- | :--- |\n"
+                "| Complex | `[O+]#C[*:1](C#[O+])(C#[O+])[c-]1cccc1` | "
+                "`[*:1]` = M; `[*:2]` = biomolecule |\n"
+                "</visual>"
+            ),
+            (
+                '<visual id="Figure_11" type="table">\n'
+                "| Label | SMILES | Attachment Points |\n"
+                "| :--- | :--- | :--- |\n"
+                "| Metal site | `c1ccc([*:1])cc1` | `[*:1]` = M |\n"
+                "</visual>"
+            ),
+            (
+                '<visual id="Figure_11b" type="table">\n'
+                "| Label | SMILES | Attachment Points |\n"
+                "| :--- | :--- | :--- |\n"
+                "| Conjugate | `c1ccc([*:1])cc1` | `[*:1]` = polymer chain |\n"
+                "</visual>"
+            ),
+            (
+                '<visual id="Figure_12" type="table">\n'
+                "| Label | SMILES | Attachment Points |\n"
+                "| :--- | :--- | :--- |\n"
+                "| Biomolecule | `c1ccc([*:1])cc1` | `[*:1]` = biomolecule |\n"
+                "</visual>"
+            ),
+            (
+                '<visual id="Figure_13" type="table">\n'
+                "| Label | SMILES | Attachment Points |\n"
+                "| :--- | :--- | :--- |\n"
+                "| Peptide | `c1ccc([*:1])cc1` | `[*:1]` = peptide |\n"
+                "</visual>"
+            ),
+        ]
+        for doc in non_expandable_docs:
+            assert is_markush_applicable(doc) is False
+
+        r_group_doc = (
+            '<visual id="Figure_14" type="table">\n'
+            "| Label | SMILES | Attachment Points |\n"
+            "| :--- | :--- | :--- |\n"
+            "| Scaffold | `c1ccc([*:1])cc1` | `[*:1]` = R (C7) |\n"
+            "</visual>"
+        )
+        assert is_markush_applicable(r_group_doc) is True
+
     def test_assemble_real_acsomega_examples_and_ring_collisions(self):
         Chem = pytest.importorskip("rdkit.Chem")
         scaffold = "Cc1cc2nc(-c3ccc(-c4nnc(N[*:1])s4)cc3)[nH]c2cc1C"
