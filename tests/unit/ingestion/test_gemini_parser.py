@@ -23,6 +23,7 @@ from ae.core.exceptions import (
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.parser import GeminiParser
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
     ChemicalEntity,
@@ -611,6 +612,15 @@ def test_gemini_parser_resumes_without_api_calls(tmp_path: Path, synthetic_pdf: 
     artifacts.save_json(artifacts.bboxes_json_path, {"pages": []})
     artifacts.save_text(artifacts.document_md_path, "# Fully Enriched Markdown")
     artifacts.save_json(artifacts.summary_json_path, {})
+    artifacts.write_stage_meta(
+        "parse_text", build_stage_fingerprint("parse_text", config)
+    )
+    artifacts.write_stage_meta(
+        "manifest_visuals",
+        build_stage_fingerprint(
+            "manifest_visuals", config, visual_domain_profile=parser.visual_domain_profile
+        ),
+    )
 
     # Mock client methods to ensure they are NOT called
     mock_client = MagicMock()
@@ -941,6 +951,7 @@ def test_run_chunked_parse_text_reuses_cached_chunks(tmp_path: Path):
     config = IngestionConfig(
         gemini=GeminiParserConfig(defaults=GeminiDefaultsConfig(model="gemini-3.8-flash"))
     )
+    artifacts.write_stage_meta("parse_text", build_stage_fingerprint("parse_text", config))
 
     mock_client = MagicMock()
     mock_client.upload_file.return_value = "fake_handle"
@@ -1234,6 +1245,9 @@ def test_classify_targeted_page_preview(tmp_path: Path):
     )
     config.gemini.stages.classify.thinking_level = "low"
     config.gemini.stages.classify.thinking_budget = None
+    artifacts.write_stage_meta(
+        "manifest_visuals", build_stage_fingerprint("manifest_visuals", config)
+    )
     manifest = run_classify(mock_client, placeholders, artifacts, config)
     assert manifest is not None
 
@@ -1457,6 +1471,10 @@ def test_localize_visuals_per_page_resumption(tmp_path: Path, mock_config):
         boxes=[VisualBox(id="Fig2", box_2d=[100, 100, 600, 600], found=True)],
     )
 
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint("segment_and_crop_visuals_elements", mock_config),
+    )
     results = run_localize_visuals(mock_client, manifest, artifacts, mock_config)
 
     # Client should only have been called ONCE (for page 2, not page 1)

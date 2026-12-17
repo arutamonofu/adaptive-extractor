@@ -51,6 +51,7 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     parse_single_visual,
 )
 from ae.ingestion.parsers.gemini.stages.render_markdown import (
+    assemble_manifest_markdown,
     collect_entity_artifact_statuses,
     collect_visual_artifact_statuses,
     count_mismatch_flagged_from_markdown,
@@ -488,13 +489,32 @@ class VisualParsingService:
         # Load existing localizations
         localizations: dict[int, PageLocalization] = artifacts.load_all_page_bboxes()
 
-        # Load current markdown text (fallback to stage 01 text.md for context extraction)
+        # Load current markdown text. After parse_visuals invalidation doc.md is
+        # removed, so rebuild the clean Stage 02 stub document before enriching it.
         doc_md_path = artifacts.document_md_path
+        raw_text_md = (
+            artifacts.load_text(artifacts.text_md_path)
+            if artifacts.text_md_path.exists()
+            else ""
+        )
         with get_doc_file_lock(doc_md_path):
-            current_md = artifacts.load_text(doc_md_path) if doc_md_path.exists() else ""
+            if doc_md_path.exists():
+                current_md = artifacts.load_text(doc_md_path)
+            elif artifacts.manifest_enriched_text_path.exists():
+                current_md = artifacts.load_text(artifacts.manifest_enriched_text_path)
+            elif manifest is not None and raw_text_md:
+                current_md = assemble_manifest_markdown(
+                    raw_text_md,
+                    manifest,
+                    caption_map,
+                    artifacts,
+                    include_cached_parses=False,
+                )
+            else:
+                current_md = ""
         context_source_md = current_md
-        if not context_source_md and artifacts.text_md_path.exists():
-            context_source_md = artifacts.load_text(artifacts.text_md_path)
+        if not context_source_md and raw_text_md:
+            context_source_md = raw_text_md
         pending_enrichments: list[tuple[str, str]] = []
 
         records: dict[str, VisualParseRecord] = {}
@@ -1662,124 +1682,135 @@ class VisualParsingService:
         if stage4_touched:
             artifacts.write_stage_meta("parse_visuals", fp_s4)
 
-        # Update summary.json (merging per-document stage deltas without overwriting stage 01/02)
-        if artifacts.summary_json_path.exists():
-            try:
-                with get_doc_file_lock(artifacts.summary_json_path):
+        # Update summary.json (merging per-document stage deltas without overwriting stage 01/02).
+        # Stage 04 invalidation clears render outputs, so recreate the summary when missing.
+        try:
+            with get_doc_file_lock(artifacts.summary_json_path):
+                if artifacts.summary_json_path.exists():
                     sum_data = artifacts.load_json(artifacts.summary_json_path)
                     summary = PipelineSummary.model_validate(sum_data)
-                    parsed_files = sorted(artifacts.parsed_visuals_dir.glob("*.json"))
-                    summary.total_parsed_visuals = len(parsed_files)
-                    total_mismatch_flagged = 0
-                    for rec_file in parsed_files:
-                        v_id = rec_file.stem
-                        if v_id in mismatch_by_visual:
-                            total_mismatch_flagged += mismatch_by_visual[v_id]
-                            continue
-                        elem_files = sorted(artifacts.parsed_elements_dir.glob(f"{v_id}__*.json"))
-                        if elem_files:
-                            elem_mismatch_by_key: dict[tuple[str, str], bool] = {}
-                            for ef in elem_files:
-                                try:
-                                    ef_data = artifacts.load_json(ef)
-                                    for ent_dict in ef_data.get("entities") or []:
-                                        if not isinstance(ent_dict, dict):
-                                            continue
-                                        key = (
-                                            str(ent_dict.get("label", "")),
-                                            str(ent_dict.get("smiles", "")),
-                                        )
-                                        is_mm = (
-                                            ent_dict.get("provenance_status") == "mismatch_flagged"
-                                        )
-                                        elem_mismatch_by_key[key] = (
-                                            elem_mismatch_by_key.get(key, False) or is_mm
-                                        )
-                                except Exception:
-                                    pass
-                            total_mismatch_flagged += sum(
-                                1 for flagged in elem_mismatch_by_key.values() if flagged
+                else:
+                    summary = PipelineSummary()
+                    summary.total_placeholders = len(caption_map)
+                    if manifest is not None:
+                        summary.total_manifest_visuals = len(manifest.visuals)
+                        summary.discarded_placeholder_ids = list(manifest.discarded_ids)
+                        for mv in manifest.visuals:
+                            summary.counts_by_type[mv.type] = (
+                                summary.counts_by_type.get(mv.type, 0) + 1
                             )
-                        else:
+                parsed_files = sorted(artifacts.parsed_visuals_dir.glob("*.json"))
+                summary.total_parsed_visuals = len(parsed_files)
+                total_mismatch_flagged = 0
+                for rec_file in parsed_files:
+                    v_id = rec_file.stem
+                    if v_id in mismatch_by_visual:
+                        total_mismatch_flagged += mismatch_by_visual[v_id]
+                        continue
+                    elem_files = sorted(artifacts.parsed_elements_dir.glob(f"{v_id}__*.json"))
+                    if elem_files:
+                        elem_mismatch_by_key: dict[tuple[str, str], bool] = {}
+                        for ef in elem_files:
                             try:
-                                rec_obj = VisualParseRecord.model_validate(
-                                    artifacts.load_json(rec_file)
-                                )
-                                if rec_obj.mismatch_flagged_count is not None:
-                                    total_mismatch_flagged += rec_obj.mismatch_flagged_count
-                                else:
-                                    total_mismatch_flagged += _count_mismatch_flagged_from_markdown(
-                                        rec_obj.rendered_markdown
+                                ef_data = artifacts.load_json(ef)
+                                for ent_dict in ef_data.get("entities") or []:
+                                    if not isinstance(ent_dict, dict):
+                                        continue
+                                    key = (
+                                        str(ent_dict.get("label", "")),
+                                        str(ent_dict.get("smiles", "")),
+                                    )
+                                    is_mm = (
+                                        ent_dict.get("provenance_status") == "mismatch_flagged"
+                                    )
+                                    elem_mismatch_by_key[key] = (
+                                        elem_mismatch_by_key.get(key, False) or is_mm
                                     )
                             except Exception:
                                 pass
-                    summary.mismatch_flagged_smiles = total_mismatch_flagged
-                    if self._client is not None and hasattr(self._client, "get_all_stage_usage"):
+                        total_mismatch_flagged += sum(
+                            1 for flagged in elem_mismatch_by_key.values() if flagged
+                        )
+                    else:
                         try:
-                            cur_usage = self._client.get_all_stage_usage(doc_id=doc_name)
-                        except TypeError:
-                            cur_usage = self._client.get_all_stage_usage()
-                        if isinstance(cur_usage, dict):
-                            for stage_key, cur_val in cur_usage.items():
-                                if not isinstance(cur_val, StageUsage):
-                                    continue
-                                prev_val = prev_usage.get(stage_key, StageUsage())
-                                d_calls = max(0, cur_val.calls - prev_val.calls)
-                                d_prompt = max(0, cur_val.prompt_tokens - prev_val.prompt_tokens)
-                                d_cached = max(0, cur_val.cached_tokens - prev_val.cached_tokens)
-                                d_cand = max(
-                                    0, cur_val.candidates_tokens - prev_val.candidates_tokens
-                                )
-                                d_reas = max(
-                                    0, cur_val.reasoning_tokens - prev_val.reasoning_tokens
-                                )
-                                d_total = max(0, cur_val.total_tokens - prev_val.total_tokens)
-                                d_cost = max(
-                                    0.0,
-                                    float(getattr(cur_val, "cost_usd", 0.0) or 0.0)
-                                    - float(getattr(prev_val, "cost_usd", 0.0) or 0.0),
-                                )
-                                if d_calls or d_total or d_cost > 0.0:
-                                    existing = summary.stages_usage.get(stage_key, StageUsage())
-                                    existing.calls += d_calls
-                                    existing.prompt_tokens += d_prompt
-                                    existing.cached_tokens += d_cached
-                                    existing.candidates_tokens += d_cand
-                                    existing.reasoning_tokens += d_reas
-                                    existing.total_tokens += d_total
-                                    existing.cost_usd = round(
-                                        float(getattr(existing, "cost_usd", 0.0) or 0.0) + d_cost,
-                                        8,
-                                    )
-                                    summary.stages_usage[stage_key] = existing
-                    summary.cost_usd_total = round(
-                        sum(
-                            float(getattr(u, "cost_usd", 0.0) or 0.0)
-                            for u in summary.stages_usage.values()
-                        ),
-                        8,
-                    )
-                    if self._client is not None and hasattr(self._client, "get_scope_counters"):
-                        cur_c = self._client.get_scope_counters(doc_id=doc_name)
-                        if isinstance(cur_c, dict):
-                            summary.t4_skipped_calls += max(
-                                0,
-                                int(cur_c.get("t4_skipped_calls", 0))
-                                - prev_counters.get("t4_skipped_calls", 0),
+                            rec_obj = VisualParseRecord.model_validate(
+                                artifacts.load_json(rec_file)
                             )
-                            summary.t4_fallback_calls += max(
-                                0,
-                                int(cur_c.get("t4_fallback_calls", 0))
-                                - prev_counters.get("t4_fallback_calls", 0),
+                            if rec_obj.mismatch_flagged_count is not None:
+                                total_mismatch_flagged += rec_obj.mismatch_flagged_count
+                            else:
+                                total_mismatch_flagged += _count_mismatch_flagged_from_markdown(
+                                    rec_obj.rendered_markdown
+                                )
+                        except Exception:
+                            pass
+                summary.mismatch_flagged_smiles = total_mismatch_flagged
+                if self._client is not None and hasattr(self._client, "get_all_stage_usage"):
+                    try:
+                        cur_usage = self._client.get_all_stage_usage(doc_id=doc_name)
+                    except TypeError:
+                        cur_usage = self._client.get_all_stage_usage()
+                    if isinstance(cur_usage, dict):
+                        for stage_key, cur_val in cur_usage.items():
+                            if not isinstance(cur_val, StageUsage):
+                                continue
+                            prev_val = prev_usage.get(stage_key, StageUsage())
+                            d_calls = max(0, cur_val.calls - prev_val.calls)
+                            d_prompt = max(0, cur_val.prompt_tokens - prev_val.prompt_tokens)
+                            d_cached = max(0, cur_val.cached_tokens - prev_val.cached_tokens)
+                            d_cand = max(
+                                0, cur_val.candidates_tokens - prev_val.candidates_tokens
                             )
-                            summary.silent_error_retries += max(
-                                0,
-                                int(cur_c.get("silent_error_retries", 0))
-                                - prev_counters.get("silent_error_retries", 0),
+                            d_reas = max(
+                                0, cur_val.reasoning_tokens - prev_val.reasoning_tokens
                             )
-                    artifacts.save_json(artifacts.summary_json_path, summary)
-            except Exception as e:
-                logger.warning(f"Could not update summary.json: {e}")
+                            d_total = max(0, cur_val.total_tokens - prev_val.total_tokens)
+                            d_cost = max(
+                                0.0,
+                                float(getattr(cur_val, "cost_usd", 0.0) or 0.0)
+                                - float(getattr(prev_val, "cost_usd", 0.0) or 0.0),
+                            )
+                            if d_calls or d_total or d_cost > 0.0:
+                                existing = summary.stages_usage.get(stage_key, StageUsage())
+                                existing.calls += d_calls
+                                existing.prompt_tokens += d_prompt
+                                existing.cached_tokens += d_cached
+                                existing.candidates_tokens += d_cand
+                                existing.reasoning_tokens += d_reas
+                                existing.total_tokens += d_total
+                                existing.cost_usd = round(
+                                    float(getattr(existing, "cost_usd", 0.0) or 0.0) + d_cost,
+                                    8,
+                                )
+                                summary.stages_usage[stage_key] = existing
+                summary.cost_usd_total = round(
+                    sum(
+                        float(getattr(u, "cost_usd", 0.0) or 0.0)
+                        for u in summary.stages_usage.values()
+                    ),
+                    8,
+                )
+                if self._client is not None and hasattr(self._client, "get_scope_counters"):
+                    cur_c = self._client.get_scope_counters(doc_id=doc_name)
+                    if isinstance(cur_c, dict):
+                        summary.t4_skipped_calls += max(
+                            0,
+                            int(cur_c.get("t4_skipped_calls", 0))
+                            - prev_counters.get("t4_skipped_calls", 0),
+                        )
+                        summary.t4_fallback_calls += max(
+                            0,
+                            int(cur_c.get("t4_fallback_calls", 0))
+                            - prev_counters.get("t4_fallback_calls", 0),
+                        )
+                        summary.silent_error_retries += max(
+                            0,
+                            int(cur_c.get("silent_error_retries", 0))
+                            - prev_counters.get("silent_error_retries", 0),
+                        )
+                artifacts.save_json(artifacts.summary_json_path, summary)
+        except Exception as e:
+            logger.warning(f"Could not update summary.json: {e}")
 
         logger.info(f"Parsed {len(records)} visual(s) for '{doc_name}'. Document updated.")
         return records

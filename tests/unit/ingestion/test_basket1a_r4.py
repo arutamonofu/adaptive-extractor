@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pymupdf as fitz
@@ -19,6 +20,7 @@ from ae.core.config.optimization_settings import (
     IngestionConfig,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.client import _CURRENT_DOC_SCOPE, GeminiClient
 from ae.ingestion.parsers.gemini.schemas import (
     AttachmentPoint,
@@ -54,6 +56,33 @@ def _make_mock_fitz(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_doc = MagicMock()
     mock_doc.__getitem__.return_value = mock_page
     monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *a, **kw: mock_doc)
+
+
+def _seed_valid_stage34_metas(
+    artifacts: ArtifactManager,
+    cfg: IngestionConfig,
+    *,
+    visual_domain_profile: Any = None,
+    parse_visuals_subdir: str | None = None,
+) -> None:
+    """Stamp valid Stage 03/04 metadata for pre-seeded fixtures."""
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint(
+            "segment_and_crop_visuals_elements",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+        ),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+            parse_visuals_subdir=parse_visuals_subdir or artifacts.parse_dir.name,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +245,7 @@ def test_service_lazy_client_binds_doc_scope_across_stages_and_threads(
     monkeypatch.setattr(real_client, "generate_structured", _fake_generate_structured)
     monkeypatch.setattr("ae.ingestion.service.GeminiClient", lambda *a, **kw: real_client)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(
         config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir
     )
@@ -422,6 +452,7 @@ def test_service_cross_visual_preserves_unrequested_disk_cache_and_table_element
         ),
     )
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
 
@@ -538,6 +569,7 @@ def test_service_bug2_composite_table_plus_molecule_preserves_table_on_consisten
         )
 
     monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
 
@@ -638,6 +670,7 @@ def test_service_cached_parse_exact_visual_id_regex_prevents_fig1_fig10_collisio
     )
     artifacts.save_text(artifacts.document_md_path, orig_md)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     out = service.parse_visuals(doc_id, ["Fig._1"])
     assert out["Fig._1"].status == "success"
@@ -697,6 +730,7 @@ def test_service_missing_subelement_and_failed_do_not_overwrite_valid_cache(
     (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4 dummy")
     _make_mock_fitz(monkeypatch)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
 
@@ -824,6 +858,7 @@ def test_service_composite_element_context_is_compact_and_unpolluted(
     )
     monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
     service.parse_visuals(doc_id, ["Scheme_1"])
@@ -898,6 +933,11 @@ def test_execution_config_parse_visuals_subdir_validation_and_isolation(tmp_path
         rendered_markdown="| New | Val |\n| :--- | :--- |\n| y | 2 |",
     )
     iso_arts.save_json(iso_arts.parsed_visuals_dir / "Table_1.json", iso_rec)
+    _seed_valid_stage34_metas(
+        iso_arts,
+        iso_cfg,
+        parse_visuals_subdir=iso_arts.parse_dir.name,
+    )
 
     service = VisualParsingService(config=iso_cfg, pdf_dir=tmp_path, ingestion_dir=tmp_path)
     assert service.parse_visuals_subdir == "04_parse_visuals_n1"

@@ -45,6 +45,7 @@ from ae.extraction.client import ExtractionClient
 from ae.extraction.graph import ExtractionGraph
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.parser import GeminiParser
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     AttachmentPoint,
     ChemicalEntity,
@@ -216,6 +217,32 @@ def _seed_stage1_and_stage2_for_visual(
     artifacts.save_json(artifacts.summary_json_path, PipelineSummary(total_manifest_visuals=1))
 
 
+
+
+def _seed_valid_stage34_metas(
+    artifacts: ArtifactManager,
+    cfg: IngestionConfig,
+    *,
+    visual_domain_profile: Any = None,
+    parse_visuals_subdir: str | None = None,
+) -> None:
+    """Stamp valid Stage 03/04 metadata for pre-seeded artifacts."""
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint(
+            "segment_and_crop_visuals_elements", cfg, visual_domain_profile=visual_domain_profile
+        ),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+            parse_visuals_subdir=parse_visuals_subdir or artifacts.parse_dir.name,
+        ),
+    )
+
 def _top_level_import_targets(py_path: Path) -> List[str]:
     """Collect module/symbol strings imported at module top level in a Python file."""
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
@@ -323,6 +350,11 @@ def test_f6_generic_visual_domain_profile_disables_ocsr_rdkit_in_parse_visuals(
         **extra_svc_kwargs,
     )
     service._client = fake_client
+    _seed_valid_stage34_metas(
+        artifacts,
+        settings.ingestion,
+        visual_domain_profile=service.visual_domain_profile,
+    )
 
     records = service.parse_visuals(doc_name, ["Figure_1"])
     assert "Figure_1" in records
@@ -387,6 +419,11 @@ def test_f6_organic_molecules_profile_enables_ocsr_and_rdkit_validation(
         **extra_svc_kwargs,
     )
     service._client = fake_client
+    _seed_valid_stage34_metas(
+        artifacts,
+        settings.ingestion,
+        visual_domain_profile=service.visual_domain_profile,
+    )
 
     records = service.parse_visuals(doc_name, ["Scheme_1"])
     assert records["Scheme_1"].status == "success"
@@ -2924,6 +2961,11 @@ def test_f26_check_cross_visual_label_consistency_preserves_unrequested_cached_d
         ingestion_dir=settings.paths.ingestion_dir,
     )
     service._client = fake_client
+    _seed_valid_stage34_metas(
+        artifacts,
+        settings.ingestion,
+        visual_domain_profile=service.visual_domain_profile,
+    )
     recs = service.parse_visuals(doc_name, ["Visual_B"])
 
     assert "Visual_B" in recs

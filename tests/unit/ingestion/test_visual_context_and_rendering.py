@@ -16,6 +16,7 @@ from ae.core.config.optimization_settings import (
     IngestionConfig,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     AttachmentPoint,
     ChemicalEntity,
@@ -286,6 +287,16 @@ def test_service_passes_local_and_template_context(tmp_path: Path, monkeypatch):
     mock_doc.__getitem__.return_value = mock_page
     monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *args, **kwargs: mock_doc)
 
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint("segment_and_crop_visuals_elements", cfg),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals", cfg, parse_visuals_subdir=artifacts.parse_dir.name
+        ),
+    )
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
 

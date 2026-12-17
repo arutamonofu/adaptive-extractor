@@ -309,6 +309,8 @@ def test_visual_parsing_service_passes_priority_tokens_for_composite_elements(
     import fitz
 
     from ae.core.config.optimization_settings import IngestionConfig
+    from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+    from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
     from ae.ingestion.parsers.gemini.schemas import (
         ElementManifestItem,
         Manifest,
@@ -350,8 +352,20 @@ def test_visual_parsing_service_passes_priority_tokens_for_composite_elements(
     pdf_doc.save(str(pdf_dir / "doc1.pdf"))
     pdf_doc.close()
 
+    cfg = IngestionConfig(ingestion_dir=tmp_path / "ingest")
+    artifacts = ArtifactManager("doc1", base_dir=cfg.ingestion_dir)
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint("segment_and_crop_visuals_elements", cfg),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals", cfg, parse_visuals_subdir=artifacts.parse_dir.name
+        ),
+    )
     svc = VisualParsingService(
-        config=IngestionConfig(),
+        config=cfg,
         ingestion_dir=tmp_path / "ingest",
         pdf_dir=pdf_dir,
     )

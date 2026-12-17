@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pymupdf as fitz
@@ -14,6 +15,7 @@ from ae.core.config.optimization_settings import (
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchItemResult, GeminiClient
 from ae.ingestion.parsers.gemini.parser import GeminiParser
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     ChemicalEntity,
     ElementLocalizationResult,
@@ -45,6 +47,33 @@ from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import
     extract_element_localization_from_decomposition,
 )
 from ae.ingestion.service import VisualParsingService
+
+
+def _seed_valid_stage34_metas(
+    artifacts: ArtifactManager,
+    cfg: IngestionConfig,
+    *,
+    visual_domain_profile: Any = None,
+    parse_visuals_subdir: str | None = None,
+) -> None:
+    """Stamp valid Stage 03/04 metadata for pre-seeded fixtures."""
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint(
+            "segment_and_crop_visuals_elements",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+        ),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+            parse_visuals_subdir=parse_visuals_subdir or artifacts.parse_dir.name,
+        ),
+    )
 
 
 def test_merged_t3_t4_skips_localize_elements_when_boxes_valid(tmp_path: Path, monkeypatch):
@@ -97,6 +126,7 @@ def test_merged_t3_t4_skips_localize_elements_when_boxes_valid(tmp_path: Path, m
     mock_doc.__getitem__.return_value = mock_page
     monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *a, **kw: mock_doc)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = MagicMock()
     res = service.parse_visuals(doc_id, ["Scheme_1"])
@@ -324,6 +354,7 @@ def test_stages_usage_scoped_and_merged_without_overwrite(tmp_path: Path, monkey
     mock_doc.__getitem__.return_value = mock_page
     monkeypatch.setattr("ae.ingestion.service.fitz.open", lambda *a, **kw: mock_doc)
 
+    _seed_valid_stage34_metas(artifacts, cfg)
     service = VisualParsingService(config=cfg, pdf_dir=tmp_path, ingestion_dir=cfg.ingestion_dir)
     service._client = client
     service.parse_visuals(doc_id, ["Table_1"])

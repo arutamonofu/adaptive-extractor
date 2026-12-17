@@ -51,6 +51,7 @@ from ae.extraction.sanity import (
     validate_output_field_validators,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import ChemicalEntity
 from ae.ingestion.parsers.gemini.stages import rdkit_validation
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import OracleFinding
@@ -84,6 +85,33 @@ from tests.unit.e2e_offline.test_tier1_semopt_eval import (
     _seed_pos_neg_artifacts,
     _setup_minimal_semopt_workspace,
 )
+
+
+def _seed_valid_stage34_metas(
+    artifacts: ArtifactManager,
+    cfg: Any,
+    *,
+    visual_domain_profile: Any = None,
+    parse_visuals_subdir: str | None = None,
+) -> None:
+    """Stamp valid Stage 03/04 metadata for pre-seeded fixtures."""
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint(
+            "segment_and_crop_visuals_elements",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+        ),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals",
+            cfg,
+            visual_domain_profile=visual_domain_profile,
+            parse_visuals_subdir=parse_visuals_subdir or artifacts.parse_dir.name,
+        ),
+    )
 
 
 class _T5Rec(BaseModel):
@@ -641,9 +669,9 @@ def test_t5_artifact_stage_meta_corruption_vs_missing_with_fingerprint(
     meta_path = mgr.stage_meta_path("manifest_visuals")
     fp = {"m": "v2"}
 
-    # Missing .stage_meta.json: is_stage_cache_valid=False, legacy has_valid_stage_meta=True
+    # Missing .stage_meta.json: fail-closed for both APIs
     assert mgr.is_stage_cache_valid("manifest_visuals", fingerprint=fp) is False
-    assert mgr.has_valid_stage_meta("manifest_visuals", fingerprint=fp) is True
+    assert mgr.has_valid_stage_meta("manifest_visuals", fingerprint=fp) is False
 
     # Corrupt JSON
     meta_path.write_text("{corrupt", encoding="utf-8")
@@ -1745,8 +1773,10 @@ def test_batch11_adversarial_concurrent_doc_md_writes_service_and_graph(
 
     monkeypatch.setattr(svc_mod, "parse_single_visual", _fake_parse_single)
 
+    cfg = IngestionConfig(ingestion_dir=ing_dir)
+    _seed_valid_stage34_metas(art, cfg)
     svc = VisualParsingService(
-        config=IngestionConfig(ingestion_dir=ing_dir),
+        config=cfg,
         ingestion_dir=ing_dir,
         pdf_dir=pdf_dir,
     )

@@ -60,6 +60,7 @@ from ae.extraction.sanity import (
     validate_structured_output_sanity,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     ChemicalEntity,
     ElementManifestItem,
@@ -202,6 +203,37 @@ def _make_simple_output_model(
 # F1: HITL KEEP_BASELINE & Ruling Hygiene (>= 5 cases)
 # ============================================================================
 
+
+
+def _seed_valid_stage34_metas(
+    artifacts: ArtifactManager,
+    cfg: Any = None,
+    *,
+    visual_domain_profile: Any = None,
+    parse_visuals_subdir: str | None = None,
+    stage3: bool = True,
+    stage4: bool = True,
+) -> None:
+    """Stamp valid Stage 03/04 metadata for pre-seeded fixtures."""
+    if stage3:
+        artifacts.write_stage_meta(
+            "segment_and_crop_visuals_elements",
+            build_stage_fingerprint(
+                "segment_and_crop_visuals_elements",
+                cfg,
+                visual_domain_profile=visual_domain_profile,
+            ),
+        )
+    if stage4:
+        artifacts.write_stage_meta(
+            "parse_visuals",
+            build_stage_fingerprint(
+                "parse_visuals",
+                cfg,
+                visual_domain_profile=visual_domain_profile,
+                parse_visuals_subdir=parse_visuals_subdir or artifacts.parse_dir.name,
+            ),
+        )
 
 def test_f1_empty_rulings_store_returns_empty_string(tmp_path: Path) -> None:
     store = RulingsStore(tmp_path / "rulings.json")
@@ -1371,6 +1403,7 @@ def test_f8_unknown_visual_type_handled_gracefully(tmp_path: Path) -> None:
     )
     art.save_json(art.parsed_visuals_dir / "v_unknown.json", rec)
 
+    _seed_valid_stage34_metas(art)
     svc = VisualParsingService(ingestion_dir=ing_dir)
     records = svc.parse_visuals("doc_01", ["v_unknown"])
     assert records["v_unknown"].rendered_markdown == "Some spectra summary"
@@ -3093,6 +3126,12 @@ def test_f26_cross_visual_label_consistency_preserves_unrequested_cache(
         ingestion_dir=ing_dir,
         parse_visuals_subdir="04_parse_visuals_n1",
     )
+    _seed_valid_stage34_metas(
+        art,
+        settings.ingestion,
+        visual_domain_profile=svc.visual_domain_profile,
+        parse_visuals_subdir="04_parse_visuals_n1",
+    )
     records = svc.parse_visuals("doc_cv", ["fig_1"])
 
     assert "fig_1" in records
@@ -4467,7 +4506,8 @@ def test_batch5_bug022_unresolved_visual_tag_not_cached_and_fails_document(
     assert (arts.chunks_dir / "chunk_1_1.md").exists()
     assert not (arts.chunks_dir / "chunk_2_2.md").exists()
 
-    # Next run via UseCase must NOT skip the failed doc and should reuse page 1 cache
+    # Next run via UseCase must NOT skip the failed doc. Strict fail-closed metadata
+    # invalidation clears the stale Stage 01 chunk cache before regenerating.
     calls_on_retry: list[str] = []
 
     def _gen_text_fixed(contents: list[Any], **kwargs: Any) -> str:
@@ -4496,7 +4536,7 @@ def test_batch5_bug022_unresolved_visual_tag_not_cached_and_fails_document(
     )
     assert resp.success is True
     assert resp.documents_parsed == 1
-    assert len(calls_on_retry) == 1  # Page 1 reused from chunk cache, only page 2 called
+    assert len(calls_on_retry) == 2  # Missing stage meta -> strict cache miss re-runs both pages
     assert '<visual id="Table_2" type="table">' in arts.document_md_path.read_text(encoding="utf-8")
 
 
@@ -6177,6 +6217,12 @@ def test_batch11_bug060_visual_service_client_lock_and_failed_element_cache(
         get_scope_counters=lambda **k: {},
         doc_scope=lambda *a, **k: contextlib.nullcontext(),
     )
+    _seed_valid_stage34_metas(
+        art,
+        svc2.cfg,
+        visual_domain_profile=svc2.visual_domain_profile,
+        stage4=False,
+    )
     recs = svc2.parse_visuals("doc_fail_elem", ["F1"])
     assert recs["F1"].status == "failed"
     assert not elem_cache.exists()
@@ -6885,8 +6931,8 @@ def test_batch13_bug056_stage_meta_vicor_subdir_touched_and_usecase(
     assert fp_base != fp_thresh
     assert fp_base != fp_subdir
 
-    # 2. Legacy Stage 03 cache (no .stage_meta.json) + failed Stage 04 must NOT stamp
-    # .stage_meta.json
+    # 2. Valid Stage 03 meta + missing Stage 04 meta: failed Stage 04 must NOT stamp
+    # .stage_meta.json, and Stage 03 artifacts stay cached.
     pdf_dir = tmp_path / "pdfs"
     pdf_dir.mkdir()
     pdf_path = pdf_dir / "doc_meta.pdf"
@@ -6935,9 +6981,10 @@ def test_batch13_bug056_stage_meta_vicor_subdir_touched_and_usecase(
         get_all_stage_usage=lambda **_kw: {},
         get_scope_counters=lambda **_kw: {},
     )
+    _seed_valid_stage34_metas(am, cfg_base, stage4=False)
     res = svc.parse_visuals("doc_meta", ["Table_1"])
     assert res["Table_1"].status == "failed"
-    assert not am.stage_meta_path("segment_and_crop_visuals_elements").exists()
+    assert am.stage_meta_path("segment_and_crop_visuals_elements").exists()
     assert not am.stage_meta_path("parse_visuals").exists()
 
     # 3. IngestDocumentsUseCase does not skip existing doc.md if Stage 01/02 .stage_meta.json is
@@ -7163,6 +7210,7 @@ def test_batch13_bug058_validate_entities_exception_and_run_parse_visuals_retry(
         get_all_stage_usage=lambda **_kw: {},
         get_scope_counters=lambda **_kw: {},
     )
+    _seed_valid_stage34_metas(am, cfg, stage4=False)
     records = svc.parse_visuals("batch_doc", ["Scheme_1", "Table_1"])
     assert records["Scheme_1"].status == "success"
     assert records["Table_1"].status == "success"

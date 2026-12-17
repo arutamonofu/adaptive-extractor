@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ae.core.utils import atomic_write_json, atomic_write_text
-from ae.ingestion.parsers.gemini.schemas import PageLocalization
+from ae.ingestion.parsers.gemini.schemas import PageLocalization, PipelineSummary
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,31 @@ _STAGE_ALIASES = {
     "classify": "manifest_visuals",
     "segment_and_crop_visuals_atoms": "segment_and_crop_visuals_elements",
 }
+
+# Maps Summary.stages_usage keys (LLM call stage names) to canonical pipeline stages.
+_STAGE_USAGE_OWNERS: dict[str, str] = {
+    "parse_text": "parse_text",
+    "classify": "manifest_visuals",
+    "localize_visuals": "segment_and_crop_visuals_elements",
+    "decompose": "segment_and_crop_visuals_elements",
+    "select_elements_by_hint": "segment_and_crop_visuals_elements",
+    "localize_elements": "segment_and_crop_visuals_elements",
+    "parse_visuals": "parse_visuals",
+    "rdkit_correction": "parse_visuals",
+    "visual_roundtrip_check": "parse_visuals",
+    "visual_roundtrip_repair": "parse_visuals",
+}
+
+
+def _usage_stage_owner(stage_key: str) -> Optional[str]:
+    owner = _STAGE_USAGE_OWNERS.get(stage_key)
+    if owner is not None:
+        return owner
+    # Stage 04 calls are recorded as ``parse_<visual.type>`` (parse_table,
+    # parse_molecular_structure, parse_chart, parse_mixed, parse_microscopy).
+    if stage_key.startswith("parse_") and stage_key != "parse_text":
+        return "parse_visuals"
+    return None
 
 
 class ArtifactManager:
@@ -439,6 +464,8 @@ class ArtifactManager:
             return False
         if not isinstance(data, dict):
             return False
+        if data.get("stage") != canonical:
+            return False
 
         target_version = (
             self.STAGE_META_VERSION if expected_version is None else int(expected_version)
@@ -447,24 +474,23 @@ class ArtifactManager:
         if stored_version != target_version:
             return False
 
-        if fingerprint is not None:
-            expected_hash = self.compute_fingerprint_hash(fingerprint)
-            if "fingerprint_hash" in data:
-                if data["fingerprint_hash"] != expected_hash:
-                    return False
-            elif "fingerprint" in data:
-                if self.compute_fingerprint_hash(data["fingerprint"]) != expected_hash:
-                    return False
-            else:
+        # Fail closed: a fingerprint must match the current expected payload.
+        if fingerprint is None:
+            return False
+        expected_hash = self.compute_fingerprint_hash(fingerprint)
+        if "fingerprint_hash" in data:
+            if data["fingerprint_hash"] != expected_hash:
                 return False
+        elif "fingerprint" in data:
+            if self.compute_fingerprint_hash(data["fingerprint"]) != expected_hash:
+                return False
+        else:
+            return False
 
         return True
 
     def has_valid_stage_meta(self, stage_name: str, fingerprint: Any = None) -> bool:
-        """Validate existing .stage_meta.json without invalidating legacy metadata-free caches."""
-        meta_path = self.stage_meta_path(stage_name)
-        if not meta_path.exists():
-            return True
+        """Strict fail-closed validation of .stage_meta.json for a stage."""
         return self.is_stage_cache_valid(stage_name, fingerprint=fingerprint)
 
     # ------------------------------------------------------------------
@@ -484,6 +510,64 @@ class ArtifactManager:
 
         for s in stages_to_clear:
             self._clear_stage_artifacts(s)
+        self._reset_summary_from_stage(stage_name)
+
+    def _reset_summary_from_stage(self, stage_name: str) -> None:
+        """Drop summary.json metrics owned by invalidated stages only.
+
+        Stage 01/02 (and earlier) telemetry must survive a Stage 03/04 re-run while
+        Stage 03/04 counters are reset so a fresh run does not accumulate on top of
+        stale values.
+        """
+        if not self.summary_json_path.exists():
+            return
+        start_idx = STAGES.index(stage_name)
+        cleared = set(STAGES[start_idx:])
+        if "parse_text" in cleared:
+            try:
+                self.summary_json_path.unlink()
+            except OSError:
+                pass
+            return
+        try:
+            summary = PipelineSummary.model_validate(
+                self.load_json(self.summary_json_path)
+            )
+            for stage_key in list(summary.stages_usage):
+                owner = _usage_stage_owner(stage_key)
+                if owner is not None and STAGES.index(owner) >= start_idx:
+                    del summary.stages_usage[stage_key]
+            if "manifest_visuals" in cleared:
+                summary.total_manifest_visuals = 0
+                summary.counts_by_type = {}
+                summary.discarded_placeholder_ids = []
+            if "segment_and_crop_visuals_elements" in cleared:
+                summary.not_localized_visual_ids = []
+            if "parse_visuals" in cleared:
+                summary.total_parsed_visuals = 0
+                summary.mismatch_flagged_smiles = 0
+                summary.invalid_smiles = []
+                summary.counts_by_status = {}
+                summary.t4_skipped_calls = 0
+                summary.t4_fallback_calls = 0
+                summary.silent_error_retries = 0
+            summary.cost_usd_total = round(
+                sum(
+                    float(getattr(u, "cost_usd", 0.0) or 0.0)
+                    for u in summary.stages_usage.values()
+                ),
+                8,
+            )
+            self.save_json(self.summary_json_path, summary)
+        except Exception as exc:
+            logger.warning(
+                f"Could not preserve summary.json while invalidating '{self.doc_name}' "
+                f"from '{stage_name}': {exc}; removing summary."
+            )
+            try:
+                self.summary_json_path.unlink()
+            except OSError:
+                pass
 
     def _clear_stage_artifacts(self, stage: str) -> None:
         if stage == "parse_text":
@@ -508,7 +592,18 @@ class ArtifactManager:
             self.element_bboxes_dir.mkdir(parents=True, exist_ok=True)
             self.element_crops_dir.mkdir(parents=True, exist_ok=True)
             if self.debug_dir.exists():
-                shutil.rmtree(self.debug_dir)
+                # Keep summary.json so earlier-stage telemetry survives; its
+                # Stage 03/04 sections are cleared in _reset_summary_from_stage.
+                for debug_entry in list(self.debug_dir.iterdir()):
+                    if debug_entry.name == self.summary_json_path.name:
+                        continue
+                    try:
+                        if debug_entry.is_dir():
+                            shutil.rmtree(debug_entry)
+                        else:
+                            debug_entry.unlink()
+                    except OSError:
+                        pass
                 self.debug_dir.mkdir(parents=True, exist_ok=True)
         elif stage == "parse_visuals":
             if self.parse_dir.exists():
@@ -516,6 +611,19 @@ class ArtifactManager:
             self.parse_dir.mkdir(parents=True, exist_ok=True)
             self.parsed_visuals_dir.mkdir(parents=True, exist_ok=True)
             self.parsed_elements_dir.mkdir(parents=True, exist_ok=True)
+            # Stage 04 feeds the rendered Markdown outputs; clear them together
+            # with the parse_visuals cache so stale enrichments cannot survive.
+            # summary.json is rewritten by _reset_summary_from_stage instead of
+            # being deleted, preserving earlier-stage metrics.
+            for render_path in (
+                self.document_md_path,
+                self.visual_entity_status_path,
+            ):
+                if render_path.exists():
+                    try:
+                        render_path.unlink()
+                    except OSError:
+                        pass
 
     # ------------------------------------------------------------------
     # File I/O helpers

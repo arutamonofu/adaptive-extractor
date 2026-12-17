@@ -24,6 +24,7 @@ from ae.ingestion.parsers.gemini.schemas import (
     VisualDecomposition,
     VisualParseRecord,
 )
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.stages.parse_visuals import compose_parse_prompt
 from ae.ingestion.parsers.gemini.stages.render_markdown import render_composite_block
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import _compute_target_dpi
@@ -44,6 +45,23 @@ def mock_ingestion_config(tmp_path):
         ),
     )
 
+
+
+
+def _seed_valid_stage_meta(artifacts: ArtifactManager, cfg: IngestionConfig) -> None:
+    """Stamp valid Stage 03/04 metadata so pre-seeded fixtures count as cache hits."""
+    artifacts.write_stage_meta(
+        "segment_and_crop_visuals_elements",
+        build_stage_fingerprint("segment_and_crop_visuals_elements", cfg),
+    )
+    artifacts.write_stage_meta(
+        "parse_visuals",
+        build_stage_fingerprint(
+            "parse_visuals",
+            cfg,
+            parse_visuals_subdir=artifacts.parse_dir.name,
+        ),
+    )
 
 def test_make_visual_parsing_tool_signature():
     service = MagicMock(spec=VisualParsingService)
@@ -86,6 +104,7 @@ def test_service_cached_parse(tmp_path, mock_ingestion_config):
         rendered_markdown="| A | B |\n|---|---|\n| 1 | 2 |",
     )
     (parsed_visuals_dir / "Table_1.json").write_text(rec.model_dump_json(), encoding="utf-8")
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
 
     # Put a markdown file with manifest stub
     doc_md = artifacts.document_md_path
@@ -660,6 +679,7 @@ def test_service_single_visual_failure_preserves_stub_and_marks_failed(
         VisualDecomposition(mode="single", single_type="table"),
     )
 
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
     monkeypatch.setattr(
         "ae.ingestion.service.parse_single_visual",
         lambda *args, **kwargs: TableParseResult(status="failed", content=""),
@@ -732,6 +752,8 @@ def test_service_composite_failed_element_remains_unparsed(
         artifacts.element_bboxes_dir / "Fig_1.json",
         ElementLocalizationResult(boxes=[]),
     )
+
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
 
     def _mock_parse(client, elem_mv, *args, **kwargs):
         if elem_mv.id == "panel_a":
@@ -824,6 +846,8 @@ def test_service_populates_mismatch_flagged_smiles_in_summary(
         artifacts.element_bboxes_dir / "Scheme_2.json",
         ElementLocalizationResult(boxes=[]),
     )
+
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
 
     def _mock_parse(client, mv, *args, **kwargs):
         if mv.id == "Scheme_1":
@@ -1013,6 +1037,7 @@ def test_service_cross_visual_consistency_updates_caches_markdown_and_summary(
             ]
         )
 
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
     monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
     (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4 dummy")
     import pymupdf as fitz
@@ -1121,6 +1146,7 @@ def test_service_enriches_element_context_with_element_callouts(
         captured_ctx.append(context)
         return MolecularParseResult(entities=[ChemicalEntity(label="37-39", smiles="CCO")])
 
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
     monkeypatch.setattr("ae.ingestion.service.parse_single_visual", _mock_parse)
     (tmp_path / f"{doc_id}.pdf").write_bytes(b"%PDF-1.4 dummy")
     import pymupdf as fitz
@@ -1257,6 +1283,7 @@ def test_bug063_mismatch_reload_handles_parens_colons_and_composite_element_orde
         artifacts.decompositions_dir / "Scheme_3.json",
         VisualDecomposition(mode="single", single_type="molecular_structure"),
     )
+    _seed_valid_stage_meta(artifacts, mock_ingestion_config)
     monkeypatch.setattr(
         "ae.ingestion.service.parse_single_visual",
         lambda *_a, **_kw: MolecularParseResult(

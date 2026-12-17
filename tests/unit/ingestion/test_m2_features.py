@@ -150,7 +150,7 @@ def test_f7_stage_meta_fingerprint_invalidation_and_corrupt_meta(tmp_path: Path)
 
     am.save_json(am.manifest_json_path, {"visuals": [], "discarded_ids": []})
     assert not am.is_stage_cache_valid("manifest_visuals", fingerprint=fp_a)
-    assert am.has_valid_stage_meta("manifest_visuals", fp_a)  # legacy pre-meta tolerance
+    assert not am.has_valid_stage_meta("manifest_visuals", fp_a)  # fail-closed without meta
 
     am.write_stage_meta("manifest_visuals", fp_a)
     assert am.is_stage_cache_valid("manifest_visuals", fingerprint=fp_a)

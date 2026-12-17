@@ -19,6 +19,7 @@ from ae.core.exceptions import GeminiMaxTokensError
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchItemResult, GeminiClient
 from ae.ingestion.parsers.gemini.parser import GeminiParser
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     Manifest,
     ManifestVisual,
@@ -397,6 +398,9 @@ def test_get_required_pages_case_insensitive_and_batch_spec_shared(tmp_path: Pat
     for p in (1, 3, 4, 5):
         (artifacts.pages_dir / f"p{p}.png").write_bytes(b"png")
     cfg = IngestionConfig()
+    artifacts.write_stage_meta(
+        "manifest_visuals", build_stage_fingerprint("manifest_visuals", cfg)
+    )
     spec = build_manifest_visuals_batch_spec(phs, artifacts, cfg, total_pages=5)
     assert spec is not None
     assert "=== Page 3 ===" in spec.contents
