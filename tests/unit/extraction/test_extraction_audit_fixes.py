@@ -1373,3 +1373,31 @@ def test_domain_reminder_allows_immediate_second_finalize_without_tool(tmp_path)
         assert not res.get("tool_results")
     finally:
         unregister_extraction_tool(tool_name)
+
+
+def test_schema_summary_description_truncation_threshold_and_word_boundary(tmp_path):
+    desc_600 = " ".join(["words", *(["word"] * 119)])
+    assert len(desc_600) == 600
+    desc_long = " ".join(f"tok{i:03d}" for i in range(200))
+    assert len(desc_long) > 800
+
+    class _DescriptionOutput(BaseModel):
+        short_field: str = Field(description=desc_600)
+        long_field: str = Field(description=desc_long)
+
+    graph = ExtractionGraph(
+        llm=MagicMock(),
+        output_model=_DescriptionOutput,
+        ingestion_dir=tmp_path,
+        include_schema_descriptions=True,
+    )
+    summary = graph._format_schema_summary(include_descriptions=True)
+    assert desc_600 in summary
+    assert desc_long not in summary
+    long_line = next(line for line in summary.splitlines() if "`long_field`" in line)
+    displayed = long_line.split(": ", 1)[1]
+    assert displayed.endswith("...")
+    truncated_prefix = displayed[:-3]
+    assert len(truncated_prefix) <= 800
+    assert desc_long.startswith(truncated_prefix)
+    assert desc_long[len(truncated_prefix) : len(truncated_prefix) + 1] == " "

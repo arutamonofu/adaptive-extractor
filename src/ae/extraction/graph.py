@@ -1438,7 +1438,13 @@ class ExtractionGraph:
             desc: Optional[str] = None
             if isinstance(raw_desc, str) and raw_desc.strip():
                 clean_desc = re.sub(r"\s+", " ", raw_desc.strip())
-                desc = clean_desc if len(clean_desc) <= 500 else clean_desc[:497] + "..."
+                if len(clean_desc) <= 800:
+                    desc = clean_desc
+                else:
+                    truncated = clean_desc[:797]
+                    if " " in truncated:
+                        truncated = truncated.rsplit(" ", 1)[0]
+                    desc = truncated.rstrip() + "..."
 
             if not is_required and not has_default and not constraint_parts and not desc:
                 plain_optional_names.append(f"`{name}`")
