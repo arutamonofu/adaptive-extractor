@@ -79,9 +79,9 @@ ingestion:
     # Stage 5 (T3): Decomposition of composite figures into elementary sub-panels
     decompose:
       model:
-        provider: "api"
-        model: "z-ai/glm-5.3-flash"
-        temperature: 0.0
+        provider: "gemini"
+        model: "gemini-3.8-flash"
+        temperature: 1.0
         max_output_tokens: 32768
         media_resolution: "high"
         thinking_level: "medium"

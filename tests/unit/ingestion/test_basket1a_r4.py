@@ -99,9 +99,12 @@ def test_ingestion_yaml_stage03_04_deterministic_temperatures_and_subdir():
     assert cfg.stages.parse_text.model.temperature == 1.0
     assert cfg.stages.classify.model.temperature == 1.0
 
-    # Stage 03-04 deterministic
+    # Stage 03-04 deterministic (Stage 03 decompose fixed to Gemini temp=1.0 after A/B test)
     assert cfg.stages.localize.model.temperature == 0.0
-    assert cfg.stages.decompose.model.temperature == 0.0
+    assert cfg.stages.decompose.model.provider == "gemini"
+    assert cfg.stages.decompose.model.model == "gemini-3.8-flash"
+    assert cfg.stages.decompose.model.temperature == 1.0
+    assert cfg.stages.decompose.model.thinking_level == "medium"
     assert cfg.stages.parse_visuals.table.model.temperature == 0.0
     assert cfg.stages.parse_visuals.chart.model.temperature == 0.0
     assert cfg.stages.parse_visuals.molecule.model.temperature == 0.0

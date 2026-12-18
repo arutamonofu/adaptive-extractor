@@ -431,3 +431,16 @@ def test_stage04_fingerprint_hashes_both_molecular_prompt_files() -> None:
             assert hashes[key] == expected
     assert fp_org["visual_domain_profile"] != fp_coord["visual_domain_profile"]
     assert fp_org != fp_coord
+
+
+def test_ingestion_yaml_stage03_decompose_gemini_settings() -> None:
+    import yaml
+
+    yaml_path = Path(__file__).resolve().parents[3] / "config" / "ingestion.yaml"
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    cfg = IngestionConfig.model_validate(raw["ingestion"])
+    dec = cfg.stages.decompose.model
+    assert dec.provider == "gemini"
+    assert dec.model == "gemini-3.8-flash"
+    assert dec.temperature == 1.0
+    assert dec.thinking_level == "medium"
