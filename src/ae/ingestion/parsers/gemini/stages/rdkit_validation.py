@@ -1843,6 +1843,12 @@ def validate_and_correct_entities(
                     for exp_f in candidate_formulas
                 ):
                     continue
+            if _drops_metal_center(
+                ent.smiles,
+                can,
+                allow_coordination_complexes=allow_coordination_complexes,
+            ):
+                continue
             replacements[ent.smiles] = can
             ent.smiles = can
             ent.smiles_valid = True

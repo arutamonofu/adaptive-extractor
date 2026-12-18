@@ -1014,6 +1014,42 @@ def test_correction_metal_loss_gate_allows_metal_free_origin(no_opsin):
     assert "metal_loss" not in (ent.oracle_notes or "")
 
 
+def test_deterministic_override_rejects_metal_center_loss(monkeypatch):
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1.C(C)(C)(C)(C)(C)"
+    finding = OracleFinding(
+        label="1",
+        provenance_status="mismatch_flagged",
+        passed=False,
+        expected_smiles="N1CCNCCNCC1",
+        connectivity_conflict=True,
+    )
+    monkeypatch.setattr(
+        rdkit_validation,
+        "_call_verify_oracle",
+        lambda entities, **kwargs: [finding],
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    ent = ChemicalEntity(label="1", smiles=old_smiles)
+    updated, replacements = validate_and_correct_entities(
+        entities=[ent],
+        crop_paths=[],
+        client=None,
+        config=_default_config(),
+        max_attempts=0,
+        context="",
+        visual_domain_profile=profile,
+    )
+    result = updated[0]
+    assert result.smiles == old_smiles
+    assert result.smiles_valid is False
+    assert replacements == {}
+    assert "overridden from prose IUPAC heading" not in (result.oracle_notes or "")
+
+
 @pytest.mark.parametrize(
     ("smiles", "expected_fragment"),
     [
