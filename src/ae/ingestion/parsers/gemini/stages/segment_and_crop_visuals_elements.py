@@ -822,7 +822,8 @@ def select_elements_by_hint(
             stage_name="select_elements_by_hint",
             model=model,
             temperature=temperature,
-            max_output_tokens=500,
+            max_output_tokens=2048,
+            thinking_level="minimal",
             **prov_kw,
         )
         valid_selected = [eid for eid in res.selected_element_ids if eid in elem_id_set]

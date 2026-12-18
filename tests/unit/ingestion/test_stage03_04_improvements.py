@@ -29,6 +29,7 @@ from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     ChemicalEntity,
     ElementManifestItem,
+    ElementSelectionResult,
     ManifestVisual,
     MolecularParseResult,
     TableParseResult,
@@ -61,6 +62,7 @@ from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import
     crop_elements,
     decompose_visual,
     detect_border_touch,
+    select_elements_by_hint,
 )
 
 
@@ -81,6 +83,38 @@ def _cfg() -> IngestionConfig:
     return IngestionConfig(
         gemini=GeminiParserConfig(defaults=GeminiDefaultsConfig(model="gemini-3.8-flash"))
     )
+
+
+def test_select_elements_by_hint_forwards_minimal_thinking_and_sufficient_max_tokens() -> None:
+    cfg = _cfg()
+    elements = [
+        ElementManifestItem(
+            element_id="mol_a",
+            type="molecular_structure",
+            label="A",
+            description="Scaffold A",
+        ),
+        ElementManifestItem(
+            element_id="mol_b",
+            type="molecular_structure",
+            label="B",
+            description="Scaffold B",
+        ),
+    ]
+    mock_client = MagicMock()
+    mock_client.generate_structured.return_value = ElementSelectionResult(
+        selected_element_ids=["mol_b"]
+    )
+
+    selected = select_elements_by_hint(
+        mock_client, "Scheme_1", elements, "inhibitory activity against MRSA", cfg
+    )
+
+    assert selected == ["mol_b"]
+    kwargs = mock_client.generate_structured.call_args.kwargs
+    assert kwargs["thinking_level"] == "minimal"
+    assert kwargs["max_output_tokens"] >= 2048
+    assert kwargs["temperature"] == cfg.gemini.stages.decompose.model.temperature
 
 
 def test_compute_crop_padding_uses_bbox_and_clips_to_page() -> None:
