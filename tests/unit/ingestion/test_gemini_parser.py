@@ -1880,15 +1880,69 @@ def test_client_safety_fallback_cache_is_scoped_per_model(monkeypatch, caplog):
 
     assert seen_by_model["model_A"] == ["BLOCK_NONE", "BLOCK_ONLY_HIGH", "BLOCK_ONLY_HIGH"]
     assert seen_by_model["model_B"] == ["BLOCK_NONE"]
-    assert client._resolved_safety_thresholds == {"model_A": "BLOCK_ONLY_HIGH"}
+    assert client._resolved_safety_thresholds == {"model_a": "BLOCK_ONLY_HIGH"}
     fallback_warnings = [
         rec
         for rec in caplog.records
         if "BLOCK_NONE" in rec.getMessage() and "BLOCK_ONLY_HIGH" in rec.getMessage()
     ]
     assert len(fallback_warnings) == 1
-    assert "model_A" in fallback_warnings[0].getMessage()
-    assert "model_B" not in fallback_warnings[0].getMessage()
+    assert "model_a" in fallback_warnings[0].getMessage()
+    assert "model_b" not in fallback_warnings[0].getMessage()
+
+
+def test_client_safety_fallback_cache_normalizes_model_names(monkeypatch, caplog):
+    client = GeminiClient(
+        GeminiParserConfig(max_retries=1, retry_delay=0.0), api_key="test_key"
+    )
+    sdk = MagicMock()
+    seen_calls: list[tuple[str, str]] = []
+
+    def _generate_content(*, model, contents, config):
+        threshold = _config_threshold(config)
+        seen_calls.append((model, threshold))
+        if threshold == "BLOCK_NONE":
+            raise ValueError("400 INVALID_ARGUMENT: safety_settings BLOCK_NONE rejected")
+        return _gemini_response(finish_reason="STOP", text="ok")
+
+    sdk.models.generate_content.side_effect = _generate_content
+    client._client = sdk
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    with caplog.at_level("WARNING"):
+        assert (
+            client.generate_text(
+                ["first"], stage_name="extract", model="models/gemini-3.8-flash"
+            )
+            == "ok"
+        )
+        assert (
+            client.generate_text(
+                ["second"], stage_name="extract", model="gemini-3.8-flash"
+            )
+            == "ok"
+        )
+        assert (
+            client.generate_text(
+                ["third"], stage_name="extract", model="  MODELS/Gemini-3.8-Flash  "
+            )
+            == "ok"
+        )
+
+    assert seen_calls == [
+        ("models/gemini-3.8-flash", "BLOCK_NONE"),
+        ("models/gemini-3.8-flash", "BLOCK_ONLY_HIGH"),
+        ("gemini-3.8-flash", "BLOCK_ONLY_HIGH"),
+        ("  MODELS/Gemini-3.8-Flash  ", "BLOCK_ONLY_HIGH"),
+    ]
+    assert client._resolved_safety_thresholds == {"gemini-3.8-flash": "BLOCK_ONLY_HIGH"}
+    fallback_warnings = [
+        rec
+        for rec in caplog.records
+        if "BLOCK_NONE" in rec.getMessage() and "BLOCK_ONLY_HIGH" in rec.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
+    assert "gemini-3.8-flash" in fallback_warnings[0].getMessage()
 
 
 def test_client_safety_fallback_cache_thread_safe_per_model(monkeypatch, caplog):
@@ -1922,7 +1976,7 @@ def test_client_safety_fallback_cache_thread_safe_per_model(monkeypatch, caplog)
             )
 
     assert results == [f"ok-{m}" for m in models]
-    assert client._resolved_safety_thresholds == {"model_A": "BLOCK_ONLY_HIGH"}
+    assert client._resolved_safety_thresholds == {"model_a": "BLOCK_ONLY_HIGH"}
     assert set(seen_by_model["model_B"]) == {"BLOCK_NONE"}
     assert set(seen_by_model["model_A"]) <= {"BLOCK_NONE", "BLOCK_ONLY_HIGH"}
     fallback_warnings = [
@@ -1931,7 +1985,7 @@ def test_client_safety_fallback_cache_thread_safe_per_model(monkeypatch, caplog)
         if "BLOCK_NONE" in rec.getMessage() and "BLOCK_ONLY_HIGH" in rec.getMessage()
     ]
     assert len(fallback_warnings) == 1
-    assert "model_A" in fallback_warnings[0].getMessage()
+    assert "model_a" in fallback_warnings[0].getMessage()
 
 
 def test_client_non_safety_400_uses_normal_error_path(monkeypatch):

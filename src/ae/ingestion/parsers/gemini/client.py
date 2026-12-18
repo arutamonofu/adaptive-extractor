@@ -391,7 +391,7 @@ class GeminiClient:
         return "BLOCK_NONE"
 
     def _safety_threshold_key(self, model_name: Optional[str] = None) -> str:
-        return (model_name or self._default_model).strip()
+        return (model_name or self._default_model).strip().lower().removeprefix("models/")
 
     def _get_safety_threshold(self, model_name: Optional[str] = None) -> str:
         key = self._safety_threshold_key(model_name)
