@@ -11,6 +11,7 @@ from ae.core.config.optimization_settings import (
     IngestionConfig,
 )
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
+from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
     ChartParseResult,
     ChemicalEntity,
@@ -24,10 +25,15 @@ from ae.ingestion.parsers.gemini.schemas import (
     VisualDecomposition,
     VisualParseRecord,
 )
-from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
-from ae.ingestion.parsers.gemini.stages.parse_visuals import compose_parse_prompt
+from ae.ingestion.parsers.gemini.stages.parse_visuals import (
+    compose_parse_prompt,
+    parse_single_visual,
+)
 from ae.ingestion.parsers.gemini.stages.render_markdown import render_composite_block
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import _compute_target_dpi
+from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
+    detect_visual_parse_silent_error,
+)
 from ae.ingestion.service import VisualParsingService
 from ae.ingestion.tool import make_visual_parsing_tool
 
@@ -1312,7 +1318,99 @@ def test_bug063_mismatch_reload_handles_parens_colons_and_composite_element_orde
     assert loaded.mismatch_flagged_smiles == 4
 
 
+def test_silent_guard_detects_truncated_smiles_and_missing_panels() -> None:
+    truncated_result = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label="A", smiles="CCO"),
+            ChemicalEntity(label="B", smiles="CCN"),
+            ChemicalEntity(label="C", smiles="COCCCP(C)->[Tc+]1???"),
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            truncated_result,
+            "molecular_structure",
+            description="Coordination complexes A–E with ligands",
+        )
+        == "truncated_molecular_smiles"
+    )
+
+    incomplete_result = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label="A", smiles="CCO"),
+            ChemicalEntity(label="B", smiles="CCN"),
+            ChemicalEntity(label="C", smiles="CCC"),
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            incomplete_result,
+            "molecular_structure",
+            description="Coordination complexes A–E with ligands",
+        )
+        == "incomplete_molecular_panels"
+    )
+
+    complete_result = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label=label, smiles="CCO") for label in ("A", "B", "C", "D", "E")
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            complete_result,
+            "molecular_structure",
+            description="Coordination complexes A–E with ligands",
+        )
+        is None
+    )
+
+    markush_series = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="2a", smiles="CCO")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            markush_series,
+            "molecular_structure",
+            description="Markush series 2a–2l",
+        )
+        is None
+    )
 
 
+def test_silent_guard_retry_does_not_replace_with_fewer_valid_entities(
+    mock_ingestion_config,
+) -> None:
+    cfg = mock_ingestion_config
+    cfg.stages.parse_visuals.molecule.validation.validate_rdkit = False
+    cfg.execution.silent_error_guard = True
+    original = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label="A", smiles="CCO"),
+            ChemicalEntity(label="B", smiles="CCN"),
+            ChemicalEntity(label="C", smiles="CCO???"),
+        ],
+    )
+    retry = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO")],
+    )
+    client = MagicMock()
+    client.generate_structured.side_effect = [original, retry]
+    visual = ManifestVisual(
+        id="Figure_3",
+        type="molecular_structure",
+        pages=[1],
+        description="Coordination complexes A–E",
+    )
 
+    result = parse_single_visual(client, visual, [], "Complexes A–E", cfg)
 
+    assert client.generate_structured.call_count == 2
+    assert result is original
+    assert len(result.entities) == 3

@@ -24,6 +24,10 @@ _TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.DOTALL | re.IGNORECASE)
 
 _INVIS_CHARS_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
 
+_PANEL_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z])\s*[\u2013\u2014\u2212-]\s*([A-Z])(?![A-Za-z0-9])"
+)
+
 _BOILERPLATE_HEADING_RE = re.compile(
     r"^(?:[■●•▪▫◆◇*]\s*)?(?:#{1,6}\s+)?(?:\d+(?:\.\d+)*\.?\s+)?(?:"
     r"references|bibliography|notes\s+and\s+references|"
@@ -352,9 +356,50 @@ def detect_manifest_silent_error(
     return None
 
 
+def _has_truncated_smiles(smiles: str) -> bool:
+    if not smiles:
+        return False
+    if "???" in smiles:
+        return True
+    paren_depth = 0
+    bracket_depth = 0
+    for ch in smiles:
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+    return paren_depth > 0 or bracket_depth > 0
+
+
+def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> set[str]:
+    labels: set[str] = set()
+    for text in (caption or "", description or ""):
+        for match in _PANEL_RANGE_RE.finditer(text):
+            start = ord(match.group(1))
+            end = ord(match.group(2))
+            if end < start:
+                start, end = end, start
+            size = end - start + 1
+            if 3 <= size <= 26:
+                labels.update(chr(code) for code in range(start, end + 1))
+    return labels
+
+
+def _molecular_entity_panel(label: Any) -> Optional[str]:
+    match = re.match(r"^\s*\(?([A-Za-z])(?![A-Za-z0-9])", str(label or ""))
+    return match.group(1).upper() if match else None
+
+
 def detect_visual_parse_silent_error(
     result: Any,
     visual_type: str,
+    *,
+    caption: Optional[str] = None,
+    description: Optional[str] = None,
 ) -> Optional[str]:
     """Detect silent parsing failures in a Stage 4 visual parse response.
 
@@ -418,5 +463,19 @@ def detect_visual_parse_silent_error(
         entities = getattr(result, "entities", None)
         if not entities:
             return "empty_molecular_entities"
+        for ent in entities:
+            smiles = str(getattr(ent, "smiles", "") or "").strip()
+            if _has_truncated_smiles(smiles):
+                return "truncated_molecular_smiles"
+        panel_labels = _panel_range_labels(caption, description)
+        if panel_labels and len(entities) < len(panel_labels):
+            present = {
+                panel
+                for ent in entities
+                if (panel := _molecular_entity_panel(getattr(ent, "label", None)))
+                in panel_labels
+            }
+            if panel_labels - present:
+                return "incomplete_molecular_panels"
 
     return None

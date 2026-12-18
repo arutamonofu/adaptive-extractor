@@ -29,6 +29,7 @@ from ae.ingestion.parsers.gemini.schemas import (
 )
 from ae.ingestion.parsers.gemini.stages.context import extract_local_text_context
 from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
+    _has_truncated_smiles,
     detect_visual_parse_silent_error,
 )
 
@@ -44,6 +45,16 @@ VisualParseResult = Union[
 def _read_prompt(name: str) -> str:
     path = Path(__file__).resolve().parent.parent / "prompts" / "04_parse_visuals" / name
     return path.read_text(encoding="utf-8")
+
+
+def _usable_molecular_entity_count(result: Any) -> int:
+    entities = getattr(result, "entities", None) or []
+    count = 0
+    for ent in entities:
+        smiles = str(getattr(ent, "smiles", "") or "").strip()
+        if smiles and not _has_truncated_smiles(smiles):
+            count += 1
+    return count
 
 
 _COORDINATION_PROMPT_FRAGMENT = "molecular_structure_coordination.txt"
@@ -344,7 +355,14 @@ def parse_single_visual(
         return MolecularParseResult(status="failed")
 
     if silent_guard:
-        err_reason = detect_visual_parse_silent_error(res, visual.type)
+        visual_caption = getattr(visual, "caption", None)
+        visual_description = getattr(visual, "description", None)
+        err_reason = detect_visual_parse_silent_error(
+            res,
+            visual.type,
+            caption=visual_caption,
+            description=visual_description,
+        )
         if err_reason:
             base_temp = getattr(stage_cfg, "temperature", None)
             retry_temp = max(float(base_temp), 0.5) if isinstance(base_temp, (int, float)) else 0.5
@@ -371,8 +389,22 @@ def parse_single_visual(
                     **prov_kw,
                     **sys_kw,
                 )
-                if detect_visual_parse_silent_error(retry_res, visual.type) is None:
-                    res = retry_res
+                retry_reason = detect_visual_parse_silent_error(
+                    retry_res,
+                    visual.type,
+                    caption=visual_caption,
+                    description=visual_description,
+                )
+                if retry_reason is None:
+                    keep_retry = True
+                    if isinstance(res, MolecularParseResult) and isinstance(
+                        retry_res, MolecularParseResult
+                    ):
+                        keep_retry = _usable_molecular_entity_count(
+                            retry_res
+                        ) >= _usable_molecular_entity_count(res)
+                    if keep_retry:
+                        res = retry_res
             except Exception as retry_exc:
                 logger.warning(f"Silent-Error Guard retry failed for '{visual.id}': {retry_exc}")
 

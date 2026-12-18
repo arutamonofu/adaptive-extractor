@@ -433,3 +433,57 @@ def test_bug057_select_callout_paragraphs_priority_budget_and_dedup():
     assert _select_callout_paragraphs([para_3], ["3"], max_callout_chars=0) == []
     assert _select_callout_paragraphs([para_3], ["3"], max_callout_chars=-10) == []
 
+
+def test_in_text_callouts_filter_other_visual_references_on_abram2006() -> None:
+    from ae.ingestion.parsers.gemini.stages.context import _build_visual_mention_pattern
+
+    root = Path(__file__).resolve().parents[3]
+    doc_path = (
+        root
+        / "data"
+        / "interim"
+        / "ab_decompose_test"
+        / "scratch_cache"
+        / "abram2006"
+        / "02_manifest_visuals"
+        / "manifest_enriched_text.md"
+    )
+    if doc_path.exists():
+        doc_md = doc_path.read_text(encoding="utf-8")
+    else:
+        # Minimal equivalent excerpt if ignored interim data is unavailable.
+        doc_md = (
+            "Complexes of $^{99\\text{m}}\\text{Tc}$ with phosphonate ligands are widely used. "
+            "One example, methylenediphosphonate (MDP), is shown in Figure 1, but also "
+            "derivatives such as HMDP are in routine use.\n\n"
+            "The resulting $^{99\\text{m}}$Tc-MIBI complex (Figure 3A) can be synthesized. "
+            "The myocardial uptake of [$^{99\\text{m}}$Tc(MIBI)$_{6}$]$^{+}$ is high.\n\n"
+            '<visual id="Figure_3">\nFigure 3. Heart-seeking complexes.\n</visual>'
+        )
+
+    caption = "Figure 3. Heart-seeking $^{99\\text{m}}$Tc complexes."
+    description = (
+        "2D structures of heart-seeking 99mTc complexes A–E, including cationic "
+        "[99mTc(MIBI)6]+, phosphine (A), isocyanide (B), dioxotetradentate (C) and "
+        "chlorochelate (D) frameworks."
+    )
+    ctx = extract_local_text_context(
+        doc_md,
+        "Figure_3",
+        caption_map={"Figure_3": caption},
+        description=description,
+    )
+    callout_body = ctx.split("In-text callouts:\n", 1)[1] if "In-text callouts:" in ctx else ""
+    assert "methylenediphosphonate (MDP)" not in callout_body
+    assert "shown in Figure 1" not in callout_body
+
+    pattern = _build_visual_mention_pattern("Figure_3")
+    assert pattern is not None
+    assert pattern.search("Figure 3") is not None
+    assert pattern.search("Fig. 3") is not None
+    assert pattern.search("Figure 3A–E") is not None
+    assert pattern.search("Figure 3D") is not None
+    assert pattern.search("Figure 1") is None
+    assert pattern.search("Figure 30") is None
+    assert pattern.search("3") is None
+

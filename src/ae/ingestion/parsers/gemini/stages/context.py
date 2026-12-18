@@ -66,10 +66,30 @@ def _build_visual_mention_pattern(visual_id: str) -> Optional[re.Pattern[str]]:
 
     if rest:
         tail = r"[\s._-]+".join(re.escape(p) for p in rest)
-        pattern = rf"\b{head}[\s._-]*{tail}\b"
+        if rest[-1].isdigit():
+            # Allow attached panel suffixes such as "Figure 3A–E" or "Fig. 3D",
+            # while rejecting longer figure numbers like "Figure 30".
+            panel_suffix = r"(?:[A-Za-z](?:\s*[–—,-]\s*[A-Za-z0-9]+)*)?"
+            pattern = rf"\b{head}[\s._-]*{tail}(?![0-9]){panel_suffix}\b"
+        else:
+            pattern = rf"\b{head}[\s._-]*{tail}\b"
     else:
         pattern = rf"\b{head}\b"
     return re.compile(pattern, re.IGNORECASE)
+
+
+_VISUAL_REFERENCE_RE = re.compile(
+    r"\b(?:Figure|Fig\.?|Scheme|Table|Chart|Plot|Diagram)\s*"
+    r"[A-Z]?\d+[A-Za-z]?(?:\s*[–—,-]\s*[A-Za-z0-9]+)?\b",
+    re.IGNORECASE,
+)
+
+
+def _references_other_visual(paragraph: str, target_pattern: Optional[re.Pattern[str]]) -> bool:
+    """True when a paragraph explicitly cites a visual other than the target one."""
+    if not _VISUAL_REFERENCE_RE.search(paragraph):
+        return False
+    return target_pattern is None or not target_pattern.search(paragraph)
 
 
 def _trim_before(text: str, max_chars: int) -> tuple[str, bool]:
@@ -544,8 +564,13 @@ def extract_local_text_context(
             extra_tokens or priority_tokens or not visual_id.lower().startswith("unlabeled")
         ):
             already_included = window_text + "\n" + "\n".join(ref_paras)
+            callout_candidates = [
+                p_clean
+                for p_clean in paragraphs
+                if not _references_other_visual(p_clean, mention_re)
+            ]
             callout_paras = _select_callout_paragraphs(
-                paragraphs,
+                callout_candidates,
                 compound_tokens,
                 already_included=already_included,
                 max_callout_chars=max_callout_chars,
