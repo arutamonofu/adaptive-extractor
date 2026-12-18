@@ -1193,11 +1193,19 @@ def _expand_clip_rect_for_border_touch(
     *,
     expand_x: float,
     expand_y: float,
+    same_element_rects: list[fitz.Rect] | None = None,
 ) -> tuple[fitz.Rect, dict[str, str]]:
-    """Expand touched sides one step, clipped to parent and stopped before siblings."""
+    """Expand touched sides one step, clipped to parent and stopped before siblings.
+
+    Foreign siblings keep the safety gap, while other parts of the same element may be
+    approached up to their boundary (safety 0) without being crossed.
+    """
     eps = 0.01
     min_expand = _BORDER_TOUCH_MIN_EXPAND_PT
-    safety = _BORDER_TOUCH_SAFETY_GAP_PT
+    obstacles: list[tuple[fitz.Rect, float, bool]] = [
+        (sib, _BORDER_TOUCH_SAFETY_GAP_PT, True) for sib in sibling_rects
+    ]
+    obstacles.extend((sib, 0.0, False) for sib in (same_element_rects or []))
     micro_step_x = min(max(expand_x, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
     micro_step_y = min(max(expand_y, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
     x0, y0, x1, y1 = clip_rect.x0, clip_rect.y0, clip_rect.x1, clip_rect.y1
@@ -1214,26 +1222,26 @@ def _expand_clip_rect_for_border_touch(
         candidate = max(parent_rect.x0, raw)
         bounds_clipped = candidate > raw + eps
         blockers = [
-            sib
-            for sib in sibling_rects
-            if _x_overlap(sib, clip_rect.y0, clip_rect.y1)
-            and sib.x0 < clip_rect.x0 + eps
-            and sib.x1 + safety > candidate - eps
+            obstacle
+            for obstacle in obstacles
+            if _x_overlap(obstacle[0], clip_rect.y0, clip_rect.y1)
+            and obstacle[0].x0 < clip_rect.x0 + eps
+            and obstacle[0].x1 + obstacle[1] > candidate - eps
         ]
         limiting_blockers = [
-            sib for sib in blockers if sib.x1 + safety > candidate + eps
+            obstacle for obstacle in blockers if obstacle[0].x1 + obstacle[1] > candidate + eps
         ]
         sibling_clipped = False
         if blockers:
-            limit = max(sib.x1 for sib in blockers) + safety
+            limit = max(sib.x1 + gap for sib, gap, _ in blockers)
             if limit > candidate:
                 candidate = limit
                 sibling_clipped = True
         if candidate >= clip_rect.x0 - min_expand:
             micro_candidate = None
             if limiting_blockers and all(
-                _is_partial_sibling_overlap(sib, clip_rect, "left")
-                for sib in limiting_blockers
+                allow_micro and _is_partial_sibling_overlap(sib, clip_rect, "left")
+                for sib, _, allow_micro in limiting_blockers
             ):
                 micro_candidate = max(parent_rect.x0, clip_rect.x0 - micro_step_x)
                 if micro_candidate >= clip_rect.x0 - eps:
@@ -1261,26 +1269,26 @@ def _expand_clip_rect_for_border_touch(
         candidate = min(parent_rect.x1, raw)
         bounds_clipped = candidate < raw - eps
         blockers = [
-            sib
-            for sib in sibling_rects
-            if _x_overlap(sib, clip_rect.y0, clip_rect.y1)
-            and sib.x1 > clip_rect.x1 - eps
-            and sib.x0 - safety < candidate + eps
+            obstacle
+            for obstacle in obstacles
+            if _x_overlap(obstacle[0], clip_rect.y0, clip_rect.y1)
+            and obstacle[0].x1 > clip_rect.x1 - eps
+            and obstacle[0].x0 - obstacle[1] < candidate + eps
         ]
         limiting_blockers = [
-            sib for sib in blockers if sib.x0 - safety < candidate - eps
+            obstacle for obstacle in blockers if obstacle[0].x0 - obstacle[1] < candidate - eps
         ]
         sibling_clipped = False
         if blockers:
-            limit = min(sib.x0 for sib in blockers) - safety
+            limit = min(sib.x0 - gap for sib, gap, _ in blockers)
             if limit < candidate:
                 candidate = limit
                 sibling_clipped = True
         if candidate <= clip_rect.x1 + min_expand:
             micro_candidate = None
             if limiting_blockers and all(
-                _is_partial_sibling_overlap(sib, clip_rect, "right")
-                for sib in limiting_blockers
+                allow_micro and _is_partial_sibling_overlap(sib, clip_rect, "right")
+                for sib, _, allow_micro in limiting_blockers
             ):
                 micro_candidate = min(parent_rect.x1, clip_rect.x1 + micro_step_x)
                 if micro_candidate <= clip_rect.x1 + eps:
@@ -1308,26 +1316,26 @@ def _expand_clip_rect_for_border_touch(
         candidate = max(parent_rect.y0, raw)
         bounds_clipped = candidate > raw + eps
         blockers = [
-            sib
-            for sib in sibling_rects
-            if _y_overlap(sib, clip_rect.x0, clip_rect.x1)
-            and sib.y0 < clip_rect.y0 + eps
-            and sib.y1 + safety > candidate - eps
+            obstacle
+            for obstacle in obstacles
+            if _y_overlap(obstacle[0], clip_rect.x0, clip_rect.x1)
+            and obstacle[0].y0 < clip_rect.y0 + eps
+            and obstacle[0].y1 + obstacle[1] > candidate - eps
         ]
         limiting_blockers = [
-            sib for sib in blockers if sib.y1 + safety > candidate + eps
+            obstacle for obstacle in blockers if obstacle[0].y1 + obstacle[1] > candidate + eps
         ]
         sibling_clipped = False
         if blockers:
-            limit = max(sib.y1 for sib in blockers) + safety
+            limit = max(sib.y1 + gap for sib, gap, _ in blockers)
             if limit > candidate:
                 candidate = limit
                 sibling_clipped = True
         if candidate >= clip_rect.y0 - min_expand:
             micro_candidate = None
             if limiting_blockers and all(
-                _is_partial_sibling_overlap(sib, clip_rect, "top")
-                for sib in limiting_blockers
+                allow_micro and _is_partial_sibling_overlap(sib, clip_rect, "top")
+                for sib, _, allow_micro in limiting_blockers
             ):
                 micro_candidate = max(parent_rect.y0, clip_rect.y0 - micro_step_y)
                 if micro_candidate >= clip_rect.y0 - eps:
@@ -1355,26 +1363,26 @@ def _expand_clip_rect_for_border_touch(
         candidate = min(parent_rect.y1, raw)
         bounds_clipped = candidate < raw - eps
         blockers = [
-            sib
-            for sib in sibling_rects
-            if _y_overlap(sib, clip_rect.x0, clip_rect.x1)
-            and sib.y1 > clip_rect.y1 - eps
-            and sib.y0 - safety < candidate - eps
+            obstacle
+            for obstacle in obstacles
+            if _y_overlap(obstacle[0], clip_rect.x0, clip_rect.x1)
+            and obstacle[0].y1 > clip_rect.y1 - eps
+            and obstacle[0].y0 - obstacle[1] < candidate + eps
         ]
         limiting_blockers = [
-            sib for sib in blockers if sib.y0 - safety < candidate - eps
+            obstacle for obstacle in blockers if obstacle[0].y0 - obstacle[1] < candidate - eps
         ]
         sibling_clipped = False
         if blockers:
-            limit = min(sib.y0 for sib in blockers) - safety
+            limit = min(sib.y0 - gap for sib, gap, _ in blockers)
             if limit < candidate:
                 candidate = limit
                 sibling_clipped = True
         if candidate <= clip_rect.y1 + min_expand:
             micro_candidate = None
             if limiting_blockers and all(
-                _is_partial_sibling_overlap(sib, clip_rect, "bottom")
-                for sib in limiting_blockers
+                allow_micro and _is_partial_sibling_overlap(sib, clip_rect, "bottom")
+                for sib, _, allow_micro in limiting_blockers
             ):
                 micro_candidate = min(parent_rect.y1, clip_rect.y1 + micro_step_y)
                 if micro_candidate <= clip_rect.y1 + eps:
@@ -1490,17 +1498,27 @@ def crop_elements(
                     part_y1 = visual_clip_rect.y0 + (ymax / 1000.0) * height_pt
 
                     part_rect = fitz.Rect(part_x0, part_y0, part_x1, part_y1)
-                    sibling_rects = [
+                    neighbor_rects = [
                         rect
                         for sib_id, sib_part_idx, rect in sibling_parts
                         if not (sib_id == box.id and sib_part_idx == part_idx)
+                    ]
+                    sibling_rects = [
+                        rect
+                        for sib_id, _, rect in sibling_parts
+                        if sib_id != box.id
+                    ]
+                    same_element_rects = [
+                        rect
+                        for sib_id, sib_part_idx, rect in sibling_parts
+                        if sib_id == box.id and sib_part_idx != part_idx
                     ]
                     pad_x = pad_ratio * (part_x1 - part_x0)
                     pad_y = pad_ratio * (part_y1 - part_y0)
                     clip_rect = _initial_element_crop_rect(
                         part_rect,
                         page.rect,
-                        sibling_rects,
+                        neighbor_rects,
                         pad_x=pad_x,
                         pad_y=pad_y,
                     )
@@ -1554,6 +1572,7 @@ def crop_elements(
                                     active_touches,
                                     expand_x=step_expand_x,
                                     expand_y=step_expand_y,
+                                    same_element_rects=same_element_rects,
                                 )
                             iterations += 1
                             for side, status in step_statuses.items():

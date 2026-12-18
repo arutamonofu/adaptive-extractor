@@ -307,6 +307,42 @@ def test_expand_clip_rect_micro_step_is_axis_specific() -> None:
     assert zero_x_statuses["right"] == "blocked_by_sibling"
 
 
+def test_expand_clip_rect_bottom_detects_sibling_at_safety_boundary() -> None:
+    clip = fitz.Rect(0, 0, 100, 100)
+    parent = fitz.Rect(0, 0, 100, 200)
+    sibling = fitz.Rect(0, 101.995, 100, 150)
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [sibling],
+        {"bottom": True},
+        expand_x=0.0,
+        expand_y=1.0,
+    )
+
+    assert expanded.y1 == pytest.approx(100.995)
+    assert statuses["bottom"] == "expanded_capped_by_sibling"
+
+
+def test_expand_clip_rect_bottom_blocks_equal_safety_boundary_below_min_expand() -> None:
+    clip = fitz.Rect(0, 0, 100, 100)
+    parent = fitz.Rect(0, 0, 100, 200)
+    sibling = fitz.Rect(0, 101.125, 100, 150)
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [sibling],
+        {"bottom": True},
+        expand_x=0.0,
+        expand_y=0.125,
+    )
+
+    assert expanded == clip
+    assert statuses["bottom"] == "blocked_by_sibling"
+
+
 @pytest.mark.parametrize(
     ("side", "sibling", "attr", "expected"),
     [
@@ -381,6 +417,68 @@ def test_expand_clip_rect_ignores_sibling_beyond_safety_gap(
     assert expanded.height >= 1.0
     assert expanded.x0 < expanded.x1
     assert expanded.y0 < expanded.y1
+
+
+@pytest.mark.parametrize(
+    ("side", "clip", "sibling", "attr", "expected"),
+    [
+        ("left", fitz.Rect(101, 100, 200, 200), fitz.Rect(80, 100, 100, 200), "x0", 100.0),
+        ("right", fitz.Rect(30, 100, 101, 200), fitz.Rect(102, 100, 130, 200), "x1", 102.0),
+        ("top", fitz.Rect(100, 101, 200, 200), fitz.Rect(100, 80, 200, 100), "y0", 100.0),
+        ("bottom", fitz.Rect(100, 30, 200, 101), fitz.Rect(100, 102, 200, 130), "y1", 102.0),
+    ],
+)
+def test_expand_clip_rect_keeps_safety_for_foreign_but_reaches_same_element_boundary(
+    side: str,
+    clip: fitz.Rect,
+    sibling: fitz.Rect,
+    attr: str,
+    expected: float,
+) -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    touches = {name: name == side for name in ("left", "right", "top", "bottom")}
+
+    foreign, foreign_statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [sibling],
+        touches,
+        expand_x=10.0,
+        expand_y=10.0,
+    )
+    assert foreign == clip
+    assert foreign_statuses[side] == "blocked_by_sibling"
+
+    same, same_statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [],
+        touches,
+        expand_x=10.0,
+        expand_y=10.0,
+        same_element_rects=[sibling],
+    )
+    assert getattr(same, attr) == pytest.approx(expected)
+    assert same_statuses[side] in ("expanded", "expanded_capped_by_sibling")
+
+
+def test_expand_clip_rect_same_element_does_not_micro_step_into_extra_box() -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    clip = fitz.Rect(30, 100, 201, 200)
+    same_element = fitz.Rect(201.1, 150, 220, 165)
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [],
+        {"right": True},
+        expand_x=10.0,
+        expand_y=10.0,
+        same_element_rects=[same_element],
+    )
+
+    assert expanded == clip
+    assert statuses["right"] == "blocked_by_sibling"
 
 
 def test_initial_element_padding_capped_at_sibling_gap_midpoint() -> None:
@@ -637,6 +735,46 @@ def test_crop_elements_border_touch_expands_without_sibling_and_logs_blocked_sib
         artifacts_blocked.debug_dir / "Figure_Y_border_touch.json"
     )
     assert meta_blocked["events"][0]["statuses"]["left"] == "blocked_by_sibling"
+
+
+@pytest.mark.parametrize("same_element", [True, False])
+def test_crop_elements_gap_safety_applies_only_to_foreign_elements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    same_element: bool,
+) -> None:
+    pdf_path = _make_border_touch_pdf(tmp_path)
+    cfg = _cfg()
+    visual_clip_rect = fitz.Rect(0, 0, 400, 300)
+    # Core x 40..80 pt; separated part x 82..112 pt => gap 2.0 pt, initial midpoint 81 pt.
+    box = VisualBox(id="elem_1", box_2d=[100, 100, 200, 200], found=True)
+    if same_element:
+        box.extra_boxes_2d = [[50, 205, 250, 280]]
+        elements = [box]
+    else:
+        sibling = VisualBox(id="elem_2", box_2d=[50, 205, 250, 280], found=True)
+        elements = [box, sibling]
+
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements."
+        "detect_border_touch",
+        lambda _img: {"top": False, "bottom": False, "left": False, "right": True},
+    )
+    artifacts = ArtifactManager("gap_safety", base_dir=tmp_path / "out")
+    crop_elements(pdf_path, "Figure_Gap", 1, visual_clip_rect, elements, artifacts, cfg)
+
+    meta = artifacts.load_json(artifacts.debug_dir / "Figure_Gap_border_touch.json")
+    event = next(
+        ev
+        for ev in meta["events"]
+        if ev["element_id"] == "elem_1" and ev["part"] == 0
+    )
+    if same_element:
+        assert event["final_rect"][2] == pytest.approx(82.0, abs=0.02)
+        assert event["statuses"]["right"].startswith("expanded")
+    else:
+        assert event["final_rect"][2] == pytest.approx(81.0, abs=0.02)
+        assert event["statuses"]["right"] == "blocked_by_sibling"
 
 
 def test_chembl_layout_artifact_filter_only_when_coordination_enabled(
@@ -1288,6 +1426,7 @@ def test_parse_single_visual_accepts_successful_molecular_retry_with_valid_entit
 
     assert client.generate_structured.call_count == 2
     assert result is retry
+
 
 def test_fitz_lock_shared_reentrant_rlock_and_leaf_module() -> None:
     from ae.ingestion.parsers.gemini import fitz_lock
