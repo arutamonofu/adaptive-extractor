@@ -1548,3 +1548,139 @@ def test_parse_placeholders_normalizes_unlabeled_ids_by_page():
     assert phs_p6_shared[0].id == "Unlabeled_p6_1"
     assert '<visual id="Unlabeled_p6_1" />' in clean_p6_shared
 
+
+
+def _gemini_response(*, finish_reason="STOP", text="", ratings=None, prompt_ratings=None):
+    resp = MagicMock()
+    candidate = MagicMock()
+    candidate.finish_reason = finish_reason
+    candidate.safety_ratings = ratings or []
+    candidate.content.parts = [MagicMock()] if finish_reason == "STOP" else []
+    resp.candidates = [candidate]
+    feedback = MagicMock()
+    feedback.block_reason = None
+    feedback.safety_ratings = prompt_ratings or []
+    resp.prompt_feedback = feedback
+    resp.usage_metadata = None
+    resp.text = text
+    return resp
+
+
+def test_client_build_config_passes_scientific_safety_settings():
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    cfg = client._build_config()
+    settings = cfg.safety_settings
+    assert len(settings) == 4
+    categories = {
+        getattr(getattr(item, "category", None), "name", str(getattr(item, "category", item)))
+        for item in settings
+    }
+    for category in (
+        "HARM_CATEGORY_DANGEROUS_CONTENT",
+        "HARM_CATEGORY_HARASSMENT",
+        "HARM_CATEGORY_HATE_SPEECH",
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    ):
+        assert category in categories
+    thresholds = {
+        getattr(getattr(item, "threshold", None), "name", str(getattr(item, "threshold", item)))
+        for item in settings
+    }
+    assert thresholds == {"BLOCK_NONE"}
+
+    fallback_cfg = client._build_config(safety_threshold="BLOCK_ONLY_HIGH")
+    fallback_thresholds = {
+        getattr(getattr(item, "threshold", None), "name", str(getattr(item, "threshold", item)))
+        for item in fallback_cfg.safety_settings
+    }
+    assert fallback_thresholds == {"BLOCK_ONLY_HIGH"}
+
+
+def test_client_validate_response_logs_safety_ratings_and_adds_summary(caplog):
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    resp = _gemini_response(
+        finish_reason="SAFETY",
+        ratings=[{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}],
+        prompt_ratings=[{"category": "HARM_CATEGORY_HARASSMENT", "probability": "LOW"}],
+    )
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(GeminiSafetyError) as exc_info:
+            client._validate_response(resp, stage_name="extract")
+
+    assert "DANGEROUS_CONTENT" in str(exc_info.value)
+    assert "HARASSMENT" in str(exc_info.value)
+    assert any(
+        "gemini_safety_block" in rec.getMessage().lower() or "safety block" in rec.getMessage().lower()
+        for rec in caplog.records
+    )
+    record = next(rec for rec in caplog.records if "stage=extract" in rec.getMessage())
+    assert "SAFETY" in record.getMessage()
+    assert "DANGEROUS_CONTENT" in record.getMessage()
+
+
+def test_client_generate_text_retries_once_after_safety_error(monkeypatch):
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    safety_resp = _gemini_response(finish_reason="SAFETY")
+    ok_resp = _gemini_response(finish_reason="STOP", text="ok")
+    client._call_with_retry = MagicMock(side_effect=[safety_resp, ok_resp])
+    sleeps: list[float] = []
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", sleeps.append)
+
+    text = client.generate_text(["content"], stage_name="extract")
+
+    assert text == "ok"
+    assert client._call_with_retry.call_count == 2
+    assert len(sleeps) == 1
+
+
+def test_client_generate_structured_retries_safety_then_raises_after_limit(monkeypatch):
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    client._call_with_retry = MagicMock(
+        side_effect=[
+            _gemini_response(finish_reason="SAFETY"),
+            _gemini_response(finish_reason="SAFETY"),
+        ]
+    )
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    with pytest.raises(GeminiSafetyError):
+        client.generate_structured(["content"], Manifest, stage_name="classify")
+    assert client._call_with_retry.call_count == 2
+
+
+def test_client_recitation_is_not_retried_by_safety_loop(monkeypatch):
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    client._call_with_retry = MagicMock(
+        return_value=_gemini_response(finish_reason="RECITATION")
+    )
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    with pytest.raises(GeminiRecitationError):
+        client.generate_text(["content"], stage_name="extract")
+    assert client._call_with_retry.call_count == 1
+
+
+def test_client_falls_back_to_block_only_high_when_block_none_rejected(monkeypatch):
+    client = GeminiClient(GeminiParserConfig(), api_key="test_key")
+    sdk = MagicMock()
+    seen_configs = []
+
+    def _generate_content(*, model, contents, config):
+        seen_configs.append(config)
+        if len(seen_configs) == 1:
+            raise ValueError("BLOCK_NONE threshold is not supported by this API")
+        return _gemini_response(finish_reason="STOP", text="ok")
+
+    sdk.models.generate_content.side_effect = _generate_content
+    client._client = sdk
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    text = client.generate_text(["content"], stage_name="extract")
+
+    assert text == "ok"
+    assert len(seen_configs) == 2
+    first = {getattr(x.threshold, "name", str(x.threshold)) for x in seen_configs[0].safety_settings}
+    second = {getattr(x.threshold, "name", str(x.threshold)) for x in seen_configs[1].safety_settings}
+    assert first == {"BLOCK_NONE"}
+    assert second == {"BLOCK_ONLY_HIGH"}

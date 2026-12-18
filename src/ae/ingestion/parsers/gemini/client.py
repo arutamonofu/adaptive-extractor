@@ -81,6 +81,17 @@ _MEDIA_RESOLUTION_MAP = {
     "unspecified": "MEDIA_RESOLUTION_UNSPECIFIED",
 }
 
+_SAFETY_CATEGORIES = (
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+)
+
+
+class _UnsupportedSafetyThreshold(RuntimeError):
+    """Internal signal that the API rejected the configured BLOCK_NONE threshold."""
+
 
 class GeminiClient:
     """Wrapper around google-genai SDK with retry logic, rate limiting, and token tracking."""
@@ -340,6 +351,31 @@ class GeminiClient:
     # Config builder
     # ------------------------------------------------------------------
 
+    def _default_safety_threshold(self) -> str:
+        raw = (
+            getattr(self._config, "safety_block_threshold", None)
+            or getattr(self._config, "safety_threshold", None)
+            or "BLOCK_NONE"
+        )
+        name = getattr(raw, "name", raw)
+        value = str(name or "BLOCK_NONE").strip().upper()
+        if value in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+            return value
+        return "BLOCK_NONE"
+
+    def _build_safety_settings(self, threshold: str) -> list[Any]:
+        settings: list[Any] = []
+        setting_cls = getattr(self._genai.types, "SafetySetting", None)
+        for category in _SAFETY_CATEGORIES:
+            if setting_cls is not None:
+                try:
+                    settings.append(setting_cls(category=category, threshold=threshold))
+                    continue
+                except Exception:
+                    pass
+            settings.append({"category": category, "threshold": threshold})
+        return settings
+
     def _build_config(
         self,
         *,
@@ -350,16 +386,25 @@ class GeminiClient:
         thinking_level: Optional[str] = None,
         thinking_budget: Optional[int] = None,
         response_schema: Optional[type[T]] = None,
+        safety_threshold: Optional[str] = None,
     ) -> Any:
         temp = temperature if temperature is not None else self._default_temperature
         tokens = max_output_tokens or self._default_max_output_tokens
         res_str = media_resolution or self._default_media_resolution
         norm_res = _MEDIA_RESOLUTION_MAP.get(res_str.lower(), res_str)
 
+        threshold = (
+            str(safety_threshold).strip().upper()
+            if safety_threshold is not None
+            else self._default_safety_threshold()
+        )
+        if threshold not in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+            threshold = "BLOCK_NONE"
         kwargs: dict[str, Any] = {
             "temperature": temp,
             "max_output_tokens": tokens,
             "media_resolution": norm_res,
+            "safety_settings": self._build_safety_settings(threshold),
             "automatic_function_calling": self._genai.types.AutomaticFunctionCallingConfig(
                 disable=True,
             ),
@@ -405,6 +450,100 @@ class GeminiClient:
     # Generation helpers & Validation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _enum_name(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        name = getattr(value, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        if isinstance(value, str) and value:
+            return value
+        return None
+
+    def _summarize_safety_ratings(
+        self,
+        *sources: Any,
+    ) -> list[dict[str, Any]]:
+        summary: list[dict[str, Any]] = []
+        for ratings in sources:
+            if not isinstance(ratings, (list, tuple)):
+                continue
+            for rating in ratings:
+                if isinstance(rating, dict):
+                    category = self._enum_name(rating.get("category"))
+                    probability = self._enum_name(rating.get("probability"))
+                    blocked = rating.get("blocked")
+                    severity = self._enum_name(rating.get("severity"))
+                else:
+                    category = self._enum_name(getattr(rating, "category", None))
+                    probability = self._enum_name(getattr(rating, "probability", None))
+                    blocked = getattr(rating, "blocked", None)
+                    severity = self._enum_name(getattr(rating, "severity", None))
+                item: dict[str, Any] = {}
+                if category:
+                    item["category"] = category
+                if probability:
+                    item["probability"] = probability
+                if blocked is not None and isinstance(blocked, bool):
+                    item["blocked"] = blocked
+                if severity:
+                    item["severity"] = severity
+                if item:
+                    summary.append(item)
+        return summary
+
+    @staticmethod
+    def _format_safety_summary(ratings: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for item in ratings:
+            label = str(item.get("category") or "UNKNOWN")
+            if label.startswith("HARM_CATEGORY_"):
+                label = label[len("HARM_CATEGORY_") :]
+            details: list[str] = []
+            for key in ("probability", "severity"):
+                if item.get(key):
+                    details.append(str(item[key]))
+            if item.get("blocked") is True:
+                details.append("blocked")
+            parts.append(f"{label}={'/'.join(details) if details else 'unspecified'}")
+        return ", ".join(parts)
+
+    def _raise_safety_error(
+        self,
+        *,
+        stage_name: str,
+        finish_reason: str,
+        block_reason: Optional[str],
+        ratings: list[dict[str, Any]],
+    ) -> None:
+        summary_text = self._format_safety_summary(ratings)
+        logger.warning(
+            "Gemini safety block: stage=%s finish_reason=%s block_reason=%s "
+            "safety_ratings=%s",
+            stage_name,
+            finish_reason,
+            block_reason,
+            ratings,
+            extra={
+                "event": "gemini_safety_block",
+                "stage_name": stage_name,
+                "finish_reason": finish_reason,
+                "block_reason": block_reason,
+                "safety_ratings": ratings,
+            },
+        )
+        error = GeminiSafetyError(
+            stage=stage_name,
+            finish_reason=finish_reason,
+            block_reason=block_reason,
+            safety_ratings=ratings or None,
+        )
+        if summary_text:
+            error.reason = f"{error.reason}; safety_ratings=[{summary_text}]"
+            error.args = (f"LLM provider 'gemini' error: {error.reason}",)
+        raise error
+
     def _validate_response(
         self,
         response: Any,
@@ -420,14 +559,20 @@ class GeminiClient:
 
         # Check prompt-level feedback/blocks
         prompt_feedback = getattr(response, "prompt_feedback", None)
+        prompt_ratings = self._summarize_safety_ratings(
+            getattr(prompt_feedback, "safety_ratings", None)
+            if prompt_feedback is not None
+            else None
+        )
         if prompt_feedback is not None:
             block_reason = getattr(prompt_feedback, "block_reason", None)
             if block_reason:
-                block_reason_str = getattr(block_reason, "name", str(block_reason))
-                raise GeminiSafetyError(
-                    stage=stage_name,
+                block_reason_str = self._enum_name(block_reason) or str(block_reason)
+                self._raise_safety_error(
+                    stage_name=stage_name,
                     finish_reason=block_reason_str,
                     block_reason=block_reason_str,
+                    ratings=prompt_ratings,
                 )
 
         # Check candidate availability
@@ -453,11 +598,14 @@ class GeminiClient:
             raise GeminiRecitationError(stage=stage_name)
 
         if finish_reason_str in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"):
-            safety_ratings = getattr(candidate, "safety_ratings", None)
-            raise GeminiSafetyError(
-                stage=stage_name,
+            ratings = prompt_ratings + self._summarize_safety_ratings(
+                getattr(candidate, "safety_ratings", None)
+            )
+            self._raise_safety_error(
+                stage_name=stage_name,
                 finish_reason=finish_reason_str,
-                safety_ratings=safety_ratings,
+                block_reason=None,
+                ratings=ratings,
             )
 
         parts = getattr(getattr(candidate, "content", None), "parts", None)
@@ -842,6 +990,75 @@ class GeminiClient:
             )
         return str(content or "")
 
+    @staticmethod
+    def _is_unsupported_safety_threshold_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        if "block_none" not in text and "safety" not in text:
+            return False
+        return any(token in text for token in ("not supported", "unsupported", "invalid", "rejected"))
+
+    def _call_gemini_with_safety_fallback(
+        self,
+        model_name: str,
+        norm_contents: list[Any],
+        config_kwargs: dict[str, Any],
+    ) -> Any:
+        threshold = self._default_safety_threshold()
+        try:
+            config = self._build_config(safety_threshold=threshold, **config_kwargs)
+        except Exception as exc:
+            if threshold != "BLOCK_NONE" or not self._is_unsupported_safety_threshold_error(
+                exc
+            ):
+                raise
+            fallback_config = self._build_config(
+                safety_threshold="BLOCK_ONLY_HIGH", **config_kwargs
+            )
+            return self._call_with_retry(model_name, norm_contents, fallback_config)
+        try:
+            return self._call_with_retry(model_name, norm_contents, config)
+        except _UnsupportedSafetyThreshold:
+            if threshold != "BLOCK_NONE":
+                raise
+            fallback_config = self._build_config(
+                safety_threshold="BLOCK_ONLY_HIGH", **config_kwargs
+            )
+            return self._call_with_retry(model_name, norm_contents, fallback_config)
+
+    def _call_and_validate_gemini(
+        self,
+        model_name: str,
+        norm_contents: list[Any],
+        config_kwargs: dict[str, Any],
+        *,
+        stage_name: str,
+        allow_empty: bool = False,
+    ) -> Any:
+        safety_attempts = 2
+        for attempt in range(1, safety_attempts + 1):
+            try:
+                response = self._call_gemini_with_safety_fallback(
+                    model_name, norm_contents, config_kwargs
+                )
+                self._record_response_usage(stage_name, response, model=model_name)
+                self._validate_response(
+                    response, stage_name=stage_name, allow_empty=allow_empty
+                )
+                return response
+            except GeminiSafetyError as exc:
+                if attempt >= safety_attempts:
+                    raise
+                delay = min(2.0, random.uniform(0.1, 0.4) * attempt)
+                logger.info(
+                    "Retrying Gemini stage '%s' after safety block in %.2fs (attempt %d/%d)",
+                    stage_name,
+                    delay,
+                    attempt + 1,
+                    safety_attempts,
+                )
+                time.sleep(delay)
+        raise AssertionError("unreachable")
+
     def generate_text(
         self,
         contents: list[Any],
@@ -878,19 +1095,21 @@ class GeminiClient:
                     details=f"OpenRouter returned empty text in stage '{stage_name}'.",
                 )
             return text
-        config = self._build_config(
-            system_instruction=system_instruction,
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            media_resolution=media_resolution,
-            thinking_level=thinking_level,
-            thinking_budget=thinking_budget,
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+            "media_resolution": media_resolution,
+            "thinking_level": thinking_level,
+            "thinking_budget": thinking_budget,
+        }
+        response = self._call_and_validate_gemini(
+            model_name,
+            norm_contents,
+            config_kwargs,
+            stage_name=stage_name,
+            allow_empty=allow_empty,
         )
-
-        response = self._call_with_retry(model_name, norm_contents, config)
-
-        self._record_response_usage(stage_name, response, model=model_name)
-        self._validate_response(response, stage_name=stage_name, allow_empty=allow_empty)
 
         text = response.text
         if text is None or (not allow_empty and not text.strip()):
@@ -941,20 +1160,21 @@ class GeminiClient:
                 )
             json_text = self._extract_first_json(raw_text, expect_object=True) or raw_text
             return response_schema.model_validate_json(json_text)
-        config = self._build_config(
-            system_instruction=system_instruction,
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            media_resolution=media_resolution,
-            thinking_level=thinking_level,
-            thinking_budget=thinking_budget,
-            response_schema=response_schema,
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+            "media_resolution": media_resolution,
+            "thinking_level": thinking_level,
+            "thinking_budget": thinking_budget,
+            "response_schema": response_schema,
+        }
+        response = self._call_and_validate_gemini(
+            model_name,
+            norm_contents,
+            config_kwargs,
+            stage_name=stage_name,
         )
-
-        response = self._call_with_retry(model_name, norm_contents, config)
-
-        self._record_response_usage(stage_name, response, model=model_name)
-        self._validate_response(response, stage_name=stage_name)
 
         parsed = getattr(response, "parsed", None)
         if parsed is not None:
@@ -989,6 +1209,8 @@ class GeminiClient:
                         config=config,
                     )
             except Exception as exc:
+                if self._is_unsupported_safety_threshold_error(exc):
+                    raise _UnsupportedSafetyThreshold(str(exc)) from exc
                 last_exc = exc
                 logger.warning(
                     f"Gemini API call failed (attempt {attempt}/{total_attempts}): {exc}",
