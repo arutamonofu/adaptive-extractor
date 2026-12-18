@@ -20,6 +20,7 @@ from ae.ingestion.parsers.gemini.client import (
     BatchRequestSpec,
     GeminiClient,
 )
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import PlaceholderItem
 from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
@@ -133,29 +134,30 @@ def split_pdf_into_chunks(
         List of tuples: (start_page, end_page, chunk_pdf_path) with 1-based page indices.
     """
     chunks: list[tuple[int, int, Path]] = []
-    doc = fitz.open(pdf_path)
-    try:
-        total_pages = len(doc)
-        for start_idx in range(0, total_pages, chunk_pages):
-            end_idx = min(start_idx + chunk_pages, total_pages)
-            start_p = start_idx + 1
-            chunk_path = temp_dir / f"chunk_{start_p}_{end_idx}.pdf"
-            if chunks_dir is not None:
-                cache_path = chunks_dir / f"chunk_{start_p}_{end_idx}.md"
-                if cache_path.exists() and cache_path.stat().st_size > 0:
-                    chunks.append((start_p, end_idx, chunk_path))
-                    continue
+    with FITZ_LOCK:
+        doc = fitz.open(pdf_path)
+        try:
+            total_pages = len(doc)
+            for start_idx in range(0, total_pages, chunk_pages):
+                end_idx = min(start_idx + chunk_pages, total_pages)
+                start_p = start_idx + 1
+                chunk_path = temp_dir / f"chunk_{start_p}_{end_idx}.pdf"
+                if chunks_dir is not None:
+                    cache_path = chunks_dir / f"chunk_{start_p}_{end_idx}.md"
+                    if cache_path.exists() and cache_path.stat().st_size > 0:
+                        chunks.append((start_p, end_idx, chunk_path))
+                        continue
 
-            temp_dir.mkdir(parents=True, exist_ok=True)
-            chunk_doc = fitz.open()
-            try:
-                chunk_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
-                chunk_doc.save(chunk_path)
-            finally:
-                chunk_doc.close()
-            chunks.append((start_p, end_idx, chunk_path))
-    finally:
-        doc.close()
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                chunk_doc = fitz.open()
+                try:
+                    chunk_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
+                    chunk_doc.save(chunk_path)
+                finally:
+                    chunk_doc.close()
+                chunks.append((start_p, end_idx, chunk_path))
+        finally:
+            doc.close()
     return chunks
 
 
@@ -283,15 +285,16 @@ def _extract_pdf_pages_metadata(pdf_path: Path) -> tuple[dict[int, str], dict[in
     texts: dict[int, str] = {}
     flags: dict[int, bool] = {}
     try:
-        doc = fitz.open(pdf_path)
-        try:
-            for idx in range(len(doc)):
-                page = doc[idx]
-                page_num = idx + 1
-                texts[page_num] = page.get_text() or ""
-                flags[page_num] = bool(page.get_images(full=False) or page.get_drawings())
-        finally:
-            doc.close()
+        with FITZ_LOCK:
+            doc = fitz.open(pdf_path)
+            try:
+                for idx in range(len(doc)):
+                    page = doc[idx]
+                    page_num = idx + 1
+                    texts[page_num] = page.get_text() or ""
+                    flags[page_num] = bool(page.get_images(full=False) or page.get_drawings())
+            finally:
+                doc.close()
     except Exception as exc:
         logger.debug(f"Could not extract PDF metadata for silent-error check: {exc}")
     return texts, flags

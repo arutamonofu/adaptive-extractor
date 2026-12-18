@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +19,7 @@ from ae.core.schema.domain_validators.chemistry import (
     ensure_rdkit_logs_disabled,
 )
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, ChemicalEntity
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     OracleFinding,
@@ -40,7 +40,8 @@ logger = logging.getLogger(__name__)
 # Backward-compatible aliases for the process-global RDKit lock and log guard
 # defined in ae.core.schema.domain_validators.chemistry.
 _RDKIT_CAPTURE_LOCK = RDKIT_CAPTURE_LOCK
-_FITZ_SVG_LOCK = threading.Lock()
+# Backward-compatible alias for the process-global PyMuPDF lock.
+_FITZ_SVG_LOCK = FITZ_LOCK
 _ensure_rdkit_logs_disabled = ensure_rdkit_logs_disabled
 _GENERIC_RDKIT_PARSE_ERROR_PREFIX = "invalid SMILES syntax or valence:"
 

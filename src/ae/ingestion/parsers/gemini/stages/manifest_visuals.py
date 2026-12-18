@@ -17,6 +17,7 @@ import pymupdf as fitz
 from ae.core.exceptions import GeminiMaxTokensError
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchRequestSpec, GeminiClient
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.profile_utils import (
     build_stage_fingerprint,
     resolve_ingestion_profile,
@@ -159,48 +160,51 @@ def run_render_pages_with_visuals(
     """Render unique pages containing visuals to PNG scaled to <= 768 px."""
     max_size = _get_render_page_max_size(config)
 
-    doc = fitz.open(pdf_path)
     rendered_count = 0
     skipped_count = 0
 
-    try:
-        total_pdf_pages = len(doc)
-        pages = get_required_pages(source, total_pages=total_pdf_pages)
-        if not pages:
-            logger.info("Stage 02 [manifest_visuals]: No pages required. Skipping page rendering.")
-            return set()
-
-        valid_pages = [p for p in sorted(pages) if 1 <= p <= total_pdf_pages]
-
-        for p_num in valid_pages:
-            img_path = artifacts.pages_dir / f"p{p_num}.png"
-            if img_path.exists() and img_path.stat().st_size > 0:
-                skipped_count += 1
-                continue
-
-            page = doc.load_page(p_num - 1)
-            rect = page.rect
-            w = rect.width
-            h = rect.height
-            max_dim = max(w, h)
-            if w <= 0 or h <= 0 or max_dim <= 0:
-                logger.warning(
-                    f"Stage 02 [manifest_visuals]: Skipping degenerate {w}x{h} page {p_num} in "
-                    f"{pdf_path.name}."
+    with FITZ_LOCK:
+        doc = fitz.open(pdf_path)
+        try:
+            total_pdf_pages = len(doc)
+            pages = get_required_pages(source, total_pages=total_pdf_pages)
+            if not pages:
+                logger.info(
+                    "Stage 02 [manifest_visuals]: No pages required. Skipping page rendering."
                 )
-                continue
+                return set()
 
-            # Scale to fit within max_size x max_size box preserving aspect ratio
-            scale = min(1.0, max_size / max_dim)
-            mat = fitz.Matrix(scale, scale)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
+            valid_pages = [p for p in sorted(pages) if 1 <= p <= total_pdf_pages]
 
-            img_path.parent.mkdir(parents=True, exist_ok=True)
-            pix.save(str(img_path))
-            rendered_count += 1
+            for p_num in valid_pages:
+                img_path = artifacts.pages_dir / f"p{p_num}.png"
+                if img_path.exists() and img_path.stat().st_size > 0:
+                    skipped_count += 1
+                    continue
 
-    finally:
-        doc.close()
+                page = doc.load_page(p_num - 1)
+                rect = page.rect
+                w = rect.width
+                h = rect.height
+                max_dim = max(w, h)
+                if w <= 0 or h <= 0 or max_dim <= 0:
+                    logger.warning(
+                        f"Stage 02 [manifest_visuals]: Skipping degenerate {w}x{h} page {p_num} in "
+                        f"{pdf_path.name}."
+                    )
+                    continue
+
+                # Scale to fit within max_size x max_size box preserving aspect ratio
+                scale = min(1.0, max_size / max_dim)
+                mat = fitz.Matrix(scale, scale)
+                pix = page.get_pixmap(matrix=mat, alpha=False)
+
+                img_path.parent.mkdir(parents=True, exist_ok=True)
+                pix.save(str(img_path))
+                rendered_count += 1
+
+        finally:
+            doc.close()
 
     logger.info(
         f"Stage 02 [manifest_visuals]: Rendered {rendered_count} page(s) (<= {max_size} px), "

@@ -15,6 +15,7 @@ from ae.core.exceptions import GeminiEmptyResponseError, GeminiMaxTokensError
 from ae.ingestion.parsers.base import BaseParser
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import BatchRequestSpec, GeminiClient
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.profile_utils import (
     build_stage_fingerprint,
     resolve_ingestion_profile,
@@ -146,8 +147,9 @@ class GeminiParser(BaseParser):
         elif from_stage:
             artifacts.invalidate_from_stage(from_stage)
 
-        with fitz.open(pdf_path) as pdf_doc:
-            total_pages = len(pdf_doc)
+        with FITZ_LOCK:
+            with fitz.open(pdf_path) as pdf_doc:
+                total_pages = len(pdf_doc)
 
         scope_cm = (
             self.client.doc_scope(doc_name)
@@ -248,8 +250,9 @@ class GeminiParser(BaseParser):
                 elif from_stage:
                     artifacts.invalidate_from_stage(from_stage)
 
-                with fitz.open(pdf_path) as pdf_doc:
-                    total_pages = len(pdf_doc)
+                with FITZ_LOCK:
+                    with fitz.open(pdf_path) as pdf_doc:
+                        total_pages = len(pdf_doc)
 
                 fp_s1 = build_stage_fingerprint("parse_text", self.cfg)
                 if not artifacts.has_valid_stage_meta("parse_text", fp_s1):

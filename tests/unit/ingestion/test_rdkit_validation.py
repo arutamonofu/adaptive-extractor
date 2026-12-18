@@ -1235,6 +1235,7 @@ def test_render_smiles_to_pil_serializes_fitz_svg_access(monkeypatch) -> None:
 
     def _tracked_open(*args, **kwargs):
         nonlocal active, max_concurrent
+        assert not rdkit_validation._RDKIT_CAPTURE_LOCK._is_owned()
         with state_lock:
             active += 1
             max_concurrent = max(max_concurrent, active)

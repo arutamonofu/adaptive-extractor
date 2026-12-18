@@ -20,6 +20,7 @@ from ae.core.storage.artifact_status import load_artifact_status_registry
 from ae.core.utils import get_doc_file_lock
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.profile_utils import (
     build_stage_fingerprint,
     resolve_default_visual_type,
@@ -523,7 +524,8 @@ class VisualParsingService:
         def _get_pdf_doc() -> fitz.Document:
             nonlocal pdf_doc
             if pdf_doc is None:
-                pdf_doc = fitz.open(str(_get_pdf_path()))
+                with FITZ_LOCK:
+                    pdf_doc = fitz.open(str(_get_pdf_path()))
             return pdf_doc
 
         def _format_enrichment(v_id: str, cap: str, body: str, v_type: str = "table") -> str:
@@ -664,16 +666,17 @@ class VisualParsingService:
                     raw_pages = visual_obj.pages if visual_obj and visual_obj.pages else [1]
                     pages = [p for p in raw_pages if isinstance(p, int) and p >= 1]
                     if pages:
-                        doc = _get_pdf_doc()
-                        try:
-                            raw_len = len(doc)
-                            num_pages = (
-                                None
-                                if (raw_len == 0 and type(doc).__name__ == "MagicMock")
-                                else raw_len
-                            )
-                        except TypeError:
-                            num_pages = None
+                        with FITZ_LOCK:
+                            doc = _get_pdf_doc()
+                            try:
+                                raw_len = len(doc)
+                                num_pages = (
+                                    None
+                                    if (raw_len == 0 and type(doc).__name__ == "MagicMock")
+                                    else raw_len
+                                )
+                            except TypeError:
+                                num_pages = None
                         if num_pages is not None:
                             pages = [p for p in pages if 1 <= p <= num_pages]
                     if len(pages) != len(raw_pages):
@@ -724,11 +727,12 @@ class VisualParsingService:
                                 / f"p{page_num}_dpi{page_dpi}.png"
                             )
                             if not loc_page_img.exists() or loc_page_img.stat().st_size == 0:
-                                doc = _get_pdf_doc()
-                                p = doc[page_num - 1]
-                                pix = p.get_pixmap(dpi=page_dpi, alpha=False)
-                                loc_page_img.parent.mkdir(parents=True, exist_ok=True)
-                                pix.save(str(loc_page_img))
+                                with FITZ_LOCK:
+                                    doc = _get_pdf_doc()
+                                    p = doc[page_num - 1]
+                                    pix = p.get_pixmap(dpi=page_dpi, alpha=False)
+                                    loc_page_img.parent.mkdir(parents=True, exist_ok=True)
+                                    pix.save(str(loc_page_img))
 
                             page_img = loc_page_img
                             if not page_img.exists() or page_img.stat().st_size == 0:
@@ -782,21 +786,24 @@ class VisualParsingService:
                         box_coords = box.box_2d if box and box.found else [100, 100, 900, 900]
 
                         # 4. Step T2: High-DPI Vector Crop
-                        doc = _get_pdf_doc()
-                        p = doc[page_num - 1]
-                        crop_cfg = (
-                            getattr(self.cfg.gemini, "crop", None)
-                            if self.cfg and self.cfg.gemini
-                            else None
-                        )
-                        clip_rect, dpi = compute_crop_rect_and_dpi(box_coords, p.rect, crop_cfg)
-                        visual_clip_rects[page_num] = clip_rect
-                        crop_path = artifacts.crops_dir / f"{visual_id}__p{page_num}.png"
-                        if not (crop_path.exists() and crop_path.stat().st_size > 0):
-                            crop_path.parent.mkdir(parents=True, exist_ok=True)
-                            pix = p.get_pixmap(dpi=dpi, clip=clip_rect)
-                            pix.save(str(crop_path))
-                            stage3_touched = True
+                        with FITZ_LOCK:
+                            doc = _get_pdf_doc()
+                            p = doc[page_num - 1]
+                            crop_cfg = (
+                                getattr(self.cfg.gemini, "crop", None)
+                                if self.cfg and self.cfg.gemini
+                                else None
+                            )
+                            clip_rect, dpi = compute_crop_rect_and_dpi(
+                                box_coords, p.rect, crop_cfg
+                            )
+                            visual_clip_rects[page_num] = clip_rect
+                            crop_path = artifacts.crops_dir / f"{visual_id}__p{page_num}.png"
+                            if not (crop_path.exists() and crop_path.stat().st_size > 0):
+                                crop_path.parent.mkdir(parents=True, exist_ok=True)
+                                pix = p.get_pixmap(dpi=dpi, clip=clip_rect)
+                                pix.save(str(crop_path))
+                                stage3_touched = True
                         visual_crops.append(crop_path)
 
                     local_ctx_kwargs: dict[str, Any] = dict(callout_kwargs)
@@ -1013,11 +1020,15 @@ class VisualParsingService:
                             else set()
                         )
                         for target_page, page_boxes in boxes_by_page.items():
+                            fallback_clip_rect = visual_clip_rects.get(target_page)
+                            if fallback_clip_rect is None:
+                                with FITZ_LOCK:
+                                    fallback_clip_rect = fitz.Rect(0, 0, 600, 800)
                             page_elem_crops = crop_elements(
                                 _get_pdf_path(),
                                 visual_id,
                                 target_page,
-                                visual_clip_rects.get(target_page, fitz.Rect(0, 0, 600, 800)),
+                                fallback_clip_rect,
                                 page_boxes,
                                 artifacts,
                                 self.cfg,
@@ -1474,7 +1485,8 @@ class VisualParsingService:
                         pending_enrichments.append((visual_id, full_enrichment))
         finally:
             if pdf_doc is not None:
-                pdf_doc.close()
+                with FITZ_LOCK:
+                    pdf_doc.close()
 
         # Cross-visual label consistency check across all parsed visuals of the document
         run_consistency_checks = (

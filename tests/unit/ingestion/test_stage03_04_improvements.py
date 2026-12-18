@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
+import contextlib
 import hashlib
+import inspect
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -1219,3 +1227,208 @@ def test_parse_single_visual_accepts_successful_molecular_retry_with_valid_entit
 
     assert client.generate_structured.call_count == 2
     assert result is retry
+
+def test_fitz_lock_shared_reentrant_rlock_and_leaf_module() -> None:
+    from ae.ingestion.parsers.gemini import fitz_lock
+    from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
+    from ae.ingestion.parsers.gemini.stages import rdkit_validation
+    from ae.ingestion.parsers.gemini.stages import (
+        segment_and_crop_visuals_elements as segment_module,
+    )
+
+    assert isinstance(FITZ_LOCK, type(threading.RLock()))
+    assert rdkit_validation._FITZ_SVG_LOCK is FITZ_LOCK
+    assert rdkit_validation.FITZ_LOCK is FITZ_LOCK
+    assert segment_module.FITZ_LOCK is FITZ_LOCK
+
+    # RLock must allow recursive acquisition from the same thread.
+    assert FITZ_LOCK.acquire(timeout=1.0)
+    try:
+        assert FITZ_LOCK.acquire(timeout=1.0)
+        FITZ_LOCK.release()
+    finally:
+        FITZ_LOCK.release()
+
+    # fitz_lock.py is a leaf module: only stdlib threading may be imported.
+    tree = ast.parse(inspect.getsource(fitz_lock))
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module is None or not node.module.startswith("ae")
+            if node.module:
+                imported_modules.add(node.module)
+    assert imported_modules <= {"__future__", "threading"}
+
+
+def test_fitz_lock_no_circular_import_in_fresh_interpreter() -> None:
+    code = (
+        "from ae.ingestion.parsers.gemini.stages import "
+        "segment_and_crop_visuals_elements as seg\n"
+        "from ae.ingestion.parsers.gemini.stages import rdkit_validation\n"
+        "from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK\n"
+        "assert rdkit_validation._FITZ_SVG_LOCK is FITZ_LOCK\n"
+        "assert rdkit_validation.FITZ_LOCK is FITZ_LOCK\n"
+        "assert seg.FITZ_LOCK is FITZ_LOCK\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_fitz_lock_serializes_stage03_and_stage04_fitz_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae.core.schema.domain_validators.chemistry import RDKIT_CAPTURE_LOCK
+    from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
+    from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_to_pil
+
+    pdf_path = tmp_path / "concurrent.pdf"
+    real_doc = fitz.open()
+    page = real_doc.new_page(width=200, height=200)
+    page.draw_rect(fitz.Rect(20, 20, 180, 180), color=None, fill=(0, 0, 0))
+    real_doc.save(str(pdf_path))
+    real_doc.close()
+
+    real_open = fitz.open
+    state_lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+    unguarded: list[str] = []
+    rdkit_nested: list[str] = []
+
+    @contextlib.contextmanager
+    def _tracked(label: str):
+        if not FITZ_LOCK._is_owned():
+            unguarded.append(label)
+        if getattr(RDKIT_CAPTURE_LOCK, "_is_owned", lambda: False)():
+            rdkit_nested.append(label)
+        with state_lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.01)
+            yield
+        finally:
+            with state_lock:
+                state["active"] -= 1
+
+    class _PixProxy:
+        def __init__(self, pix):
+            self._pix = pix
+
+        def __getattr__(self, name):
+            return getattr(self._pix, name)
+
+        @property
+        def samples(self):
+            with _tracked("pix.samples"):
+                return self._pix.samples
+
+        def tobytes(self, *args, **kwargs):
+            with _tracked("pix.tobytes"):
+                return self._pix.tobytes(*args, **kwargs)
+
+        def save(self, *args, **kwargs):
+            with _tracked("pix.save"):
+                return self._pix.save(*args, **kwargs)
+
+    class _PageProxy:
+        def __init__(self, real_page):
+            self._page = real_page
+
+        @property
+        def rect(self):
+            return self._page.rect
+
+        def __getattr__(self, name):
+            return getattr(self._page, name)
+
+        def get_pixmap(self, *args, **kwargs):
+            with _tracked("page.get_pixmap"):
+                pix = self._page.get_pixmap(*args, **kwargs)
+            return _PixProxy(pix)
+
+    class _DocProxy:
+        def __init__(self, real_document):
+            self._doc = real_document
+
+        def __len__(self):
+            with _tracked("doc.len"):
+                return len(self._doc)
+
+        def __getitem__(self, index):
+            with _tracked("doc.getitem"):
+                return _PageProxy(self._doc[index])
+
+        def close(self):
+            with _tracked("doc.close"):
+                return self._doc.close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    def _tracked_open(*args, **kwargs):
+        with _tracked("fitz.open"):
+            return _DocProxy(real_open(*args, **kwargs))
+
+    monkeypatch.setattr(fitz, "open", _tracked_open)
+
+    # Force _render_smiles_to_pil into the SVG -> fitz fallback branch.
+    from rdkit.Chem import Draw
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    def _raise_render_failure(*args, **kwargs):
+        raise RuntimeError("forced SVG fallback")
+
+    monkeypatch.setattr(rdMolDraw2D, "MolDraw2DCairo", _raise_render_failure)
+    monkeypatch.setattr(Draw, "MolToImage", _raise_render_failure)
+
+    cfg = _cfg()
+    visual_clip_rect = fitz.Rect(0, 0, 200, 200)
+    box = VisualBox(id="elem_1", box_2d=[100, 100, 900, 900], found=True)
+    barrier = threading.Barrier(3)
+
+    def _crop_worker(idx: int):
+        artifacts = ArtifactManager(f"concurrent_{idx}", base_dir=tmp_path / "out")
+        barrier.wait(timeout=10)
+        return crop_elements(
+            pdf_path,
+            f"Figure_{idx}",
+            1,
+            visual_clip_rect,
+            [box],
+            artifacts,
+            cfg,
+        )
+
+    def _svg_worker():
+        barrier.wait(timeout=10)
+        return _render_smiles_to_pil("CCO", size=(200, 200))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [
+            executor.submit(_crop_worker, 0),
+            executor.submit(_crop_worker, 1),
+            executor.submit(_svg_worker),
+        ]
+        results = [future.result(timeout=30) for future in futures]
+
+    assert results[0]["elem_1"]
+    assert results[1]["elem_1"]
+    assert results[2] is not None
+    assert isinstance(results[2], Image.Image)
+    assert state["max_active"] == 1, (
+        f"fitz operations overlapped: max_active={state['max_active']}"
+    )
+    assert not unguarded, f"fitz operations outside FITZ_LOCK: {unguarded}"
+    assert not rdkit_nested, (
+        f"FITZ_LOCK acquired while RDKIT_CAPTURE_LOCK was held: {rdkit_nested}"
+    )

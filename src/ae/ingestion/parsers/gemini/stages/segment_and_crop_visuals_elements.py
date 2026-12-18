@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.client import GeminiClient
+from ae.ingestion.parsers.gemini.fitz_lock import FITZ_LOCK
 from ae.ingestion.parsers.gemini.profile_utils import (
     build_stage_fingerprint,
     resolve_ingestion_profile,
@@ -229,14 +230,15 @@ def _resolve_localize_page_image(
         and pdf_path
         and pdf_path.exists()
     ):
-        doc = fitz.open(str(pdf_path))
-        try:
-            if 1 <= page_num <= len(doc):
-                pix = doc[page_num - 1].get_pixmap(dpi=page_dpi, alpha=False)
-                loc_page_img.parent.mkdir(parents=True, exist_ok=True)
-                pix.save(str(loc_page_img))
-        finally:
-            doc.close()
+        with FITZ_LOCK:
+            doc = fitz.open(str(pdf_path))
+            try:
+                if 1 <= page_num <= len(doc):
+                    pix = doc[page_num - 1].get_pixmap(dpi=page_dpi, alpha=False)
+                    loc_page_img.parent.mkdir(parents=True, exist_ok=True)
+                    pix.save(str(loc_page_img))
+            finally:
+                doc.close()
     if loc_page_img.exists() and loc_page_img.stat().st_size > 0:
         return loc_page_img
     return artifacts.pages_dir / f"p{page_num}.png"
@@ -492,50 +494,54 @@ def run_crop_visuals(
     crop_cfg = config.gemini.crop if config and hasattr(config, "gemini") else None
 
     visual_map = {v.id: v for v in manifest.visuals}
-    doc = fitz.open(str(pdf_path))
+    pending_debug_overlays: list[tuple[int, list[tuple[str, list[int], str]]]] = []
 
-    try:
-        for page_num, loc in localizations.items():
-            if page_num < 1 or page_num > len(doc):
-                continue
-            page = doc[page_num - 1]
-            debug_boxes: list[tuple[str, list[int], str]] = []
-
-            for box in loc.boxes:
-                if not box.found or box.id not in visual_map:
+    with FITZ_LOCK:
+        doc = fitz.open(str(pdf_path))
+        try:
+            for page_num, loc in localizations.items():
+                if page_num < 1 or page_num > len(doc):
                     continue
+                page = doc[page_num - 1]
+                debug_boxes: list[tuple[str, list[int], str]] = []
 
-                v = visual_map[box.id]
-                debug_boxes.append((box.id, box.box_2d, v.type))
-
-                crop_filename = f"{box.id}__p{page_num}.png"
-                crop_path = artifacts.crops_dir / crop_filename
-
-                if not crop_path.exists():
-                    clip_rect, dpi = compute_crop_rect_and_dpi(page, box, v.type, crop_cfg)
-                    if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
-                        logger.warning(
-                            f"Skipping degenerate visual crop for '{box.id}' on p{page_num}: "
-                            f"{clip_rect}"
-                        )
+                for box in loc.boxes:
+                    if not box.found or box.id not in visual_map:
                         continue
-                    crop_path.parent.mkdir(parents=True, exist_ok=True)
-                    pix = page.get_pixmap(dpi=dpi, clip=clip_rect)
-                    pix.save(str(crop_path))
-                    logger.debug(
-                        f"Cropped {box.id} on p{page_num} at {dpi} DPI -> {crop_filename}"
-                    )
 
-                crops_by_visual[box.id].append(crop_path)
+                    v = visual_map[box.id]
+                    debug_boxes.append((box.id, box.box_2d, v.type))
 
-            if debug_boxes:
-                page_img = _resolve_localize_page_image(artifacts, page_num, config)
-                debug_path = artifacts.debug_dir / f"p{page_num}_localized_bboxes.png"
-                padding = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
-                generate_debug_overlay(page_img, debug_boxes, debug_path, padding_ratio=padding)
+                    crop_filename = f"{box.id}__p{page_num}.png"
+                    crop_path = artifacts.crops_dir / crop_filename
 
-    finally:
-        doc.close()
+                    if not crop_path.exists():
+                        clip_rect, dpi = compute_crop_rect_and_dpi(page, box, v.type, crop_cfg)
+                        if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
+                            logger.warning(
+                                f"Skipping degenerate visual crop for '{box.id}' on p{page_num}: "
+                                f"{clip_rect}"
+                            )
+                            continue
+                        crop_path.parent.mkdir(parents=True, exist_ok=True)
+                        pix = page.get_pixmap(dpi=dpi, clip=clip_rect)
+                        pix.save(str(crop_path))
+                        logger.debug(
+                            f"Cropped {box.id} on p{page_num} at {dpi} DPI -> {crop_filename}"
+                        )
+
+                    crops_by_visual[box.id].append(crop_path)
+
+                if debug_boxes:
+                    pending_debug_overlays.append((page_num, debug_boxes))
+        finally:
+            doc.close()
+
+    for page_num, debug_boxes in pending_debug_overlays:
+        page_img = _resolve_localize_page_image(artifacts, page_num, config)
+        debug_path = artifacts.debug_dir / f"p{page_num}_localized_bboxes.png"
+        padding = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
+        generate_debug_overlay(page_img, debug_boxes, debug_path, padding_ratio=padding)
 
     resolved_profile = resolve_ingestion_profile(config, visual_domain_profile)
     stage_fp = build_stage_fingerprint(
@@ -1413,56 +1419,57 @@ def crop_elements(
     element_crops_dir = artifacts.element_crops_dir
     element_crops_dir.mkdir(parents=True, exist_ok=True)
 
-    doc = fitz.open(str(pdf_path))
+    crop_cfg = config.gemini.crop if config and hasattr(config, "gemini") else None
+    pad_ratio = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
+
+    border_touch_events: list[dict[str, Any]] = []
+    with FITZ_LOCK:
+        doc = fitz.open(str(pdf_path))
     try:
-        if page_num < 1 or page_num > len(doc):
-            logger.warning(
-                f"Skipping element crops for '{visual_id}': out-of-range page_num={page_num} (len="
-                f"{len(doc)})."
-            )
-            return element_crops
-
-        page = doc[page_num - 1]
-        width_pt = visual_clip_rect.width
-        height_pt = visual_clip_rect.height
-        if width_pt <= 0 or height_pt <= 0:
-            logger.warning(
-                f"Skipping element crops for '{visual_id}': empty visual_clip_rect="
-                f"{visual_clip_rect}."
-            )
-            return element_crops
-
-        crop_cfg = config.gemini.crop if config and hasattr(config, "gemini") else None
-        pad_ratio = getattr(crop_cfg, "padding_ratio", 0.05) if crop_cfg else 0.05
-
-        # Pre-compute physical rectangles for every element part so border-touch expansion
-        # can stop before neighboring element boxes.
-        sibling_parts: list[tuple[str, int, fitz.Rect]] = []
-        for sib_box in element_boxes:
-            if not sib_box.found:
-                continue
-            sib_coords_list = [sib_box.box_2d]
-            if getattr(sib_box, "extra_boxes_2d", None):
-                sib_coords_list.extend(sib_box.extra_boxes_2d)
-            for sib_part_idx, sib_coords in enumerate(sib_coords_list):
-                sibling_parts.append(
-                    (
-                        sib_box.id,
-                        sib_part_idx,
-                        _normalized_box_to_rect(sib_coords, visual_clip_rect),
-                    )
+        with FITZ_LOCK:
+            if page_num < 1 or page_num > len(doc):
+                logger.warning(
+                    f"Skipping element crops for '{visual_id}': out-of-range page_num={page_num} "
+                    f"(len={len(doc)})."
                 )
+                return element_crops
 
-        parent_rect = fitz.Rect(
-            max(page.rect.x0, visual_clip_rect.x0),
-            max(page.rect.y0, visual_clip_rect.y0),
-            min(page.rect.x1, visual_clip_rect.x1),
-            min(page.rect.y1, visual_clip_rect.y1),
-        )
-        if parent_rect.is_empty or parent_rect.width < 1.0 or parent_rect.height < 1.0:
-            parent_rect = fitz.Rect(page.rect)
+            page = doc[page_num - 1]
+            width_pt = visual_clip_rect.width
+            height_pt = visual_clip_rect.height
+            if width_pt <= 0 or height_pt <= 0:
+                logger.warning(
+                    f"Skipping element crops for '{visual_id}': empty visual_clip_rect="
+                    f"{visual_clip_rect}."
+                )
+                return element_crops
 
-        border_touch_events: list[dict[str, Any]] = []
+            # Pre-compute physical rectangles for every element part so border-touch expansion
+            # can stop before neighboring element boxes.
+            sibling_parts: list[tuple[str, int, fitz.Rect]] = []
+            for sib_box in element_boxes:
+                if not sib_box.found:
+                    continue
+                sib_coords_list = [sib_box.box_2d]
+                if getattr(sib_box, "extra_boxes_2d", None):
+                    sib_coords_list.extend(sib_box.extra_boxes_2d)
+                for sib_part_idx, sib_coords in enumerate(sib_coords_list):
+                    sibling_parts.append(
+                        (
+                            sib_box.id,
+                            sib_part_idx,
+                            _normalized_box_to_rect(sib_coords, visual_clip_rect),
+                        )
+                    )
+
+            parent_rect = fitz.Rect(
+                max(page.rect.x0, visual_clip_rect.x0),
+                max(page.rect.y0, visual_clip_rect.y0),
+                min(page.rect.x1, visual_clip_rect.x1),
+                min(page.rect.y1, visual_clip_rect.y1),
+            )
+            if parent_rect.is_empty or parent_rect.width < 1.0 or parent_rect.height < 1.0:
+                parent_rect = fitz.Rect(page.rect)
 
         for box in element_boxes:
             if not box.found:
@@ -1474,27 +1481,28 @@ def crop_elements(
 
             crops_for_elem: list[Path] = []
             for part_idx, coords in enumerate(all_box_coords):
-                ymin, xmin, ymax, xmax = _normalize_box_2d(coords)
-                part_x0 = visual_clip_rect.x0 + (xmin / 1000.0) * width_pt
-                part_y0 = visual_clip_rect.y0 + (ymin / 1000.0) * height_pt
-                part_x1 = visual_clip_rect.x0 + (xmax / 1000.0) * width_pt
-                part_y1 = visual_clip_rect.y0 + (ymax / 1000.0) * height_pt
+                with FITZ_LOCK:
+                    ymin, xmin, ymax, xmax = _normalize_box_2d(coords)
+                    part_x0 = visual_clip_rect.x0 + (xmin / 1000.0) * width_pt
+                    part_y0 = visual_clip_rect.y0 + (ymin / 1000.0) * height_pt
+                    part_x1 = visual_clip_rect.x0 + (xmax / 1000.0) * width_pt
+                    part_y1 = visual_clip_rect.y0 + (ymax / 1000.0) * height_pt
 
-                part_rect = fitz.Rect(part_x0, part_y0, part_x1, part_y1)
-                sibling_rects = [
-                    rect
-                    for sib_id, sib_part_idx, rect in sibling_parts
-                    if not (sib_id == box.id and sib_part_idx == part_idx)
-                ]
-                pad_x = pad_ratio * (part_x1 - part_x0)
-                pad_y = pad_ratio * (part_y1 - part_y0)
-                clip_rect = _initial_element_crop_rect(
-                    part_rect,
-                    page.rect,
-                    sibling_rects,
-                    pad_x=pad_x,
-                    pad_y=pad_y,
-                )
+                    part_rect = fitz.Rect(part_x0, part_y0, part_x1, part_y1)
+                    sibling_rects = [
+                        rect
+                        for sib_id, sib_part_idx, rect in sibling_parts
+                        if not (sib_id == box.id and sib_part_idx == part_idx)
+                    ]
+                    pad_x = pad_ratio * (part_x1 - part_x0)
+                    pad_y = pad_ratio * (part_y1 - part_y0)
+                    clip_rect = _initial_element_crop_rect(
+                        part_rect,
+                        page.rect,
+                        sibling_rects,
+                        pad_x=pad_x,
+                        pad_y=pad_y,
+                    )
                 if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
                     logger.warning(
                         f"Skipping degenerate element crop '{visual_id}__{box.id}' "
@@ -1505,11 +1513,14 @@ def crop_elements(
                 part_suffix = f"_part{part_idx}" if len(all_box_coords) > 1 else ""
                 crop_file = element_crops_dir / f"{visual_id}__{box.id}{part_suffix}.png"
                 if not crop_file.exists():
-                    target_dpi = _compute_target_dpi(clip_rect, crop_cfg, default_base_dpi=400)
-                    pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
-                    touches = detect_border_touch(pix)
+                    with FITZ_LOCK:
+                        target_dpi = _compute_target_dpi(clip_rect, crop_cfg, default_base_dpi=400)
+                        pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
+                        pil_image = _pixmap_to_pil(pix)
+                    touches = detect_border_touch(pil_image)
                     if any(touches.values()):
-                        original_rect = fitz.Rect(clip_rect)
+                        with FITZ_LOCK:
+                            original_rect = fitz.Rect(clip_rect)
                         original_touching_sides = sorted(
                             side for side, touched in touches.items() if touched
                         )
@@ -1534,14 +1545,15 @@ def crop_elements(
                             }
                             if not any(active_touches.values()):
                                 break
-                            expanded_rect, step_statuses = _expand_clip_rect_for_border_touch(
-                                clip_rect,
-                                parent_rect,
-                                sibling_rects,
-                                active_touches,
-                                expand_x=step_expand_x,
-                                expand_y=step_expand_y,
-                            )
+                            with FITZ_LOCK:
+                                expanded_rect, step_statuses = _expand_clip_rect_for_border_touch(
+                                    clip_rect,
+                                    parent_rect,
+                                    sibling_rects,
+                                    active_touches,
+                                    expand_x=step_expand_x,
+                                    expand_y=step_expand_y,
+                                )
                             iterations += 1
                             for side, status in step_statuses.items():
                                 statuses[side] = status
@@ -1550,11 +1562,13 @@ def crop_elements(
                             if expanded_rect == clip_rect:
                                 break
                             clip_rect = expanded_rect
-                            target_dpi = _compute_target_dpi(
-                                clip_rect, crop_cfg, default_base_dpi=400
-                            )
-                            pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
-                            touches = detect_border_touch(pix)
+                            with FITZ_LOCK:
+                                target_dpi = _compute_target_dpi(
+                                    clip_rect, crop_cfg, default_base_dpi=400
+                                )
+                                pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
+                                pil_image = _pixmap_to_pil(pix)
+                            touches = detect_border_touch(pil_image)
                         event = {
                             "element_id": box.id,
                             "part": part_idx,
@@ -1579,25 +1593,27 @@ def crop_elements(
                                 logger.warning(
                                     f"border_touch {crop_file.name}: side={side} status={status}"
                                 )
-                    pix.save(str(crop_file))
+                    with FITZ_LOCK:
+                        pix.save(str(crop_file))
 
                 crops_for_elem.append(crop_file)
 
             if crops_for_elem:
                 element_crops[box.id] = crops_for_elem
 
-        if border_touch_events:
-            try:
-                artifacts.debug_dir.mkdir(parents=True, exist_ok=True)
-                artifacts.save_json(
-                    artifacts.debug_dir / f"{visual_id}_border_touch.json",
-                    {"visual_id": visual_id, "events": border_touch_events},
-                )
-            except Exception as exc:
-                logger.debug(f"Could not write border-touch metadata for '{visual_id}': {exc}")
-
     finally:
-        doc.close()
+        with FITZ_LOCK:
+            doc.close()
+
+    if border_touch_events:
+        try:
+            artifacts.debug_dir.mkdir(parents=True, exist_ok=True)
+            artifacts.save_json(
+                artifacts.debug_dir / f"{visual_id}_border_touch.json",
+                {"visual_id": visual_id, "events": border_touch_events},
+            )
+        except Exception as exc:
+            logger.debug(f"Could not write border-touch metadata for '{visual_id}': {exc}")
 
     return element_crops
 
