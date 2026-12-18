@@ -148,6 +148,9 @@ class GeminiClient:
         self._stage_usage_by_scope: dict[str, dict[str, StageUsage]] = {}
         self._counters_by_scope: dict[str, dict[str, int]] = {}
 
+        # Thread-safe lazy initialization of the underlying Gemini SDK client
+        self._client_lock = threading.Lock()
+
     def _build_sdk_client(self, api_key: str) -> Any:
         """Construct the underlying google.genai.Client with configured timeout."""
         genai = self._genai
@@ -196,13 +199,15 @@ class GeminiClient:
     def _client(self) -> Any:
         """Lazily initialize google.genai.Client only when a Gemini provider call runs."""
         if self._sdk_client is None:
-            resolved_key = self._api_key
-            if not resolved_key and self._api_key_resolver is not None:
-                resolved_key = self._api_key_resolver()
-            if not resolved_key:
-                resolved_key = self._resolve_default_gemini_api_key()
-            self._api_key = resolved_key
-            self._sdk_client = self._build_sdk_client(resolved_key)
+            with self._client_lock:
+                if self._sdk_client is None:
+                    resolved_key = self._api_key
+                    if not resolved_key and self._api_key_resolver is not None:
+                        resolved_key = self._api_key_resolver()
+                    if not resolved_key:
+                        resolved_key = self._resolve_default_gemini_api_key()
+                    self._api_key = resolved_key
+                    self._sdk_client = self._build_sdk_client(resolved_key)
         return self._sdk_client
 
     @_client.setter

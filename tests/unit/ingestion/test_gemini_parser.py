@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -637,6 +640,36 @@ def test_gemini_parser_resumes_without_api_calls(tmp_path: Path, synthetic_pdf: 
 # ===================================================================
 # 9. Gemini Client & Pipeline Error Handling tests
 # ===================================================================
+
+
+def test_client_lazy_init_builds_sdk_client_once_under_concurrency():
+    """Concurrent _client access with api_key=None must construct the SDK client exactly once."""
+    client = GeminiClient(GeminiParserConfig(), api_key=None)
+    client._api_key_resolver = lambda: "resolved_test_key"
+
+    built = object()
+
+    def _build(api_key: str):
+        time.sleep(0.05)
+        return built
+
+    client._build_sdk_client = MagicMock(side_effect=_build)
+
+    workers = 8
+    start_barrier = threading.Barrier(workers)
+
+    def _get_client(_: int):
+        start_barrier.wait()
+        return client._client
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(_get_client, range(workers)))
+
+    client._build_sdk_client.assert_called_once_with("resolved_test_key")
+    assert client._build_sdk_client.call_count == 1
+    assert all(result is built for result in results)
+    assert client._sdk_client is built
+    assert client._api_key == "resolved_test_key"
 
 
 def test_client_validate_response_recitation_raises():
