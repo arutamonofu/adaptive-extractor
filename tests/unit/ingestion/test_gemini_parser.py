@@ -2020,7 +2020,7 @@ class _HttpStatusError(Exception):
         self.code = code
 
 
-@pytest.mark.parametrize("status_code", [400, 403])
+@pytest.mark.parametrize("status_code", [400, 403, 404])
 def test_client_permanent_4xx_is_not_retried(monkeypatch, status_code):
     client = GeminiClient(
         GeminiParserConfig(max_retries=5, retry_delay=0.0), api_key="test_key"
@@ -2040,7 +2040,7 @@ def test_client_permanent_4xx_is_not_retried(monkeypatch, status_code):
     sleep.assert_not_called()
 
 
-@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize("status_code", [429, 499, 503])
 def test_client_transient_http_errors_are_retried(monkeypatch, status_code):
     max_retries = 3
     client = GeminiClient(

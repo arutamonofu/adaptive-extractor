@@ -1342,7 +1342,7 @@ class GeminiClient:
                 if (
                     status_code is not None
                     and 400 <= status_code < 500
-                    and status_code not in (408, 429)
+                    and status_code not in (408, 429, 499)
                 ):
                     raise
                 last_exc = exc
