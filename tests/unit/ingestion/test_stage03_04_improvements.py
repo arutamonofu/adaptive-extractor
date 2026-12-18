@@ -41,6 +41,7 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
 from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_to_pil
 from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
     _molecular_entity_panel,
+    _panel_range_labels,
     detect_visual_parse_silent_error,
 )
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
@@ -894,6 +895,72 @@ def test_silent_guard_detects_real_missing_panel_with_typographic_dash() -> None
             description="",
         )
         == "incomplete_molecular_panels"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_labels"),
+    [
+        ("Figure 3 (A-E)", set("ABCDE")),
+        ("Figure 3A\u2013E", set("ABCDE")),
+        ("Fig. 3A-E", set("ABCDE")),
+        ("Figure 3.1A-C", set("ABC")),
+        ("Scheme 2 (A\u2013D)", set("ABCD")),
+        ("Panels A-C", set("ABC")),
+        ("Figure 3: A\u2013D", set("ABCD")),
+        ("[A\u2013D]", set("ABCD")),
+    ],
+)
+def test_silent_guard_detects_panel_ranges_in_anchored_and_bracket_forms(
+    text: str, expected_labels: set[str]
+) -> None:
+    assert _panel_range_labels(text, "") == expected_labels
+
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption=text,
+            description="",
+        )
+        == "incomplete_molecular_panels"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2a\u20132l",
+        "C-N",
+        "O-H",
+        "M-O",
+        "N-C(O)",
+        "Complex M-O",
+        "Complexes with (C\u2013N) and (C\u2013O) chelates",
+        "(M\u2013O)",
+        "Figure 3 (E\u2013A)",
+        "PanelsA-C",
+    ],
+)
+def test_silent_guard_ignores_non_panel_ranges(text: str) -> None:
+    assert _panel_range_labels(text, "") == set()
+
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption=text,
+            description="",
+        )
+        is None
     )
 
 

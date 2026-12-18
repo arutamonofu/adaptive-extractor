@@ -27,10 +27,14 @@ _INVIS_CHARS_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
 _PANEL_RANGE_RE = re.compile(
     r"(?:"
     # Explicit anchor: Figure/Fig./Scheme/Panel(s)/Structure(s)/Complex(es)
-    # with an optional number and optional opening bracket before the range.
+    # with an optional number before the range. When a number is present, the
+    # panel letter may be attached directly to it ("Figure 3A-E" / "Figure 3.1A-C").
     r"(?i:Figure|Fig\.?|Scheme|Panels?|Structures?|Complexes?)"
-    r"(?:\s+\d+(?:[A-Za-z])?(?:\.\d+)*)?"
-    r"(?:\s*[(\[]\s*|\s+)"
+    r"(?:"
+    r"\s+\d+(?:\.\d+)*(?:\s*[(\[:,]\s*|\s+|(?<=\d))"
+    r"|"
+    r"(?:\s*[(\[:,]\s*|\s+)"
+    r")"
     r"([A-Z])\s*[\u2013\u2014\u2212-]\s*([A-Z])"
     r"|"
     # Unanchored ranges are only accepted with a typographic dash in brackets.
@@ -392,6 +396,10 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
         for match in _PANEL_RANGE_RE.finditer(text):
             start = ord(match.group(1) or match.group(3))
             end = ord(match.group(2) or match.group(4))
+            # Panel ranges start at A; this filters chemical bond notation such as
+            # "(C-N)" / "(M-O)" and labels like "Complex M-O".
+            if start != ord("A"):
+                continue
             if end <= start:
                 continue
             size = end - start + 1
