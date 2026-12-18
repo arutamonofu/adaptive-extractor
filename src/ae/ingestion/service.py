@@ -1115,6 +1115,7 @@ class VisualParsingService:
                                     decomp.composition_template or "", elem.element_id
                                 )
                                 elem_callout_kwargs: dict[str, Any] = dict(callout_kwargs)
+                                elem_callout_kwargs["visual_id"] = visual_id
                                 if getattr(elem, "label", None):
                                     elem_priority = _extract_target_compound_tokens(
                                         "", extra_tokens=[str(elem.label)]

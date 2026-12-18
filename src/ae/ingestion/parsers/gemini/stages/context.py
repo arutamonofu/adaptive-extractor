@@ -79,7 +79,7 @@ def _build_visual_mention_pattern(visual_id: str) -> Optional[re.Pattern[str]]:
 
 
 _VISUAL_REFERENCE_RE = re.compile(
-    r"\b(?:Figure|Fig\.?|Scheme|Table|Chart|Plot|Diagram)\s*"
+    r"\b(?:Figure|Fig\.?|Scheme|Chart|Diagram)\s*"
     r"[A-Z]?\d+[A-Za-z]?(?:\s*[–—,-]\s*[A-Za-z0-9]+)?\b",
     re.IGNORECASE,
 )
@@ -406,6 +406,7 @@ def extract_element_callout_context(
     element_label: str,
     *,
     exclude_text: str = "",
+    visual_id: Optional[str] = None,
     max_callout_chars: int = 1200,
     enable_chemistry_callouts: Optional[bool] = None,
     visual_domain_profile: Any = None,
@@ -428,8 +429,16 @@ def extract_element_callout_context(
     prose_only = _ANY_VISUAL_RE.sub("", doc_md)
     prose_only = _COMMENT_RE.sub("", prose_only)
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", prose_only) if p.strip()]
+    callout_candidates = paragraphs
+    if visual_id:
+        mention_re = _build_visual_mention_pattern(visual_id)
+        callout_candidates = [
+            p_clean
+            for p_clean in paragraphs
+            if not _references_other_visual(p_clean, mention_re)
+        ]
     callout_paras = _select_callout_paragraphs(
-        paragraphs,
+        callout_candidates,
         tokens,
         already_included=exclude_text,
         max_callout_chars=max_callout_chars,

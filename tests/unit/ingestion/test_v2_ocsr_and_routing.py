@@ -451,9 +451,11 @@ def test_visual_parsing_service_passes_priority_tokens_for_composite_elements(
         composition_template='<element id="mol_5a"/>',
     )
     captured_priorities: list[list[str] | None] = []
+    captured_visual_ids: list[str | None] = []
 
     def _spy_elem_callouts(doc_md_text, label, **kwargs):  # noqa: ANN001, ANN003
         captured_priorities.append(kwargs.get("priority_tokens"))
+        captured_visual_ids.append(kwargs.get("visual_id"))
         return ""
 
     page_loc = PageLocalization(
@@ -471,3 +473,4 @@ def test_visual_parsing_service_passes_priority_tokens_for_composite_elements(
         svc.parse_visuals("doc1", ["Scheme_1"])
 
     assert captured_priorities == [["5a"]]
+    assert captured_visual_ids == ["Scheme_1"]

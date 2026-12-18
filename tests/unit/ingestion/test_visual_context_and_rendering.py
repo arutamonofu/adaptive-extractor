@@ -487,3 +487,85 @@ def test_in_text_callouts_filter_other_visual_references_on_abram2006() -> None:
     assert pattern.search("Figure 30") is None
     assert pattern.search("3") is None
 
+
+def test_references_other_visual_ignores_table_but_rejects_foreign_figure() -> None:
+    from ae.ingestion.parsers.gemini.stages.context import (
+        _build_visual_mention_pattern,
+        _references_other_visual,
+    )
+
+    pattern = _build_visual_mention_pattern("Figure_3")
+    table_para = (
+        "HRMS (ESI) calcd for C12H10O2 [M+H]+ 187.0754, found 187.0758 "
+        "for Compound 3a; see Table 1."
+    )
+    figure_para = (
+        "HRMS (ESI) calcd for C13H11NO2 [M+H]+ 214.0868, found 214.0872 "
+        "for Compound 3a; see Figure 1."
+    )
+
+    assert _references_other_visual(table_para, pattern) is False
+    assert _references_other_visual(figure_para, pattern) is True
+
+
+def test_element_callout_context_visual_id_filter_and_table_modality() -> None:
+    table_para = (
+        "HRMS (ESI) calcd for C12H10O2 [M+H]+ 187.0754, found 187.0758 "
+        "for Compound 3a; see Table 1."
+    )
+    figure_para = (
+        "HRMS (ESI) calcd for C13H11NO2 [M+H]+ 214.0868, found 214.0872 "
+        "for Compound 3a; see Figure 1."
+    )
+    doc_md = "\n\n".join(
+        [
+            "## Experimental Section",
+            table_para,
+            figure_para,
+            '<visual id="Figure_3">\nCompound 3a\n</visual>',
+        ]
+    )
+
+    filtered = extract_element_callout_context(doc_md, "3a", visual_id="Figure_3")
+    assert "In-text callouts:" in filtered
+    assert "C12H10O2" in filtered
+    assert "Table 1" in filtered
+    assert "C13H11NO2" not in filtered
+    assert "Figure 1" not in filtered
+
+    unfiltered = extract_element_callout_context(doc_md, "3a")
+    assert "C12H10O2" in unfiltered
+    assert "C13H11NO2" in unfiltered
+
+
+def test_local_text_context_keeps_table_reference_in_callouts() -> None:
+    table_para = (
+        "HRMS (ESI) calcd for C12H10O2 [M+H]+ 187.0754, found 187.0758 "
+        "for Compound 3a; see Table 1."
+    )
+    figure_para = (
+        "HRMS (ESI) calcd for C13H11NO2 [M+H]+ 214.0868, found 214.0872 "
+        "for Compound 3a; see Figure 1."
+    )
+    doc_md = "\n\n".join(
+        [
+            "## Experimental Section",
+            table_para,
+            figure_para,
+            '<visual id="Figure_3">\nCompound 3a\n</visual>',
+        ]
+    )
+
+    ctx = extract_local_text_context(
+        doc_md,
+        "Figure_3",
+        caption_map={"Figure_3": "Compound 3a"},
+        max_before_chars=0,
+        max_after_chars=0,
+        max_ref_chars=0,
+    )
+    callout_body = ctx.split("In-text callouts:\n", 1)[1] if "In-text callouts:" in ctx else ""
+    assert "C12H10O2" in callout_body
+    assert "Table 1" in callout_body
+    assert "C13H11NO2" not in callout_body
+
