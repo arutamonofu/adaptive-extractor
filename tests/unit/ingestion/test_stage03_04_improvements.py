@@ -23,6 +23,7 @@ from ae.ingestion.parsers.gemini.schemas import (
     ElementManifestItem,
     ManifestVisual,
     MolecularParseResult,
+    TableParseResult,
     VisualBox,
     VisualDecomposition,
 )
@@ -1132,6 +1133,89 @@ def test_parse_single_visual_accepts_molecular_retry_on_partial_improvement() ->
     client.generate_structured.side_effect = [initial, retry]
 
     result = parse_single_visual(client, visual, [], "Scheme 1 (A\u2013E)", cfg)
+
+    assert client.generate_structured.call_count == 2
+    assert result is retry
+
+
+@pytest.mark.parametrize("retry_status", ["failed", "no_extractable_structure"])
+def test_parse_single_visual_keeps_primary_molecular_on_terminal_retry(
+    retry_status: str,
+) -> None:
+    cfg = _cfg()
+    cfg.execution.silent_error_guard = True
+    cfg.stages.parse_visuals.molecule.validation.validate_rdkit = False
+
+    visual = ManifestVisual(
+        id="Scheme_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Chemical structure",
+    )
+    initial = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO???")],
+    )
+    retry = MolecularParseResult(status=retry_status)
+
+    client = MagicMock()
+    client.generate_structured.side_effect = [initial, retry]
+
+    result = parse_single_visual(client, visual, [], "Scheme 1", cfg)
+
+    assert client.generate_structured.call_count == 2
+    assert result is initial
+
+
+def test_parse_single_visual_keeps_primary_table_on_failed_retry() -> None:
+    cfg = _cfg()
+    cfg.execution.silent_error_guard = True
+
+    visual = ManifestVisual(
+        id="Table_1",
+        type="table",
+        pages=[1],
+        description="Data table",
+    )
+    initial = TableParseResult(
+        status="success",
+        content="<table><tr><td>1</td></tr>",
+    )
+    retry = TableParseResult(status="failed", content="")
+
+    client = MagicMock()
+    client.generate_structured.side_effect = [initial, retry]
+
+    result = parse_single_visual(client, visual, [], "Table 1", cfg)
+
+    assert client.generate_structured.call_count == 2
+    assert result is initial
+
+
+def test_parse_single_visual_accepts_successful_molecular_retry_with_valid_entity() -> None:
+    cfg = _cfg()
+    cfg.execution.silent_error_guard = True
+    cfg.stages.parse_visuals.molecule.validation.validate_rdkit = False
+
+    visual = ManifestVisual(
+        id="Scheme_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Chemical structure",
+    )
+    initial = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO???")],
+    )
+    retry = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO")],
+    )
+
+    client = MagicMock()
+    client.generate_structured.side_effect = [initial, retry]
+
+    result = parse_single_visual(client, visual, [], "Scheme 1", cfg)
 
     assert client.generate_structured.call_count == 2
     assert result is retry

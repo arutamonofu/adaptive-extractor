@@ -398,7 +398,10 @@ def parse_single_visual(
                     description=visual_description,
                     panel_label=visual_panel_label,
                 )
-                if isinstance(res, MolecularParseResult) and isinstance(
+                retry_status = getattr(retry_res, "status", "success")
+                if retry_status != "success":
+                    keep_retry = False
+                elif isinstance(res, MolecularParseResult) and isinstance(
                     retry_res, MolecularParseResult
                 ):
                     res_usable = _usable_molecular_entity_count(res)
