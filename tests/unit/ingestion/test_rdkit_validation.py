@@ -2118,3 +2118,195 @@ def test_drops_metal_center_inactive_without_coordination_flag() -> None:
     ) is False
 
 
+def test_visual_roundtrip_empty_label_matches_check(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "empty_label.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    ent = ChemicalEntity(label="", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(
+        items=[
+            VisualRoundTripItem(
+                label="[#1]",
+                matches_drawing=False,
+                discrepancy="wrong chain length",
+                corrected_smiles="CCO",
+            )
+        ]
+    )
+
+    rdkit_validation._run_visual_roundtrip_check(
+        [ent],
+        [crop],
+        client,
+        {},
+        mode="always",
+        min_chain_carbons=6,
+        min_heavy_atoms=35,
+        resolved_model=None,
+        resolved_temp=None,
+        resolved_tokens=None,
+        resolved_res=None,
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+    )
+
+    assert ent.label == ""
+    assert ent.smiles == "CCO"
+    prompt = client.generate_structured.call_args.args[0][-1]
+    assert "- Label '[#1]':" in prompt
+
+
+def test_visual_roundtrip_empty_label_matches_repair(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "empty_label_repair.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    ent = ChemicalEntity(label="", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="[#1]",
+                    matches_drawing=False,
+                    discrepancy="wrong chain length",
+                )
+            ]
+        ),
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="[#1]",
+                    matches_drawing=False,
+                    corrected_smiles="CCO",
+                )
+            ]
+        ),
+    ]
+
+    rdkit_validation._run_visual_roundtrip_check(
+        [ent],
+        [crop],
+        client,
+        {},
+        mode="always",
+        min_chain_carbons=6,
+        min_heavy_atoms=35,
+        resolved_model=None,
+        resolved_temp=None,
+        resolved_tokens=None,
+        resolved_res=None,
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+    )
+
+    assert ent.label == ""
+    assert ent.smiles == "CCO"
+    assert [
+        call.kwargs.get("stage_name")
+        for call in client.generate_structured.call_args_list
+    ] == ["visual_roundtrip_check", "visual_roundtrip_repair"]
+    repair_prompt = client.generate_structured.call_args_list[1].args[0][-1]
+    assert "- Label '[#1]':" in repair_prompt
+
+
+def test_visual_roundtrip_empty_label_matches_syntax_retry(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "empty_label_retry.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    ent = ChemicalEntity(label="", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="[#1]",
+                    matches_drawing=False,
+                    discrepancy="wrong chain length",
+                )
+            ]
+        ),
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="[#1]",
+                    matches_drawing=False,
+                    corrected_smiles="C1CC",
+                )
+            ]
+        ),
+        SmilesCorrectionResponse(
+            corrections=[
+                SmilesCorrectionItem(label="[#1]", corrected_smiles="CCO"),
+            ]
+        ),
+    ]
+
+    rdkit_validation._run_visual_roundtrip_check(
+        [ent],
+        [crop],
+        client,
+        {},
+        mode="always",
+        min_chain_carbons=6,
+        min_heavy_atoms=35,
+        resolved_model=None,
+        resolved_temp=None,
+        resolved_tokens=None,
+        resolved_res=None,
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+    )
+
+    assert ent.label == ""
+    assert ent.smiles == "CCO"
+    assert [
+        call.kwargs.get("stage_name")
+        for call in client.generate_structured.call_args_list
+    ] == [
+        "visual_roundtrip_check",
+        "visual_roundtrip_repair",
+        "visual_roundtrip_syntax_repair",
+    ]
+    retry_prompt = client.generate_structured.call_args_list[2].args[0][-1]
+    assert "- Label '[#1]':" in retry_prompt
+
+
+def test_rdkit_correction_empty_label_uses_bracket_prompt_and_matches() -> None:
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[
+            SmilesCorrectionItem(label="[#1]", corrected_smiles="CCO"),
+        ]
+    )
+    ent = ChemicalEntity(
+        label="",
+        smiles="INVALID_SMILES_123",
+        role="starting_material",
+    )
+
+    updated, _replacements = validate_and_correct_entities(
+        entities=[ent],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+    )
+
+    assert updated[0].label == ""
+    assert updated[0].smiles == "CCO"
+    prompt = client.generate_structured.call_args.args[0][-1]
+    assert "- Label '[#1]':" in prompt

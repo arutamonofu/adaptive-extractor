@@ -1020,7 +1020,11 @@ def _run_visual_roundtrip_syntax_retry(
         item: Optional[SmilesCorrectionItem] = None
         if exact_key in corrections_by_label and corrections_by_label[exact_key]:
             item = corrections_by_label[exact_key].popleft()
-        elif fallback_key in corrections_by_label and corrections_by_label[fallback_key]:
+        elif (
+            fallback_key
+            and fallback_key in corrections_by_label
+            and corrections_by_label[fallback_key]
+        ):
             item = corrections_by_label[fallback_key].popleft()
         corrected = (
             (getattr(item, "corrected_smiles", None) or "").strip()
@@ -1094,12 +1098,12 @@ def _run_visual_roundtrip_repair(
 
     invalid_candidates: list[tuple[str, int, ChemicalEntity, str, str, str]] = []
     for prompt_label, idx, ent, disc, _ in repair_candidates:
-        exact_key = prompt_label.strip().lower()
+        exact_key = (prompt_label or "").strip().lower()
         fallback_key = (ent.label or "").strip().lower()
         item: Optional[VisualRoundTripItem] = None
         if exact_key in items_by_label and items_by_label[exact_key]:
             item = items_by_label[exact_key].popleft()
-        elif fallback_key in items_by_label and items_by_label[fallback_key]:
+        elif fallback_key and fallback_key in items_by_label and items_by_label[fallback_key]:
             item = items_by_label[fallback_key].popleft()
         if item is None:
             continue
@@ -1260,7 +1264,12 @@ def _run_visual_roundtrip_check(
     for i, (_, ent, _) in enumerate(candidates):
         raw_label = (ent.label or "").strip()
         norm_label = raw_label.lower()
-        prompt_label = f"{raw_label} [#{i + 1}]" if label_counts[norm_label] > 1 else raw_label
+        if not raw_label:
+            prompt_label = f"[#{i + 1}]"
+        elif label_counts[norm_label] > 1:
+            prompt_label = f"{raw_label} [#{i + 1}]"
+        else:
+            prompt_label = raw_label
         prompt_labels.append(prompt_label)
         desc_lines.append(
             f"- Label '{prompt_label}': extracted SMILES `{ent.smiles}` "
@@ -1319,7 +1328,7 @@ def _run_visual_roundtrip_check(
         item: Optional[VisualRoundTripItem] = None
         if exact_key in items_by_label and items_by_label[exact_key]:
             item = items_by_label[exact_key].popleft()
-        elif fallback_key in items_by_label and items_by_label[fallback_key]:
+        elif fallback_key and fallback_key in items_by_label and items_by_label[fallback_key]:
             item = items_by_label[fallback_key].popleft()
         if item is None or item.matches_drawing:
             continue
@@ -1580,9 +1589,12 @@ def validate_and_correct_entities(
                 finding = findings[idx] if findings else None
                 raw_label = (ent.label or "").strip()
                 norm_label = raw_label.lower()
-                prompt_label = (
-                    f"{raw_label} [#{pos + 1}]" if invalid_counts[norm_label] > 1 else raw_label
-                )
+                if not raw_label:
+                    prompt_label = f"[#{pos + 1}]"
+                elif invalid_counts[norm_label] > 1:
+                    prompt_label = f"{raw_label} [#{pos + 1}]"
+                else:
+                    prompt_label = raw_label
                 invalid_prompt_labels[idx] = prompt_label
                 items_lines.append(
                     f"- Label '{prompt_label}': SMILES '{ent.smiles}' "
@@ -1640,19 +1652,22 @@ def validate_and_correct_entities(
 
                 corr_queues: dict[str, deque[SmilesCorrectionItem]] = {}
                 for c in corr_res.corrections:
-                    if c.label:
-                        corr_queues.setdefault(c.label.strip().lower(), deque()).append(c)
+                    lbl = (getattr(c, "label", None) or "").strip().lower()
+                    if lbl:
+                        corr_queues.setdefault(lbl, deque()).append(c)
                 rejection_notes: dict[int, list[str]] = {}
                 changed_indices: set[int] = set()
                 flagged_improvements: set[int] = set()
                 markush_to_concrete_indices: set[int] = set()
 
                 for idx, ent, _ in invalid:
-                    exact_label = invalid_prompt_labels.get(idx, ent.label).strip().lower()
-                    norm_label = ent.label.strip().lower()
+                    exact_label = (
+                        invalid_prompt_labels.get(idx, ent.label) or ""
+                    ).strip().lower()
+                    norm_label = (ent.label or "").strip().lower()
                     if exact_label in corr_queues and corr_queues[exact_label]:
                         corr_item = corr_queues[exact_label].popleft()
-                    elif norm_label in corr_queues and corr_queues[norm_label]:
+                    elif norm_label and norm_label in corr_queues and corr_queues[norm_label]:
                         corr_item = corr_queues[norm_label].popleft()
                     else:
                         continue
