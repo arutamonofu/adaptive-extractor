@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     _finding_expected_formulas,
     _is_markush_smiles,
     _parse_oracle_mol,
+    _parse_oracle_mol_with_error,
     check_chembl_structure,
     check_chembl_structure_detailed,
     formulas_compatible,
@@ -31,6 +33,33 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
 )
 
 logger = logging.getLogger(__name__)
+
+# RDKit's CaptureErrorLog is process-global, not thread-local: overlapping
+# captures steal each other's messages and can mix diagnostics across workers.
+_RDKIT_CAPTURE_LOCK = threading.RLock()
+_RDKIT_LOGS_DISABLED = False
+_GENERIC_RDKIT_PARSE_ERROR_PREFIX = "invalid SMILES syntax or valence:"
+
+
+def _ensure_rdkit_logs_disabled(rdBase: Any) -> None:
+    """Disable RDKit stderr log spam once per process (thread-safe)."""
+    global _RDKIT_LOGS_DISABLED
+    if _RDKIT_LOGS_DISABLED:
+        return
+    with _RDKIT_CAPTURE_LOCK:
+        if _RDKIT_LOGS_DISABLED:
+            return
+        rdBase.DisableLog("rdApp.error")
+        rdBase.DisableLog("rdApp.warning")
+        _RDKIT_LOGS_DISABLED = True
+
+
+def _has_specific_parse_error(error: Optional[str]) -> bool:
+    """True when validator error is already concrete (not generic syntax/valence)."""
+    message = str(error or "").strip()
+    if not message:
+        return False
+    return not message.startswith(_GENERIC_RDKIT_PARSE_ERROR_PREFIX)
 
 
 class SmilesCorrectionItem(BaseModel):
@@ -216,27 +245,29 @@ def _diagnose_rdkit_parse_failure(smiles: str) -> str:
     captured: list[str] = []
     capture_cls = getattr(rdBase, "CaptureErrorLog", None)
     try:
-        if capture_cls is not None:
-            with capture_cls() as capture:
+        with _RDKIT_CAPTURE_LOCK:
+            if capture_cls is not None:
+                with capture_cls() as capture:
+                    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+                captured_messages = getattr(capture, "messages", []) or []
+            else:
                 raw = Chem.MolFromSmiles(smiles, sanitize=False)
-            captured_messages = getattr(capture, "messages", []) or []
+                captured_messages = []
             if isinstance(captured_messages, str):
                 captured = captured_messages.splitlines()
             else:
                 captured = [str(message) for message in captured_messages]
-        else:
-            raw = Chem.MolFromSmiles(smiles, sanitize=False)
+
+            if raw is None:
+                summary = _summarize_rdkit_error_log(captured)
+                return summary or f"SMILES parse error: {smiles}"
+
+            try:
+                Chem.SanitizeMol(raw)
+            except Exception as exc:
+                return str(exc).strip() or f"RDKit sanitization failed: {smiles}"
     except Exception as exc:
         return str(exc)
-
-    if raw is None:
-        summary = _summarize_rdkit_error_log(captured)
-        return summary or f"SMILES parse error: {smiles}"
-
-    try:
-        Chem.SanitizeMol(raw)
-    except Exception as exc:
-        return str(exc).strip() or f"RDKit sanitization failed: {smiles}"
 
     return "RDKit could not validate SMILES under the active chemistry profile"
 
@@ -254,31 +285,36 @@ def _validate_and_canonicalize_impl(
     try:
         from rdkit import Chem, rdBase
 
-        # Suppress RDKit C++ stderr spam
-        rdBase.DisableLog("rdApp.error")
-        rdBase.DisableLog("rdApp.warning")
+        # Suppress RDKit C++ stderr spam once per process
+        _ensure_rdkit_logs_disabled(rdBase)
 
-        mol = _parse_oracle_mol(
-            clean_smiles,
-            allow_coordination_complexes=allow_coordination_complexes,
-        )
-        used_dative_fallback = False
-        if mol is None and allow_coordination_complexes:
-            normalized = _normalize_coordination_dative_ring_syntax(clean_smiles)
-            if normalized != clean_smiles:
-                normalized_mol = _parse_oracle_mol(
-                    normalized,
-                    allow_coordination_complexes=True,
-                )
-                if normalized_mol is not None:
-                    mol = normalized_mol
-                    used_dative_fallback = True
-        if mol is None:
-            reason = _diagnose_rdkit_parse_failure(clean_smiles)
-            return False, clean_smiles, f"RDKit parse failed: {reason}", False
+        with _RDKIT_CAPTURE_LOCK:
+            mol, parse_error = _parse_oracle_mol_with_error(
+                clean_smiles,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            used_dative_fallback = False
+            if mol is None and allow_coordination_complexes:
+                normalized = _normalize_coordination_dative_ring_syntax(clean_smiles)
+                if normalized != clean_smiles:
+                    normalized_mol, normalized_error = _parse_oracle_mol_with_error(
+                        normalized,
+                        allow_coordination_complexes=True,
+                    )
+                    if normalized_mol is not None:
+                        mol = normalized_mol
+                        used_dative_fallback = True
+                    elif _has_specific_parse_error(normalized_error):
+                        parse_error = normalized_error
+            if mol is None:
+                if _has_specific_parse_error(parse_error):
+                    reason = str(parse_error).strip()
+                else:
+                    reason = _diagnose_rdkit_parse_failure(clean_smiles)
+                return False, clean_smiles, f"RDKit parse failed: {reason}", False
 
-        canonical = Chem.MolToSmiles(mol)
-        return True, canonical, None, used_dative_fallback
+            canonical = Chem.MolToSmiles(mol)
+            return True, canonical, None, used_dative_fallback
     except Exception as exc:
         return False, clean_smiles, str(exc), False
 

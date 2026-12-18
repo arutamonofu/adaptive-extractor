@@ -528,17 +528,34 @@ def formulas_compatible(
     return False
 
 
-def _parse_oracle_mol(smiles: str, *, allow_coordination_complexes: bool = False) -> Any:
-    """Parse SMILES into an RDKit Mol, with partial-sanitization coordination fallback."""
+def _parse_oracle_mol_with_error(
+    smiles: str,
+    *,
+    allow_coordination_complexes: bool = False,
+) -> tuple[Optional[Any], Optional[str]]:
+    """Parse SMILES into an RDKit Mol, preserving the validator error message."""
     from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+    from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
+        _RDKIT_CAPTURE_LOCK,
+    )
 
     s = str(smiles or "").strip()
     if not s:
-        return None
-    mol, _ = _parse_smiles_mol(
-        s,
-        allow_dummy_atoms=True,
-        allow_fragments=True,
+        return None, None
+    with _RDKIT_CAPTURE_LOCK:
+        mol, error = _parse_smiles_mol(
+            s,
+            allow_dummy_atoms=True,
+            allow_fragments=True,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+    return mol, error
+
+
+def _parse_oracle_mol(smiles: str, *, allow_coordination_complexes: bool = False) -> Any:
+    """Parse SMILES into an RDKit Mol, with partial-sanitization coordination fallback."""
+    mol, _ = _parse_oracle_mol_with_error(
+        smiles,
         allow_coordination_complexes=allow_coordination_complexes,
     )
     return mol

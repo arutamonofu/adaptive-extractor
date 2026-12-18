@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -1027,6 +1029,73 @@ def test_validate_and_canonicalize_reports_concrete_rdkit_error(
     valid, _canonical, err = validate_and_canonicalize(smiles)
     assert valid is False
     assert expected_fragment.lower() in (err or "").lower()
+
+
+def test_validate_and_canonicalize_parallel_diagnostics_are_isolated() -> None:
+    """Concurrent Stage 04 workers must not mix or lose RDKit diagnostics."""
+    cases = [
+        ("C1CC", "unclosed ring for input: 'C1CC'"),
+        ("C2CC", "unclosed ring for input: 'C2CC'"),
+        ("C3CC", "unclosed ring for input: 'C3CC'"),
+        ("C12CC", "unclosed ring for input: 'C12CC'"),
+        ("C(CC", "extra open parentheses while parsing: C(CC"),
+        ("C(CN", "extra open parentheses while parsing: C(CN"),
+        ("CC[N+](C)(C)(C)C", "Explicit valence for atom # 2 N, 5"),
+        ("CCC[N+](C)(C)(C)C", "Explicit valence for atom # 3 N, 5"),
+    ]
+    expected_fragments = [fragment for _, fragment in cases]
+    barrier = threading.Barrier(len(cases))
+
+    def _worker(index: int) -> list[str]:
+        smiles, expected = cases[index]
+        foreign = [frag for i, frag in enumerate(expected_fragments) if i != index]
+        failures: list[str] = []
+        barrier.wait()
+        for _ in range(25):
+            valid, _canonical, err = validate_and_canonicalize(
+                smiles, allow_coordination_complexes=True
+            )
+            error = err or ""
+            if valid is not False:
+                failures.append(f"{smiles}: unexpectedly valid")
+            if not error:
+                failures.append(f"{smiles}: empty diagnostic")
+                break
+            if "SMILES parse error:" in error:
+                failures.append(f"{smiles}: generic fallback {error!r}")
+            if expected not in error:
+                failures.append(f"{smiles}: missing {expected!r} in {error!r}")
+            leaked = [frag for frag in foreign if frag in error]
+            if leaked:
+                failures.append(f"{smiles}: foreign diagnostics {leaked!r} in {error!r}")
+            if len(failures) >= 3:
+                break
+        return failures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as executor:
+        failures = [
+            failure
+            for worker_failures in executor.map(_worker, range(len(cases)))
+            for failure in worker_failures
+        ]
+    assert failures == []
+
+
+def test_coordination_validation_returns_specific_peripheral_nonmetal_error() -> None:
+    smiles = "[Tc](=O)(Cl)(Cl)(Cl)(Cl)(Cl)CN(C)(C)(C)C"
+    mol, parse_error = ocsr_oracle._parse_oracle_mol_with_error(
+        smiles, allow_coordination_complexes=True
+    )
+    assert mol is None
+    assert "invalid non-metal valence without a metal neighbor" in (parse_error or "")
+    assert "atom #8 N" in (parse_error or "")
+
+    valid, _canonical, err = validate_and_canonicalize(
+        smiles, allow_coordination_complexes=True
+    )
+    assert valid is False
+    assert "invalid non-metal valence without a metal neighbor" in (err or "")
+    assert "atom #8 N" in (err or "")
 
 
 def test_coordination_syntax_correction_preserves_configured_thinking_level(no_opsin) -> None:
