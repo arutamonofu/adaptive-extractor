@@ -1964,7 +1964,8 @@ def test_visual_roundtrip_syntax_retry_is_single_batched_call() -> None:
     retry_call = client.generate_structured.call_args_list[1]
     assert retry_call.kwargs["stage_name"] == "visual_roundtrip_syntax_repair"
     assert "media_resolution" not in retry_call.kwargs
-    assert retry_call.kwargs["max_output_tokens"] == 4096
+    assert retry_call.kwargs["max_output_tokens"] == 8192
+    assert retry_call.kwargs["thinking_level"] == "low"
     system_instruction = retry_call.kwargs["system_instruction"]
     assert system_instruction == rdkit_validation._read_rdkit_coordination_fragment()
     assert "central metal atom" in system_instruction
@@ -2008,3 +2009,72 @@ def test_visual_roundtrip_syntax_retry_disabled_without_coordination() -> None:
     assert client.generate_structured.call_count == 1
     assert replacements == {}
     assert ent.smiles == "CCCO"
+
+
+def test_visual_roundtrip_syntax_retry_lowers_thinking_and_caps_tokens() -> None:
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")]
+    )
+    gen_kwargs = {
+        "thinking_level": "medium",
+        "max_output_tokens": 32768,
+        "media_resolution": "high",
+    }
+    original_kwargs = dict(gen_kwargs)
+
+    results = rdkit_validation._run_visual_roundtrip_syntax_retry(
+        client,
+        [("1", "1", "CCO", "bad valence")],
+        gen_kwargs=gen_kwargs,
+        allow_coordination_complexes=True,
+    )
+
+    assert results == ["CCO"]
+    call_kwargs = client.generate_structured.call_args.kwargs
+    assert call_kwargs["thinking_level"] == "low"
+    assert call_kwargs["max_output_tokens"] == 8192
+    assert "media_resolution" not in call_kwargs
+    assert gen_kwargs == original_kwargs
+
+
+def test_visual_roundtrip_syntax_retry_preserves_small_token_budget() -> None:
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")]
+    )
+
+    rdkit_validation._run_visual_roundtrip_syntax_retry(
+        client,
+        [("1", "1", "CCO", "bad valence")],
+        gen_kwargs={"thinking_level": "medium", "max_output_tokens": 2048},
+        allow_coordination_complexes=True,
+    )
+
+    call_kwargs = client.generate_structured.call_args.kwargs
+    assert call_kwargs["thinking_level"] == "low"
+    assert call_kwargs["max_output_tokens"] == 2048
+
+
+def test_visual_roundtrip_syntax_retry_respects_explicit_thinking_budget() -> None:
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")]
+    )
+
+    rdkit_validation._run_visual_roundtrip_syntax_retry(
+        client,
+        [("1", "1", "CCO", "bad valence")],
+        gen_kwargs={
+            "thinking_level": "medium",
+            "thinking_budget": 512,
+            "max_output_tokens": 32768,
+        },
+        allow_coordination_complexes=True,
+    )
+
+    call_kwargs = client.generate_structured.call_args.kwargs
+    assert call_kwargs["thinking_level"] == "medium"
+    assert call_kwargs["thinking_budget"] == 512
+
+

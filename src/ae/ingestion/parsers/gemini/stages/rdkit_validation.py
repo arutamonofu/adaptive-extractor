@@ -961,9 +961,11 @@ def _run_visual_roundtrip_syntax_retry(
     )
     retry_kwargs = dict(gen_kwargs)
     retry_kwargs.pop("media_resolution", None)
+    if retry_kwargs.get("thinking_budget") is None:
+        retry_kwargs["thinking_level"] = "low"
     current_tokens = retry_kwargs.get("max_output_tokens")
     retry_kwargs["max_output_tokens"] = (
-        min(int(current_tokens), 4096) if current_tokens is not None else 4096
+        min(int(current_tokens), 8192) if current_tokens is not None else 8192
     )
     retry_kwargs["response_schema"] = SmilesCorrectionResponse
     retry_kwargs["stage_name"] = "visual_roundtrip_syntax_repair"
