@@ -539,9 +539,15 @@ def run_parse_visuals(
     )
 
     def _fail_stub(v: ManifestVisual) -> VisualParseResult:
-        if v.type == "table":
+        if v.type == "table" or (
+            v.type == "mixed"
+            and profile is not None
+            and str(profile.default_visual_type).lower() == "table"
+        ):
             return TableParseResult(status="failed", content="")
-        if v.type in ("chart", "microscopy", "mixed"):
+        if v.type in ("chart", "microscopy", "mixed") or (
+            v.type != "molecular_structure" and profile is not None
+        ):
             return ChartParseResult(status="failed")
         return MolecularParseResult(status="failed")
 

@@ -10,6 +10,7 @@ from ae.core.config.optimization_settings import (
     GeminiParserConfig,
     IngestionConfig,
 )
+from ae.core.schema.config import VisualDomainProfileConfig
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
@@ -18,6 +19,7 @@ from ae.ingestion.parsers.gemini.schemas import (
     ElementLocalizationResult,
     ElementManifestItem,
     ElementSelectionResult,
+    Manifest,
     ManifestVisual,
     MolecularParseResult,
     TableParseResult,
@@ -28,6 +30,7 @@ from ae.ingestion.parsers.gemini.schemas import (
 from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     compose_parse_prompt,
     parse_single_visual,
+    run_parse_visuals,
 )
 from ae.ingestion.parsers.gemini.stages.render_markdown import render_composite_block
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import _compute_target_dpi
@@ -1445,3 +1448,113 @@ def test_silent_guard_retry_does_not_replace_with_fewer_valid_entities(
     assert client.generate_structured.call_count == 2
     assert result is original
     assert len(result.entities) == 3
+
+
+def test_fail_stub_mixed_table_profile_persists_table_schema(
+    tmp_path: Path, mock_ingestion_config, monkeypatch
+) -> None:
+    artifacts = ArtifactManager(tmp_path, "doc_mixed_table_fail")
+    visual = ManifestVisual(
+        id="Mixed_1",
+        type="mixed",
+        pages=[1],
+        description="Mixed table and chart",
+    )
+    manifest = Manifest(doc_id="doc_mixed_table_fail", total_pages=1, visuals=[visual])
+    crop = tmp_path / "Mixed_1.png"
+    crop.write_bytes(b"PNG")
+    profile = VisualDomainProfileConfig(name="table_domain", default_visual_type="table")
+    calls: list[None] = []
+
+    def _always_fail(*args, **kwargs):
+        calls.append(None)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.parse_single_visual",
+        _always_fail,
+    )
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.time.sleep", lambda _: None
+    )
+
+    results = run_parse_visuals(
+        MagicMock(),
+        manifest,
+        {"Mixed_1": [crop]},
+        artifacts,
+        mock_ingestion_config,
+        visual_domain_profile=profile,
+    )
+
+    assert len(calls) == 2
+    result = results["Mixed_1"]
+    assert isinstance(result, TableParseResult)
+    assert result.status == "failed"
+    assert result.content == ""
+
+    saved = artifacts.load_json(artifacts.parsed_visuals_dir / "Mixed_1.json")
+    assert saved["status"] == "failed"
+    assert saved["content"] == ""
+    _, schema_cls = compose_parse_prompt(
+        visual,
+        "",
+        1,
+        visual_domain_profile=profile,
+        config=mock_ingestion_config,
+    )
+    assert schema_cls is TableParseResult
+    revalidated = schema_cls.model_validate(saved)
+    assert isinstance(revalidated, TableParseResult)
+    assert revalidated.content == ""
+
+
+def test_fail_stub_mixed_non_table_profile_returns_chart_schema(
+    tmp_path: Path, mock_ingestion_config, monkeypatch
+) -> None:
+    artifacts = ArtifactManager(tmp_path, "doc_mixed_chart_fail")
+    visual = ManifestVisual(
+        id="Mixed_2",
+        type="mixed",
+        pages=[1],
+        description="Mixed chart visual",
+    )
+    manifest = Manifest(doc_id="doc_mixed_chart_fail", total_pages=1, visuals=[visual])
+    crop = tmp_path / "Mixed_2.png"
+    crop.write_bytes(b"PNG")
+    profile = VisualDomainProfileConfig(name="chart_domain", default_visual_type="chart")
+
+    def _always_fail(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.parse_single_visual",
+        _always_fail,
+    )
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.parse_visuals.time.sleep", lambda _: None
+    )
+
+    results = run_parse_visuals(
+        MagicMock(),
+        manifest,
+        {"Mixed_2": [crop]},
+        artifacts,
+        mock_ingestion_config,
+        visual_domain_profile=profile,
+    )
+
+    result = results["Mixed_2"]
+    assert isinstance(result, ChartParseResult)
+    assert result.status == "failed"
+
+    saved = artifacts.load_json(artifacts.parsed_visuals_dir / "Mixed_2.json")
+    _, schema_cls = compose_parse_prompt(
+        visual,
+        "",
+        1,
+        visual_domain_profile=profile,
+        config=mock_ingestion_config,
+    )
+    assert schema_cls is ChartParseResult
+    assert schema_cls.model_validate(saved).status == "failed"
