@@ -431,6 +431,36 @@ def test_build_markush_core_smarts_and_core_substructure_verification(monkeypatc
     )
 
 
+def test_build_markush_core_smarts_propagates_coordination_flag_and_detects_core_mismatch():
+    from rdkit import Chem
+
+    # Coordination-complex Markush scaffold that fails strict RDKit sanitization but parses
+    # with partial coordination sanitization.
+    scaffold = "c1ccnc1[Pt](Cl)(Cl)[*:1]"
+    assert Chem.MolFromSmiles(scaffold) is None
+
+    assert build_markush_core_smarts(scaffold) is None
+    assert build_markush_core_smarts(scaffold, allow_coordination_complexes=False) is None
+
+    core = build_markush_core_smarts(scaffold, allow_coordination_complexes=True)
+    assert core is not None
+    assert isinstance(core, Chem.Mol)
+    assert core.GetNumAtoms() > 0
+
+    finding = OracleFinding(
+        label="Pt-series",
+        expected_member_smiles=["c1ccccc1[Pt](Cl)Cl"],
+        expected_member_iupac=["phenylplatinum dichloride"],
+    )
+    violations = ocsr_oracle._markush_core_violations(
+        scaffold,
+        finding,
+        allow_coordination_complexes=True,
+    )
+    assert violations
+    assert "Markush core scaffold mismatch" in violations[0]
+
+
 def test_clean_latex_strips_html_sub_sup_and_suffix_fallback(monkeypatch):
     cleaned = _clean_latex_chemical_text(
         "HRMS calcd for C<sub>12</sub>H<sub>11</sub>N<sub>5</sub>O<sup>+</sup> (13<sup>a</sup>)"

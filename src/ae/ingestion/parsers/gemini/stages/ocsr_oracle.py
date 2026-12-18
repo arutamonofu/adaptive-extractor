@@ -814,7 +814,11 @@ def expand_label_range(label: str) -> list[str]:
     return expanded[:_MAX_LABEL_RANGE_EXPANSION]
 
 
-def build_markush_core_smarts(scaffold_smiles: str) -> Optional[Any]:
+def build_markush_core_smarts(
+    scaffold_smiles: str,
+    *,
+    allow_coordination_complexes: bool = False,
+) -> Optional[Any]:
     """Build a stereo-stripped RDKit SMARTS query for a Markush scaffold core.
 
     - Removes stereochemistry.
@@ -826,33 +830,37 @@ def build_markush_core_smarts(scaffold_smiles: str) -> Optional[Any]:
 
     if not scaffold_smiles or not isinstance(scaffold_smiles, str):
         return None
-    mol = Chem.MolFromSmiles(scaffold_smiles)
-    if mol is None:
-        return None
-    Chem.RemoveStereochemistry(mol)
-    rw = Chem.RWMol(mol)
-    for atom in rw.GetAtoms():
-        if atom.GetAtomicNum() == 0:
-            atom.SetAtomMapNum(0)
-            atom.SetIsotope(0)
-    to_remove = sorted(
-        (
-            atom.GetIdx()
-            for atom in rw.GetAtoms()
-            if atom.GetAtomicNum() == 0 and atom.GetDegree() <= 1
-        ),
-        reverse=True,
-    )
-    for idx in to_remove:
-        rw.RemoveAtom(idx)
-    core = rw.GetMol()
-    if core.GetNumAtoms() == 0:
-        return None
-    smarts = Chem.MolToSmarts(core)
-    if not smarts:
-        return None
-    smarts = re.sub(r"\[#0(?::\d+)?\]", "*", smarts)
-    return Chem.MolFromSmarts(smarts)
+    with RDKIT_CAPTURE_LOCK:
+        mol = _parse_oracle_mol(
+            scaffold_smiles,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+        if mol is None:
+            return None
+        Chem.RemoveStereochemistry(mol)
+        rw = Chem.RWMol(mol)
+        for atom in rw.GetAtoms():
+            if atom.GetAtomicNum() == 0:
+                atom.SetAtomMapNum(0)
+                atom.SetIsotope(0)
+        to_remove = sorted(
+            (
+                atom.GetIdx()
+                for atom in rw.GetAtoms()
+                if atom.GetAtomicNum() == 0 and atom.GetDegree() <= 1
+            ),
+            reverse=True,
+        )
+        for idx in to_remove:
+            rw.RemoveAtom(idx)
+        core = rw.GetMol()
+        if core.GetNumAtoms() == 0:
+            return None
+        smarts = Chem.MolToSmarts(core)
+        if not smarts:
+            return None
+        smarts = re.sub(r"\[#0(?::\d+)?\]", "*", smarts)
+        return Chem.MolFromSmarts(smarts)
 
 
 def _markush_core_violations(
@@ -864,7 +872,10 @@ def _markush_core_violations(
     """Check core(S) ⊆ M_k against resolved prose series members in finding."""
     if not finding.expected_member_smiles:
         return []
-    core_mol = build_markush_core_smarts(scaffold_smiles)
+    core_mol = build_markush_core_smarts(
+        scaffold_smiles,
+        allow_coordination_complexes=allow_coordination_complexes,
+    )
     if core_mol is None:
         return []
 
