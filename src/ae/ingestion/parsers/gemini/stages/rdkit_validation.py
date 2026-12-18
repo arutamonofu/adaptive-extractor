@@ -211,6 +211,15 @@ def _has_dative_ring_fallback_note(ent: Any) -> bool:
     return _DATIVE_RING_FALLBACK_NOTE in (getattr(ent, "oracle_notes", None) or "")
 
 
+def _restore_dative_ring_fallback_marks(
+    entities: list[Any],
+    indices: set[int],
+) -> None:
+    for idx in indices:
+        if 0 <= idx < len(entities):
+            _mark_dative_ring_fallback(entities[idx])
+
+
 def _summarize_rdkit_error_log(messages: list[str]) -> str:
     """Return the most useful RDKit parse/sanitize line without stderr noise."""
     useful: list[str] = []
@@ -785,9 +794,11 @@ def _evaluate_roundtrip_candidate(
     Returns ``(outcome, canonical_or_candidate, note)`` where ``outcome`` is one of
     ``accepted``, ``invalid``, ``noop``, ``metal_loss``, ``chembl`` or ``prose``.
     """
-    valid, new_can, validation_err = validate_and_canonicalize(
+    valid, new_can, validation_err, used_dative_fallback = _validate_and_canonicalize_impl(
         cand_smi, allow_coordination_complexes=allow_coordination_complexes
     )
+    if used_dative_fallback:
+        _mark_dative_ring_fallback(ent)
     if not valid or _is_markush_smiles(new_can):
         detail = validation_err or "invalid SMILES"
         return (
@@ -876,6 +887,7 @@ def _apply_roundtrip_acceptance(
 ) -> None:
     """Commit an accepted ViCoR candidate, keeping oracle findings in sync."""
     old_smiles = ent.smiles
+    had_dative_note = _has_dative_ring_fallback_note(ent)
     replacements[old_smiles] = new_can
     ent.smiles = new_can
     ent.smiles_valid = True
@@ -892,6 +904,8 @@ def _apply_roundtrip_acceptance(
             chembl_exempt_carbenes=chembl_exempt_carbenes,
             allow_coordination_complexes=allow_coordination_complexes,
         )
+    if had_dative_note:
+        _mark_dative_ring_fallback(ent)
     _append_oracle_note(ent, f"{note_prefix} ({disc})")
 
 
@@ -1405,9 +1419,7 @@ def validate_and_correct_entities(
         )
         if len(findings) != len(entities):
             findings = None
-        for idx in dative_fallback_indices:
-            if idx < len(entities):
-                _mark_dative_ring_fallback(entities[idx])
+        _restore_dative_ring_fallback_marks(entities, dative_fallback_indices)
 
     # If client is provided and there are invalid SMILES or oracle mismatches, enter retry loop
     trust_drawing_reasons: dict[int, Optional[str]] = {}
@@ -1526,10 +1538,13 @@ def validate_and_correct_entities(
                     else:
                         trust_drawing_reasons.pop(idx, None)
 
-                    valid, can, err = validate_and_canonicalize(
+                    valid, can, err, used_dative_fallback = _validate_and_canonicalize_impl(
                         corrected_smiles,
                         allow_coordination_complexes=allow_coordination_complexes,
                     )
+                    if used_dative_fallback:
+                        dative_fallback_indices.add(idx)
+                        _mark_dative_ring_fallback(ent)
                     if not valid:
                         if ent.smiles_valid:
                             rejection_notes.setdefault(idx, []).append(
@@ -1758,6 +1773,7 @@ def validate_and_correct_entities(
                         )
                         if len(findings) != len(entities):
                             findings = None
+                    _restore_dative_ring_fallback_marks(entities, dative_fallback_indices)
                 for idx in flagged_improvements:
                     entities[idx].provenance_status = "mismatch_flagged"
                     if findings and idx < len(findings):
@@ -1846,6 +1862,7 @@ def validate_and_correct_entities(
             _reappend_notes(entities, override_notes)
         if skipped_override_notes:
             _reappend_notes(entities, skipped_override_notes)
+        _restore_dative_ring_fallback_marks(entities, dative_fallback_indices)
 
     if enable_oracle:
         rt_mode = str(getattr(mol_cfg, "visual_roundtrip_mode", "unverified_risky") or "off")

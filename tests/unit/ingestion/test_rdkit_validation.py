@@ -1291,3 +1291,178 @@ def test_dative_ring_fallback_candidate_is_forced_into_vicor(tmp_path) -> None:
         allow_coordination_complexes=True,
     )
     assert client.generate_structured.call_count == 1
+
+def test_dative_ring_fallback_survives_rdkit_correction_and_reverify(
+    no_opsin, monkeypatch, tmp_path
+) -> None:
+    from PIL import Image
+
+    raw = "[Tc]1CCN(->1)"
+    corrected_raw = "[Tc]1CCC(->1)"
+    _, old_can, _, old_fb = rdkit_validation._validate_and_canonicalize_impl(
+        raw, allow_coordination_complexes=True
+    )
+    _, cand_can, _, cand_fb = rdkit_validation._validate_and_canonicalize_impl(
+        corrected_raw, allow_coordination_complexes=True
+    )
+    assert old_fb is True
+    assert cand_fb is True
+
+    def _fake_chembl(mol, *_args, **_kwargs):
+        from rdkit import Chem
+
+        smi = Chem.MolToSmiles(mol)
+        return ["Severe ChEMBL valence problem"] if smi == old_can else []
+
+    def _fake_chembl_detailed(mol, *_args, **_kwargs):
+        from rdkit import Chem
+
+        smi = Chem.MolToSmiles(mol)
+        return [(6, "initial issue")] if smi == old_can else []
+
+    monkeypatch.setattr(ocsr_oracle, "check_chembl_structure", _fake_chembl)
+    monkeypatch.setattr(rdkit_validation, "check_chembl_structure", _fake_chembl)
+    monkeypatch.setattr(ocsr_oracle, "check_chembl_structure_detailed", _fake_chembl_detailed)
+    monkeypatch.setattr(
+        rdkit_validation, "check_chembl_structure_detailed", _fake_chembl_detailed
+    )
+
+    crop = tmp_path / "complex.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        SmilesCorrectionResponse(
+            corrections=[
+                SmilesCorrectionItem(label="1", corrected_smiles=corrected_raw)
+            ]
+        ),
+        VisualRoundTripResponse(
+            items=[VisualRoundTripItem(label="1", matches_drawing=True)]
+        ),
+    ]
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    updated, _ = validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles=raw)],
+        crop_paths=[crop],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+        visual_domain_profile=profile,
+    )
+    ent = updated[0]
+    assert ent.smiles == cand_can
+    assert ent.provenance_status == "unverified_valid"
+    assert rdkit_validation._has_dative_ring_fallback_note(ent)
+    assert rdkit_validation._DATIVE_RING_FALLBACK_NOTE in (ent.oracle_notes or "")
+    assert client.generate_structured.call_count == 2
+    assert [
+        call.kwargs.get("stage_name")
+        for call in client.generate_structured.call_args_list
+    ] == ["rdkit_correction", "visual_roundtrip_check"]
+
+
+def test_dative_ring_fallback_note_restored_after_reverify_oracle(
+    no_opsin, monkeypatch
+) -> None:
+    raw = "[Tc]1CCN(->1)"
+    corrected = "[Tc]1CCNCC1"
+    _, old_can, _, old_fb = rdkit_validation._validate_and_canonicalize_impl(
+        raw, allow_coordination_complexes=True
+    )
+    _, corrected_can, _, corrected_fb = rdkit_validation._validate_and_canonicalize_impl(
+        corrected, allow_coordination_complexes=True
+    )
+    assert old_fb is True
+    assert corrected_fb is False
+
+    def _fake_chembl(mol, *_args, **_kwargs):
+        from rdkit import Chem
+
+        smi = Chem.MolToSmiles(mol)
+        return ["Severe ChEMBL valence problem"] if smi == old_can else []
+
+    def _fake_chembl_detailed(mol, *_args, **_kwargs):
+        from rdkit import Chem
+
+        smi = Chem.MolToSmiles(mol)
+        return [(6, "initial issue")] if smi == old_can else []
+
+    monkeypatch.setattr(ocsr_oracle, "check_chembl_structure", _fake_chembl)
+    monkeypatch.setattr(rdkit_validation, "check_chembl_structure", _fake_chembl)
+    monkeypatch.setattr(ocsr_oracle, "check_chembl_structure_detailed", _fake_chembl_detailed)
+    monkeypatch.setattr(
+        rdkit_validation, "check_chembl_structure_detailed", _fake_chembl_detailed
+    )
+
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles=corrected)],
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=True,
+    )
+    updated, _ = validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles=raw)],
+        crop_paths=[],
+        client=client,
+        config=_default_config(),
+        max_attempts=1,
+        context="",
+        visual_domain_profile=profile,
+    )
+    ent = updated[0]
+    assert ent.smiles == corrected_can
+    assert ent.provenance_status == "unverified_valid"
+    assert rdkit_validation._has_dative_ring_fallback_note(ent)
+    assert rdkit_validation._DATIVE_RING_FALLBACK_NOTE in (ent.oracle_notes or "")
+
+
+def test_evaluate_roundtrip_candidate_marks_dative_fallback() -> None:
+    _, old_can, _, _ = rdkit_validation._validate_and_canonicalize_impl(
+        "[Tc]1CCN(->1)", allow_coordination_complexes=True
+    )
+    _, cand_can, _, cand_fb = rdkit_validation._validate_and_canonicalize_impl(
+        "[Tc]1CCC(->1)", allow_coordination_complexes=True
+    )
+    assert cand_fb is True
+
+    ent = ChemicalEntity(label="1", smiles=old_can, smiles_valid=True)
+    outcome, new_can, note = rdkit_validation._evaluate_roundtrip_candidate(
+        ent,
+        "[Tc]1CCC(->1)",
+        "test discrepancy",
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+        finding=None,
+    )
+    assert outcome == "accepted"
+    assert new_can == cand_can
+    assert note == ""
+    assert rdkit_validation._has_dative_ring_fallback_note(ent)
+
+    ent_no_coord = ChemicalEntity(label="2", smiles=old_can, smiles_valid=True)
+    outcome_no_coord, _, _ = rdkit_validation._evaluate_roundtrip_candidate(
+        ent_no_coord,
+        "[Tc]1CCC(->1)",
+        "test discrepancy",
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+        finding=None,
+    )
+    assert outcome_no_coord == "invalid"
+    assert not rdkit_validation._has_dative_ring_fallback_note(ent_no_coord)
+
+
