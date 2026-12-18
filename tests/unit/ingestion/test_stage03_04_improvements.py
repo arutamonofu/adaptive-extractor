@@ -428,9 +428,31 @@ def test_decompose_visual_marks_fallback_after_second_empty_composite(
             cfg,
         )
     assert client.generate_structured.call_count == 2
-    assert result.mode == "composite"
+    assert result.mode == "single"
     assert result.elements == []
+    assert result.composition_template is None
     assert "composite_empty_elements_fallback" in caplog.text
+    assert "normalizing to mode='single'" in caplog.text
+
+    cached_data = artifacts.load_json(artifacts.decompositions_dir / "Figure_Empty.json")
+    assert cached_data["mode"] == "single"
+    assert cached_data["elements"] == []
+    assert cached_data.get("composition_template") is None
+
+    calls_after_first = client.generate_structured.call_count
+    cached_result = decompose_visual(
+        client,
+        "Figure_Empty",
+        [img],
+        "Figure Empty",
+        "molecular_structure",
+        artifacts,
+        cfg,
+    )
+    assert client.generate_structured.call_count == calls_after_first
+    assert cached_result.mode == "single"
+    assert cached_result.elements == []
+    assert cached_result.composition_template is None
 
 
 def _make_border_touch_pdf(tmp_path: Path) -> Path:

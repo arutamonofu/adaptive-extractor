@@ -710,8 +710,15 @@ def decompose_visual(
         if decomposition.mode == "composite" and not decomposition.elements:
             logger.warning(
                 f"Stage 03 decomposition retry for '{visual_id}' still returned "
-                "mode='composite' with empty elements=[]; falling back to single visual "
-                "parsing (composite_empty_elements_fallback)."
+                "mode='composite' with empty elements=[]; normalizing to mode='single' "
+                "before caching (composite_empty_elements_fallback)."
+            )
+            decomposition = decomposition.model_copy(
+                update={
+                    "mode": "single",
+                    "elements": [],
+                    "composition_template": None,
+                }
             )
 
     artifacts.save_json(cached_path, decomposition)
