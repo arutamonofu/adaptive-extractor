@@ -637,7 +637,15 @@ def decompose_visual(
     if cached_path.exists():
         logger.debug(f"Loading cached segmentation for '{visual_id}' from {cached_path}")
         data = artifacts.load_json(cached_path)
-        return VisualDecomposition.model_validate(data)
+        cached_decomposition = VisualDecomposition.model_validate(data)
+        if not (
+            cached_decomposition.mode == "composite" and not cached_decomposition.elements
+        ):
+            return cached_decomposition
+        logger.warning(
+            f"Cached composite decomposition for '{visual_id}' has empty elements; "
+            "retrying Stage 03 decomposition."
+        )
 
     static_sys_prompt, user_tpl = build_decomposition_system_instruction(
         config,
@@ -660,26 +668,51 @@ def decompose_visual(
         if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
         else {}
     )
-    contents = list(crop_paths) + [prompt]
 
     logger.info(
         f"Segmenting visual '{visual_id}' using {getattr(stage_cfg, 'provider', 'gemini')} ("
         f"{stage_cfg.model})..."
     )
     sys_kw = {"system_instruction": static_sys_prompt} if static_sys_prompt else {}
-    decomposition: VisualDecomposition = client.generate_structured(
-        contents,
-        response_schema=VisualDecomposition,
-        stage_name="decompose",
-        model=stage_cfg.model,
-        temperature=stage_cfg.temperature,
-        max_output_tokens=stage_cfg.max_output_tokens,
-        media_resolution=stage_cfg.media_resolution,
-        thinking_level=stage_cfg.thinking_level,
-        thinking_budget=stage_cfg.thinking_budget,
-        **prov_kw,
-        **sys_kw,
-    )
+
+    def _generate_decomposition(user_prompt: str) -> VisualDecomposition:
+        return client.generate_structured(
+            list(crop_paths) + [user_prompt],
+            response_schema=VisualDecomposition,
+            stage_name="decompose",
+            model=stage_cfg.model,
+            temperature=stage_cfg.temperature,
+            max_output_tokens=stage_cfg.max_output_tokens,
+            media_resolution=stage_cfg.media_resolution,
+            thinking_level=stage_cfg.thinking_level,
+            thinking_budget=stage_cfg.thinking_budget,
+            **prov_kw,
+            **sys_kw,
+        )
+
+    decomposition = _generate_decomposition(prompt)
+    if decomposition.mode == "composite" and not decomposition.elements:
+        logger.warning(
+            f"Stage 03 decomposition for '{visual_id}' returned mode='composite' with "
+            "empty elements=[]; retrying once with explicit schema feedback."
+        )
+        retry_feedback = (
+            "\n\n### Retry Required: Missing Composite Elements\n"
+            "Your previous response returned mode=\"composite\" with an empty `elements` list. "
+            "When mode=\"composite\", the `elements` list is mandatory and must be non-empty, "
+            "and `composition_template` must contain matching `<element id=\"...\" />` "
+            "placeholders for every element. Provide a complete list of elements with "
+            "element_id, type, label, description and box_2d, plus matching "
+            "`<element id=\"...\" />` tags in composition_template. Only use mode=\"single\" "
+            "if the image truly contains one elementary unit."
+        )
+        decomposition = _generate_decomposition(prompt + retry_feedback)
+        if decomposition.mode == "composite" and not decomposition.elements:
+            logger.warning(
+                f"Stage 03 decomposition retry for '{visual_id}' still returned "
+                "mode='composite' with empty elements=[]; falling back to single visual "
+                "parsing (composite_empty_elements_fallback)."
+            )
 
     artifacts.save_json(cached_path, decomposition)
     elements_count = len(decomposition.elements)

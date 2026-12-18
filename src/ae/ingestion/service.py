@@ -846,6 +846,16 @@ class VisualParsingService:
                     if not had_decomp_cache and decomp_cache_path.exists():
                         stage3_touched = True
 
+                    composite_empty_fallback = (
+                        decomp.mode == "composite" and not decomp.elements
+                    )
+                    if composite_empty_fallback:
+                        logger.warning(
+                            f"Visual '{visual_id}': decomposition returned "
+                            "mode='composite' with elements=[]; falling back to single-visual "
+                            "parsing (composite_empty_elements_fallback)."
+                        )
+
                     invalid_smiles_list: list[dict[str, Any]] = []
                     rendered_content = ""
                     parsed_element_ids: list[str] = []
@@ -1378,6 +1388,11 @@ class VisualParsingService:
                         visual_id, caption, rendered_content, visual_type
                     )
 
+                    record_summary = (
+                        f"Parsed {visual_id} ({decomp.mode}, status={parse_status})."
+                    )
+                    if composite_empty_fallback:
+                        record_summary += " fallback=composite_empty_elements_fallback"
                     record = VisualParseRecord(
                         visual_id=visual_id,
                         status=parse_status,
@@ -1385,8 +1400,16 @@ class VisualParsingService:
                         rendered_markdown=rendered_content,
                         parsed_element_ids=parsed_element_ids,
                         unparsed_element_ids=unparsed_element_ids,
-                        summary=f"Parsed {visual_id} ({decomp.mode}, status={parse_status}).",
-                        error_message=single_err_msg,
+                        summary=record_summary,
+                        error_message=(
+                            single_err_msg
+                            if single_err_msg is not None
+                            else (
+                                "composite_empty_elements_fallback"
+                                if composite_empty_fallback
+                                else None
+                            )
+                        ),
                         invalid_smiles=invalid_smiles_list,
                         mismatch_flagged_count=mismatch_by_visual.get(visual_id, 0),
                     )
@@ -1435,6 +1458,11 @@ class VisualParsingService:
                                 "explicit_elements": explicit_elements,
                                 "record": record,
                                 "cached_file": cached_file,
+                                "fallback_reason": (
+                                    "composite_empty_elements_fallback"
+                                    if composite_empty_fallback
+                                    else None
+                                ),
                             }
 
                     # In-place permanent update of markdown only when parsing produced usable output

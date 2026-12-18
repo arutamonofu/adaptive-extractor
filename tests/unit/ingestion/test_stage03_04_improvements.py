@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pymupdf as fitz
 import pytest
@@ -17,7 +18,12 @@ from ae.core.config.optimization_settings import (
 from ae.core.schema.config import resolve_visual_domain_profile
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
-from ae.ingestion.parsers.gemini.schemas import ManifestVisual, VisualBox
+from ae.ingestion.parsers.gemini.schemas import (
+    ElementManifestItem,
+    ManifestVisual,
+    VisualBox,
+    VisualDecomposition,
+)
 from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
     _is_coordination_chembl_artifact,
     _parse_oracle_mol,
@@ -34,6 +40,7 @@ from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import
     _expand_clip_rect_for_border_touch,
     compute_crop_rect_and_dpi,
     crop_elements,
+    decompose_visual,
     detect_border_touch,
 )
 
@@ -136,6 +143,72 @@ def test_expand_clip_rect_respects_sibling_and_parent_bounds() -> None:
     )
     assert blocked == clip
     assert statuses_blocked["left"] == "blocked_by_sibling"
+
+
+def test_decompose_visual_retries_composite_with_empty_elements(tmp_path: Path) -> None:
+    cfg = _cfg()
+    img = tmp_path / "crop.png"
+    img.write_bytes(b"png")
+    artifacts = ArtifactManager("retry_ok", base_dir=tmp_path / "out")
+    client = MagicMock()
+    empty = VisualDecomposition(mode="composite", composition_template="<element id=\"x\" />")
+    populated = VisualDecomposition(
+        mode="composite",
+        composition_template='<element id="e1" />',
+        elements=[
+            ElementManifestItem(
+                element_id="e1",
+                type="molecular_structure",
+                label="A",
+                description="left panel",
+                box_2d=[10, 10, 500, 500],
+            )
+        ],
+    )
+    client.generate_structured.side_effect = [empty, populated]
+    result = decompose_visual(
+        client,
+        "Figure_Retry",
+        [img],
+        "Figure Retry",
+        "molecular_structure",
+        artifacts,
+        cfg,
+    )
+    assert client.generate_structured.call_count == 2
+    retry_prompt = client.generate_structured.call_args_list[1].args[0][-1]
+    assert 'mode="composite"' in retry_prompt
+    assert "elements" in retry_prompt
+    assert "<element id=" in retry_prompt
+    assert len(result.elements) == 1
+    assert result.elements[0].element_id == "e1"
+
+
+def test_decompose_visual_marks_fallback_after_second_empty_composite(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = _cfg()
+    img = tmp_path / "crop.png"
+    img.write_bytes(b"png")
+    artifacts = ArtifactManager("retry_fail", base_dir=tmp_path / "out")
+    client = MagicMock()
+    empty_a = VisualDecomposition(mode="composite", composition_template="<element id=\"x\" />")
+    empty_b = VisualDecomposition(mode="composite", composition_template="<element id=\"y\" />")
+    client.generate_structured.side_effect = [empty_a, empty_b]
+    with caplog.at_level("WARNING"):
+        result = decompose_visual(
+            client,
+            "Figure_Empty",
+            [img],
+            "Figure Empty",
+            "molecular_structure",
+            artifacts,
+            cfg,
+        )
+    assert client.generate_structured.call_count == 2
+    assert result.mode == "composite"
+    assert result.elements == []
+    assert "composite_empty_elements_fallback" in caplog.text
 
 
 def _make_border_touch_pdf(tmp_path: Path) -> Path:
