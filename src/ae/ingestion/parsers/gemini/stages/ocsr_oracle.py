@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 from ae.core.schema.domain_validators.chemistry import (
+    RDKIT_CAPTURE_LOCK,
     _has_dative_bond,
     _is_coordination_mol,
     _is_metal_atom,
@@ -535,14 +536,11 @@ def _parse_oracle_mol_with_error(
 ) -> tuple[Optional[Any], Optional[str]]:
     """Parse SMILES into an RDKit Mol, preserving the validator error message."""
     from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
-    from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
-        _RDKIT_CAPTURE_LOCK,
-    )
 
     s = str(smiles or "").strip()
     if not s:
         return None, None
-    with _RDKIT_CAPTURE_LOCK:
+    with RDKIT_CAPTURE_LOCK:
         mol, error = _parse_smiles_mol(
             s,
             allow_dummy_atoms=True,
@@ -575,7 +573,8 @@ def smiles_formula_compatible(
         return False
     from rdkit.Chem import rdMolDescriptors
 
-    pred_formula = rdMolDescriptors.CalcMolFormula(mol)
+    with RDKIT_CAPTURE_LOCK:
+        pred_formula = rdMolDescriptors.CalcMolFormula(mol)
     return formulas_compatible(pred_formula, expected_formula, context=context, metal=metal)
 
 
@@ -583,34 +582,36 @@ def _radical_pattern(rad_mol: Any):
     """Stereo-stripped SMARTS pattern for a radical/substituent (wildcard atom -> any non-H)."""
     from rdkit import Chem
 
-    stripped = Chem.Mol(rad_mol)
-    Chem.RemoveStereochemistry(stripped)
-    return Chem.MolFromSmarts(Chem.MolToSmarts(stripped).replace("[#0]", "[!#1]"))
+    with RDKIT_CAPTURE_LOCK:
+        stripped = Chem.Mol(rad_mol)
+        Chem.RemoveStereochemistry(stripped)
+        return Chem.MolFromSmarts(Chem.MolToSmarts(stripped).replace("[#0]", "[!#1]"))
 
 
 def _normalize_dative_to_single(mol: Any) -> Any:
     """Return a copy of mol with dative bonds normalized to single bonds for graph comparison."""
     from rdkit import Chem
 
-    dative_types = {
-        getattr(Chem.BondType, name, None)
-        for name in ("DATIVE", "DATIVEL", "DATIVER", "DATIVEONE")
-    }
-    dative_types.discard(None)
-    rw = Chem.RWMol(mol)
-    changed = False
-    for bond in rw.GetBonds():
-        if bond.GetBondType() in dative_types:
-            bond.SetBondType(Chem.BondType.SINGLE)
-            changed = True
-    if not changed:
-        return rw.GetMol()
-    out = rw.GetMol()
-    try:
-        out.UpdatePropertyCache(strict=False)
-    except Exception:
-        pass
-    return out
+    with RDKIT_CAPTURE_LOCK:
+        dative_types = {
+            getattr(Chem.BondType, name, None)
+            for name in ("DATIVE", "DATIVEL", "DATIVER", "DATIVEONE")
+        }
+        dative_types.discard(None)
+        rw = Chem.RWMol(mol)
+        changed = False
+        for bond in rw.GetBonds():
+            if bond.GetBondType() in dative_types:
+                bond.SetBondType(Chem.BondType.SINGLE)
+                changed = True
+        if not changed:
+            return rw.GetMol()
+        out = rw.GetMol()
+        try:
+            out.UpdatePropertyCache(strict=False)
+        except Exception:
+            pass
+        return out
 
 
 def same_connectivity(mol_a: Any, mol_b: Any) -> bool:
@@ -625,47 +626,48 @@ def same_connectivity(mol_a: Any, mol_b: Any) -> bool:
     if mol_a is None or mol_b is None:
         return False
 
-    ik_a = ""
-    ik_b = ""
-    try:
-        ik_a = Chem.MolToInchiKey(mol_a) or ""
-        ik_b = Chem.MolToInchiKey(mol_b) or ""
-    except Exception:
+    with RDKIT_CAPTURE_LOCK:
         ik_a = ""
         ik_b = ""
-
-    if len(ik_a) >= 14 and len(ik_b) >= 14:
-        return ik_a[:14] == ik_b[:14]
-
-    has_dummy = any(
-        atom.GetAtomicNum() == 0
-        for m in (mol_a, mol_b)
-        for atom in m.GetAtoms()
-    )
-    if not has_dummy:
         try:
-            smi_a = Chem.MolToSmiles(mol_a, isomericSmiles=False, canonical=True)
-            smi_b = Chem.MolToSmiles(mol_b, isomericSmiles=False, canonical=True)
-            if smi_a and smi_a == smi_b:
-                return True
+            ik_a = Chem.MolToInchiKey(mol_a) or ""
+            ik_b = Chem.MolToInchiKey(mol_b) or ""
         except Exception:
-            pass
-        try:
-            norm_a = _normalize_dative_to_single(mol_a)
-            norm_b = _normalize_dative_to_single(mol_b)
-            smi_a = Chem.MolToSmiles(norm_a, isomericSmiles=False, canonical=True)
-            smi_b = Chem.MolToSmiles(norm_b, isomericSmiles=False, canonical=True)
-            if smi_a and smi_a == smi_b:
-                return True
-            if norm_a.HasSubstructMatch(norm_b) and norm_b.HasSubstructMatch(norm_a):
-                return True
-        except Exception:
-            pass
+            ik_a = ""
+            ik_b = ""
 
-    pat_a, pat_b = _radical_pattern(mol_a), _radical_pattern(mol_b)
-    if pat_a is None or pat_b is None:
-        return False
-    return bool(mol_a.HasSubstructMatch(pat_b) and mol_b.HasSubstructMatch(pat_a))
+        if len(ik_a) >= 14 and len(ik_b) >= 14:
+            return ik_a[:14] == ik_b[:14]
+
+        has_dummy = any(
+            atom.GetAtomicNum() == 0
+            for m in (mol_a, mol_b)
+            for atom in m.GetAtoms()
+        )
+        if not has_dummy:
+            try:
+                smi_a = Chem.MolToSmiles(mol_a, isomericSmiles=False, canonical=True)
+                smi_b = Chem.MolToSmiles(mol_b, isomericSmiles=False, canonical=True)
+                if smi_a and smi_a == smi_b:
+                    return True
+            except Exception:
+                pass
+            try:
+                norm_a = _normalize_dative_to_single(mol_a)
+                norm_b = _normalize_dative_to_single(mol_b)
+                smi_a = Chem.MolToSmiles(norm_a, isomericSmiles=False, canonical=True)
+                smi_b = Chem.MolToSmiles(norm_b, isomericSmiles=False, canonical=True)
+                if smi_a and smi_a == smi_b:
+                    return True
+                if norm_a.HasSubstructMatch(norm_b) and norm_b.HasSubstructMatch(norm_a):
+                    return True
+            except Exception:
+                pass
+
+        pat_a, pat_b = _radical_pattern(mol_a), _radical_pattern(mol_b)
+        if pat_a is None or pat_b is None:
+            return False
+        return bool(mol_a.HasSubstructMatch(pat_b) and mol_b.HasSubstructMatch(pat_a))
 
 
 def _finding_expected_formulas(finding: OracleFinding) -> list[str]:
@@ -909,75 +911,76 @@ def substructure_violations(
 
     if mol is None:
         return ["candidate is not RDKit-parsable"]
-    cand_smiles = Chem.MolToSmiles(mol)
-    if _is_markush_smiles(cand_smiles):
-        violations: list[str] = []
-        if attachment_points is not None:
-            violations.extend(validate_markush_attachments(cand_smiles, attachment_points))
-        violations.extend(
-            _markush_core_violations(
-                cand_smiles,
-                finding,
-                allow_coordination_complexes=allow_coordination_complexes,
+    with RDKIT_CAPTURE_LOCK:
+        cand_smiles = Chem.MolToSmiles(mol)
+        if _is_markush_smiles(cand_smiles):
+            violations: list[str] = []
+            if attachment_points is not None:
+                violations.extend(validate_markush_attachments(cand_smiles, attachment_points))
+            violations.extend(
+                _markush_core_violations(
+                    cand_smiles,
+                    finding,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
             )
-        )
-        return violations
+            return violations
 
-    violations = []
+        violations = []
 
-    candidate_formulas = _finding_expected_formulas(finding)
-    if candidate_formulas:
-        pred_f = rdMolDescriptors.CalcMolFormula(mol)
-        if not any(
-            formulas_compatible(
-                pred_f,
-                exp_f,
-                context=finding.expected_adduct_context,
-            )
-            for exp_f in candidate_formulas
-        ):
-            expected_desc = " or ".join(candidate_formulas)
-            violations.append(
-                f"formula '{pred_f}' incompatible with prose '{expected_desc}'"
-            )
-
-    for sub_name, rad_smi in zip(
-        finding.expected_substructure_names,
-        finding.expected_substructure_smiles,
-        strict=True,
-    ):
-        rad_mol = Chem.MolFromSmiles(rad_smi)
-        if rad_mol is None:
-            continue
-        pat = _radical_pattern(rad_mol)
-        if pat is not None and not mol.HasSubstructMatch(pat):
-            violations.append(f"missing prose substructure '{sub_name}' ({rad_smi})")
-
-    if finding.expected_smiles:
-        try:
-            pred_ik = Chem.MolToInchiKey(mol)
-        except Exception:
-            pred_ik = ""
-        check_connectivity = False
-        if finding.expected_inchi_key and pred_ik:
-            if (
-                pred_ik != finding.expected_inchi_key
-                and pred_ik[:14] != finding.expected_inchi_key[:14]
+        candidate_formulas = _finding_expected_formulas(finding)
+        if candidate_formulas:
+            pred_f = rdMolDescriptors.CalcMolFormula(mol)
+            if not any(
+                formulas_compatible(
+                    pred_f,
+                    exp_f,
+                    context=finding.expected_adduct_context,
+                )
+                for exp_f in candidate_formulas
             ):
-                check_connectivity = True
-        else:
-            check_connectivity = True
-        if check_connectivity:
-            exp_mol = _parse_oracle_mol(
-                finding.expected_smiles,
-                allow_coordination_complexes=allow_coordination_complexes,
-            )
-            if exp_mol is None or not same_connectivity(mol, exp_mol):
+                expected_desc = " or ".join(candidate_formulas)
                 violations.append(
-                    f"connectivity differs from prose name '{finding.expected_iupac}'"
+                    f"formula '{pred_f}' incompatible with prose '{expected_desc}'"
                 )
 
-    return violations
+        for sub_name, rad_smi in zip(
+            finding.expected_substructure_names,
+            finding.expected_substructure_smiles,
+            strict=True,
+        ):
+            rad_mol = Chem.MolFromSmiles(rad_smi)
+            if rad_mol is None:
+                continue
+            pat = _radical_pattern(rad_mol)
+            if pat is not None and not mol.HasSubstructMatch(pat):
+                violations.append(f"missing prose substructure '{sub_name}' ({rad_smi})")
+
+        if finding.expected_smiles:
+            try:
+                pred_ik = Chem.MolToInchiKey(mol)
+            except Exception:
+                pred_ik = ""
+            check_connectivity = False
+            if finding.expected_inchi_key and pred_ik:
+                if (
+                    pred_ik != finding.expected_inchi_key
+                    and pred_ik[:14] != finding.expected_inchi_key[:14]
+                ):
+                    check_connectivity = True
+            else:
+                check_connectivity = True
+            if check_connectivity:
+                exp_mol = _parse_oracle_mol(
+                    finding.expected_smiles,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                )
+                if exp_mol is None or not same_connectivity(mol, exp_mol):
+                    violations.append(
+                        f"connectivity differs from prose name '{finding.expected_iupac}'"
+                    )
+
+        return violations
 
 
 def _invoke_py2opsin_with_timeout(
@@ -1205,33 +1208,34 @@ def check_chembl_structure_detailed(
         from chembl_structure_pipeline import checker
         from rdkit import Chem
 
-        try:
-            generated_2d_layout = mol.GetNumConformers() == 0
-        except Exception:
-            generated_2d_layout = False
-        molblock = Chem.MolToMolBlock(mol)
-        issues = checker.check_molblock(molblock)
-        is_macro = exempt_macrocycles and _is_macrocycle(mol)
-        has_carbene = exempt_carbenes and _has_carbene_center(mol)
-        filtered: list[tuple[int, str]] = []
-        for sev, msg in issues:
-            sev_int = int(sev)
-            if sev_int < severity_threshold:
-                continue
-            msg_lower = str(msg).lower()
-            if is_macro and ("crossed bond" in msg_lower or "macrocycl" in msg_lower):
-                continue
-            if has_carbene and ("radical" in msg_lower or "carbene" in msg_lower):
-                continue
-            if _is_coordination_chembl_artifact(
-                mol,
-                msg_lower,
-                allow_coordination_complexes=allow_coordination_complexes,
-                generated_2d_layout=generated_2d_layout,
-            ):
-                continue
-            filtered.append((sev_int, msg))
-        return filtered
+        with RDKIT_CAPTURE_LOCK:
+            try:
+                generated_2d_layout = mol.GetNumConformers() == 0
+            except Exception:
+                generated_2d_layout = False
+            molblock = Chem.MolToMolBlock(mol)
+            issues = checker.check_molblock(molblock)
+            is_macro = exempt_macrocycles and _is_macrocycle(mol)
+            has_carbene = exempt_carbenes and _has_carbene_center(mol)
+            filtered: list[tuple[int, str]] = []
+            for sev, msg in issues:
+                sev_int = int(sev)
+                if sev_int < severity_threshold:
+                    continue
+                msg_lower = str(msg).lower()
+                if is_macro and ("crossed bond" in msg_lower or "macrocycl" in msg_lower):
+                    continue
+                if has_carbene and ("radical" in msg_lower or "carbene" in msg_lower):
+                    continue
+                if _is_coordination_chembl_artifact(
+                    mol,
+                    msg_lower,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                    generated_2d_layout=generated_2d_layout,
+                ):
+                    continue
+                filtered.append((sev_int, msg))
+            return filtered
     except Exception as exc:
         logger.debug(f"ChEMBL structure check skipped/failed: {exc}")
         return []
@@ -1652,11 +1656,12 @@ def reverify_entity_with_finding(
     if not is_markush:
         from rdkit.Chem import rdMolDescriptors
 
-        pred_formula = rdMolDescriptors.CalcMolFormula(mol)
-        try:
-            pred_inchikey = Chem.MolToInchiKey(mol)
-        except Exception:
-            pred_inchikey = ""
+        with RDKIT_CAPTURE_LOCK:
+            pred_formula = rdMolDescriptors.CalcMolFormula(mol)
+            try:
+                pred_inchikey = Chem.MolToInchiKey(mol)
+            except Exception:
+                pred_inchikey = ""
         finding.predicted_inchi_key = pred_inchikey or None
 
     # 2. Image vs prose-name connectivity conflict (gates the deterministic override)
@@ -1726,11 +1731,13 @@ def reverify_entity_with_finding(
             finding.expected_substructure_smiles,
             strict=True,
         ):
-            rad_mol = Chem.MolFromSmiles(rad_smi)
-            if rad_mol is None:
-                continue
-            pat = _radical_pattern(rad_mol)
-            if pat is not None and not mol.HasSubstructMatch(pat):
+            with RDKIT_CAPTURE_LOCK:
+                rad_mol = Chem.MolFromSmiles(rad_smi)
+                if rad_mol is None:
+                    continue
+                pat = _radical_pattern(rad_mol)
+                matched = pat is None or mol.HasSubstructMatch(pat)
+            if not matched:
                 finding.passed = False
                 finding.reasons.append(
                     f"Substituent motif mismatch: prose specifies '{sub_name}', which is absent in "
@@ -1911,10 +1918,11 @@ def verify_entities_with_oracle(
                 )
                 if cand_mol is None:
                     continue
-                try:
-                    cand_ik = Chem.MolToInchiKey(cand_mol)
-                except Exception:
-                    cand_ik = ""
+                with RDKIT_CAPTURE_LOCK:
+                    try:
+                        cand_ik = Chem.MolToInchiKey(cand_mol)
+                    except Exception:
+                        cand_ik = ""
                 finding.expected_iupac = eff_name
                 finding.expected_smiles = cand_smi
                 finding.expected_inchi_key = cand_ik or None
@@ -1922,7 +1930,11 @@ def verify_entities_with_oracle(
 
             for sub_name in lbl_cues.get("substituents", []):
                 rad_smi = sub_smiles_map.get(sub_name)
-                if rad_smi and Chem.MolFromSmiles(rad_smi) is not None:
+                if not rad_smi:
+                    continue
+                with RDKIT_CAPTURE_LOCK:
+                    rad_mol = Chem.MolFromSmiles(rad_smi)
+                if rad_mol is not None:
                     finding.expected_substructure_smiles.append(rad_smi)
                     finding.expected_substructure_names.append(sub_name)
 

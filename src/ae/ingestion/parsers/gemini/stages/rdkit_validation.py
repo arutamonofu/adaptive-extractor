@@ -13,8 +13,10 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from ae.core.schema.domain_validators.chemistry import (
+    RDKIT_CAPTURE_LOCK,
     _has_coordination_metal_atom,
     _has_metal_atom,
+    ensure_rdkit_logs_disabled,
 )
 from ae.ingestion.parsers.gemini.client import GeminiClient
 from ae.ingestion.parsers.gemini.schemas import AttachmentPoint, ChemicalEntity
@@ -34,24 +36,12 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
 
 logger = logging.getLogger(__name__)
 
-# RDKit's CaptureErrorLog is process-global, not thread-local: overlapping
-# captures steal each other's messages and can mix diagnostics across workers.
-_RDKIT_CAPTURE_LOCK = threading.RLock()
-_RDKIT_LOGS_DISABLED = False
+# Backward-compatible aliases for the process-global RDKit lock and log guard
+# defined in ae.core.schema.domain_validators.chemistry.
+_RDKIT_CAPTURE_LOCK = RDKIT_CAPTURE_LOCK
+_FITZ_SVG_LOCK = threading.Lock()
+_ensure_rdkit_logs_disabled = ensure_rdkit_logs_disabled
 _GENERIC_RDKIT_PARSE_ERROR_PREFIX = "invalid SMILES syntax or valence:"
-
-
-def _ensure_rdkit_logs_disabled(rdBase: Any) -> None:
-    """Disable RDKit stderr log spam once per process (thread-safe)."""
-    global _RDKIT_LOGS_DISABLED
-    if _RDKIT_LOGS_DISABLED:
-        return
-    with _RDKIT_CAPTURE_LOCK:
-        if _RDKIT_LOGS_DISABLED:
-            return
-        rdBase.DisableLog("rdApp.error")
-        rdBase.DisableLog("rdApp.warning")
-        _RDKIT_LOGS_DISABLED = True
 
 
 def _has_specific_parse_error(error: Optional[str]) -> bool:
@@ -732,12 +722,13 @@ def _render_smiles_to_pil(
                 svg_drawer.DrawMolecule(render_mol)
                 svg_drawer.FinishDrawing()
                 svg_bytes = svg_drawer.GetDrawingText().encode("utf-8")
-                svg_doc = fitz.open(stream=svg_bytes, filetype="svg")
-                try:
-                    pix = svg_doc[0].get_pixmap(alpha=False)
-                    png_bytes = pix.tobytes("png")
-                finally:
-                    svg_doc.close()
+                with _FITZ_SVG_LOCK:
+                    svg_doc = fitz.open(stream=svg_bytes, filetype="svg")
+                    try:
+                        pix = svg_doc[0].get_pixmap(alpha=False)
+                        png_bytes = pix.tobytes("png")
+                    finally:
+                        svg_doc.close()
                 img = Image.open(BytesIO(png_bytes))
                 img.load()
                 return img.convert("RGB")

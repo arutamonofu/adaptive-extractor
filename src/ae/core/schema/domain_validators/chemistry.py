@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import functools
 import re
+import threading
 from typing import Any, Optional, Tuple
 
 from ae.core.schema.validators import FieldValidationResult
+
+# RDKit's CaptureErrorLog and log levels are process-global, not thread-local:
+# all RDKit/ChEMBL work and log disabling must share one reentrant lock.
+RDKIT_CAPTURE_LOCK = threading.RLock()
+_RDKIT_LOGS_DISABLED = False
 
 _DEFAULT_NULL_SENTINELS = frozenset({"nan", "n/a", "null", "none"})
 _STEREO_TOKENS = ("@", "/", "\\")
@@ -56,6 +62,19 @@ _SALT_COUNTERION_METAL_ATOMIC_NUMS = frozenset(
 )
 
 
+def ensure_rdkit_logs_disabled(rdBase: Any) -> None:
+    """Disable RDKit stderr log spam once per process (thread-safe)."""
+    global _RDKIT_LOGS_DISABLED
+    if _RDKIT_LOGS_DISABLED:
+        return
+    with RDKIT_CAPTURE_LOCK:
+        if _RDKIT_LOGS_DISABLED:
+            return
+        rdBase.DisableLog("rdApp.error")
+        rdBase.DisableLog("rdApp.warning")
+        _RDKIT_LOGS_DISABLED = True
+
+
 def _import_rdkit() -> Tuple[Any, Any]:
     """Lazily import RDKit Chem and rdBase with consistent error message."""
     try:
@@ -67,8 +86,7 @@ def _import_rdkit() -> Tuple[Any, Any]:
             "(e.g. `pip install adaptive-extractor[chemistry]`)."
         ) from exc
 
-    rdBase.DisableLog("rdApp.error")
-    rdBase.DisableLog("rdApp.warning")
+    ensure_rdkit_logs_disabled(rdBase)
     return Chem, rdBase
 
 
@@ -329,72 +347,73 @@ def _parse_smiles_mol(
     if not clean_smiles:
         return None, "empty SMILES string"
 
-    Chem, _ = _import_rdkit()
-    mol = Chem.MolFromSmiles(clean_smiles)
-    if mol is None and allow_coordination_complexes:
-        raw = Chem.MolFromSmiles(clean_smiles, sanitize=False)
-        if raw is not None and _is_coordination_mol(raw):
-            organic_frags_valid = True
-            for frag in Chem.GetMolFrags(raw, asMols=True, sanitizeFrags=False):
-                if not _is_coordination_mol(frag):
-                    try:
-                        Chem.SanitizeMol(frag)
-                    except Exception:
-                        organic_frags_valid = False
-                        break
-            if organic_frags_valid:
-                flags = (
-                    Chem.SanitizeFlags.SANITIZE_ALL
-                    ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
-                )
-                try:
-                    Chem.SanitizeMol(raw, flags)
-                    raw.UpdatePropertyCache(strict=False)
-                    valence_error = _find_unallowed_coordination_valence_error(Chem, raw)
-                    if valence_error:
-                        return None, valence_error
-                    mol = raw
-                except Exception:
-                    raw_meta = Chem.MolFromSmiles(clean_smiles, sanitize=False)
-                    if raw_meta is not None:
-                        meta_flags = flags ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE
+    with RDKIT_CAPTURE_LOCK:
+        Chem, _ = _import_rdkit()
+        mol = Chem.MolFromSmiles(clean_smiles)
+        if mol is None and allow_coordination_complexes:
+            raw = Chem.MolFromSmiles(clean_smiles, sanitize=False)
+            if raw is not None and _is_coordination_mol(raw):
+                organic_frags_valid = True
+                for frag in Chem.GetMolFrags(raw, asMols=True, sanitizeFrags=False):
+                    if not _is_coordination_mol(frag):
                         try:
-                            Chem.SanitizeMol(raw_meta, meta_flags)
-                            raw_meta.UpdatePropertyCache(strict=False)
-                            valence_error = _find_unallowed_coordination_valence_error(
-                                Chem, raw_meta
-                            )
-                            if valence_error:
-                                return None, valence_error
-                            mol = raw_meta
+                            Chem.SanitizeMol(frag)
                         except Exception:
-                            mol = None
-    if mol is None:
-        return None, f"invalid SMILES syntax or valence: {clean_smiles!r}"
+                            organic_frags_valid = False
+                            break
+                if organic_frags_valid:
+                    flags = (
+                        Chem.SanitizeFlags.SANITIZE_ALL
+                        ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+                    )
+                    try:
+                        Chem.SanitizeMol(raw, flags)
+                        raw.UpdatePropertyCache(strict=False)
+                        valence_error = _find_unallowed_coordination_valence_error(Chem, raw)
+                        if valence_error:
+                            return None, valence_error
+                        mol = raw
+                    except Exception:
+                        raw_meta = Chem.MolFromSmiles(clean_smiles, sanitize=False)
+                        if raw_meta is not None:
+                            meta_flags = flags ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE
+                            try:
+                                Chem.SanitizeMol(raw_meta, meta_flags)
+                                raw_meta.UpdatePropertyCache(strict=False)
+                                valence_error = _find_unallowed_coordination_valence_error(
+                                    Chem, raw_meta
+                                )
+                                if valence_error:
+                                    return None, valence_error
+                                mol = raw_meta
+                            except Exception:
+                                mol = None
+        if mol is None:
+            return None, f"invalid SMILES syntax or valence: {clean_smiles!r}"
 
-    if not allow_dummy_atoms:
-        dummy_labels = []
-        for atom in mol.GetAtoms():
-            if atom.GetAtomicNum() == 0:
-                atom_map = atom.GetAtomMapNum()
-                isotope = atom.GetIsotope()
-                if atom_map:
-                    dummy_labels.append(f"[*:{atom_map}]")
-                elif isotope:
-                    dummy_labels.append(f"[{isotope}*]")
-                else:
-                    dummy_labels.append("*")
-        if dummy_labels:
-            unique_labels = ", ".join(dict.fromkeys(dummy_labels))
-            return None, (
-                f"unresolved Markush/dummy atom placeholder(s) ({unique_labels}) "
-                f"in SMILES {clean_smiles!r}"
-            )
+        if not allow_dummy_atoms:
+            dummy_labels = []
+            for atom in mol.GetAtoms():
+                if atom.GetAtomicNum() == 0:
+                    atom_map = atom.GetAtomMapNum()
+                    isotope = atom.GetIsotope()
+                    if atom_map:
+                        dummy_labels.append(f"[*:{atom_map}]")
+                    elif isotope:
+                        dummy_labels.append(f"[{isotope}*]")
+                    else:
+                        dummy_labels.append("*")
+            if dummy_labels:
+                unique_labels = ", ".join(dict.fromkeys(dummy_labels))
+                return None, (
+                    f"unresolved Markush/dummy atom placeholder(s) ({unique_labels}) "
+                    f"in SMILES {clean_smiles!r}"
+                )
 
-    if not allow_fragments and len(Chem.GetMolFrags(mol)) > 1:
-        return None, f"disconnected fragments are not allowed in SMILES {clean_smiles!r}"
+        if not allow_fragments and len(Chem.GetMolFrags(mol)) > 1:
+            return None, f"disconnected fragments are not allowed in SMILES {clean_smiles!r}"
 
-    return mol, None
+        return mol, None
 
 
 def _canonicalize_mol_to_smiles(
@@ -404,19 +423,20 @@ def _canonicalize_mol_to_smiles(
     isomeric: bool = True,
 ) -> str:
     """Canonicalize an RDKit Mol (optionally tautomer-normalized) to SMILES."""
-    Chem, _ = _import_rdkit()
-    canon_mol = mol
-    if canonicalize_tautomers and not _is_coordination_mol(mol):
-        try:
-            from rdkit.Chem.MolStandardize import rdMolStandardize
+    with RDKIT_CAPTURE_LOCK:
+        Chem, _ = _import_rdkit()
+        canon_mol = mol
+        if canonicalize_tautomers and not _is_coordination_mol(mol):
+            try:
+                from rdkit.Chem.MolStandardize import rdMolStandardize
 
-            te = rdMolStandardize.TautomerEnumerator()
-            te.SetRemoveSp3Stereo(not isomeric)
-            te.SetRemoveBondStereo(not isomeric)
-            canon_mol = te.Canonicalize(mol)
-        except Exception:
-            canon_mol = mol
-    return str(Chem.MolToSmiles(canon_mol, isomericSmiles=isomeric))
+                te = rdMolStandardize.TautomerEnumerator()
+                te.SetRemoveSp3Stereo(not isomeric)
+                te.SetRemoveBondStereo(not isomeric)
+                canon_mol = te.Canonicalize(mol)
+            except Exception:
+                canon_mol = mol
+        return str(Chem.MolToSmiles(canon_mol, isomericSmiles=isomeric))
 
 
 @functools.lru_cache(maxsize=8192)
@@ -838,13 +858,14 @@ def _parse_and_canonicalize_inchi(
     """Validate and canonicalize an InChI string, returning (canon_inchi, inchikey, error)."""
     if not clean_inchi.startswith("InChI="):
         return None, None, f"InChI string must start with 'InChI=': {clean_inchi!r}"
-    Chem, _ = _import_rdkit()
-    mol = Chem.MolFromInchi(clean_inchi)
-    if mol is None:
-        return None, None, f"invalid InChI string: {clean_inchi!r}"
-    canon = Chem.MolToInchi(mol) or clean_inchi
-    inchikey = Chem.MolToInchiKey(mol) or None
-    return canon, inchikey, None
+    with RDKIT_CAPTURE_LOCK:
+        Chem, _ = _import_rdkit()
+        mol = Chem.MolFromInchi(clean_inchi)
+        if mol is None:
+            return None, None, f"invalid InChI string: {clean_inchi!r}"
+        canon = Chem.MolToInchi(mol) or clean_inchi
+        inchikey = Chem.MolToInchiKey(mol) or None
+        return canon, inchikey, None
 
 
 def validate_inchi(

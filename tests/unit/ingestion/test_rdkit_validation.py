@@ -1117,6 +1117,155 @@ def test_validate_and_canonicalize_parallel_diagnostics_are_isolated() -> None:
     assert failures == []
 
 
+def test_rdkit_global_lock_serializes_disable_log_and_capture(monkeypatch) -> None:
+    """Workers sharing process-global RDKit logs must not reset logs during a capture."""
+    from rdkit import Chem, rdBase
+
+    from ae.core.schema.domain_validators import chemistry as chemistry_validators
+
+    validate_smiles = chemistry_validators.validate_smiles
+    chemistry_validators._canonicalize_smiles_cached.cache_clear()
+    monkeypatch.setattr(chemistry_validators, "_RDKIT_LOGS_DISABLED", False)
+
+    disable_calls: list[str] = []
+    disable_calls_lock = threading.Lock()
+    original_disable_log = rdBase.DisableLog
+
+    def _counting_disable_log(name: str) -> None:
+        with disable_calls_lock:
+            disable_calls.append(name)
+        original_disable_log(name)
+
+    monkeypatch.setattr(rdBase, "DisableLog", _counting_disable_log)
+
+    mol = Chem.MolFromSmiles("CCO")
+    assert mol is not None
+
+    cases = [
+        ("C1CC", "unclosed ring for input: 'C1CC'"),
+        ("C2CC", "unclosed ring for input: 'C2CC'"),
+        ("C3CC", "unclosed ring for input: 'C3CC'"),
+        ("C12CC", "unclosed ring for input: 'C12CC'"),
+        ("C(CC", "extra open parentheses while parsing: C(CC"),
+        ("C(CN", "extra open parentheses while parsing: C(CN"),
+        ("CC[N+](C)(C)(C)C", "Explicit valence for atom # 2 N, 5"),
+        ("CCC[N+](C)(C)(C)C", "Explicit valence for atom # 3 N, 5"),
+    ]
+    expected_fragments = [fragment for _, fragment in cases]
+    barrier = threading.Barrier(8)
+
+    def _worker(worker_idx: int) -> list[str]:
+        smiles, expected = cases[worker_idx % len(cases)]
+        foreign = [
+            fragment
+            for idx, fragment in enumerate(expected_fragments)
+            if idx != worker_idx % len(cases)
+        ]
+        failures: list[str] = []
+        barrier.wait()
+        for iteration in range(6):
+            try:
+                diagnostic = rdkit_validation._diagnose_rdkit_parse_failure(smiles)
+                if not diagnostic:
+                    failures.append(f"{smiles}: empty diagnostic")
+                if expected not in diagnostic:
+                    failures.append(f"{smiles}: missing {expected!r} in {diagnostic!r}")
+                leaked = [fragment for fragment in foreign if fragment in diagnostic]
+                if leaked:
+                    failures.append(f"{smiles}: foreign diagnostics {leaked!r} in {diagnostic!r}")
+
+                valid_smiles = "C" * (worker_idx * 17 + iteration + 1) + "O"
+                valid_result = validate_smiles(valid_smiles)
+                if not valid_result.valid:
+                    failures.append(
+                        f"{valid_smiles}: unexpectedly invalid ({valid_result.error!r})"
+                    )
+
+                invalid_smiles = f"C%{10 + worker_idx * 7 + iteration}CC"
+                invalid_result = validate_smiles(invalid_smiles)
+                if invalid_result.valid:
+                    failures.append(f"{invalid_smiles}: unexpectedly valid")
+                elif "invalid SMILES syntax or valence" not in (invalid_result.error or ""):
+                    failures.append(
+                        f"{invalid_smiles}: unexpected error {invalid_result.error!r}"
+                    )
+
+                chembl_issues = ocsr_oracle.check_chembl_structure_detailed(mol)
+                if not isinstance(chembl_issues, list):
+                    failures.append(f"{smiles}: unexpected ChEMBL result {chembl_issues!r}")
+            except Exception as exc:
+                failures.append(f"{smiles}: worker exception {exc!r}")
+            if len(failures) >= 3:
+                break
+        return failures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        failures = [
+            failure
+            for worker_failures in executor.map(_worker, range(8))
+            for failure in worker_failures
+        ]
+    assert failures == []
+    assert disable_calls.count("rdApp.error") == 1
+    assert disable_calls.count("rdApp.warning") == 1
+    assert len(disable_calls) == 2
+
+
+def test_render_smiles_to_pil_serializes_fitz_svg_access(monkeypatch) -> None:
+    """Concurrent SVG fallback renders must not enter MuPDF's global context together."""
+    import time
+
+    import pymupdf
+    from rdkit.Chem import Draw
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    def _fail_cairo(*args, **kwargs):
+        raise RuntimeError("Cairo disabled for SVG fallback test")
+
+    def _fail_mol_to_image(*args, **kwargs):
+        raise RuntimeError("Draw.MolToImage disabled for SVG fallback test")
+
+    monkeypatch.setattr(rdMolDraw2D, "MolDraw2DCairo", _fail_cairo)
+    monkeypatch.setattr(Draw, "MolToImage", _fail_mol_to_image)
+
+    state_lock = threading.Lock()
+    active = 0
+    max_concurrent = 0
+    real_open = pymupdf.open
+
+    def _tracked_open(*args, **kwargs):
+        nonlocal active, max_concurrent
+        with state_lock:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        try:
+            # Widen the race window so concurrent entries are detected deterministically.
+            time.sleep(0.03)
+            return real_open(*args, **kwargs)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(pymupdf, "open", _tracked_open)
+
+    workers = 4
+    barrier = threading.Barrier(workers)
+
+    def _render(index: int):
+        barrier.wait(timeout=5)
+        return rdkit_validation._render_smiles_to_pil("CCO", size=(120, 120))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        images = list(executor.map(_render, range(workers)))
+
+    assert max_concurrent == 1
+    for img in images:
+        assert img is not None
+        assert img.mode == "RGB"
+        assert img.size == (120, 120)
+        img.close()
+
+
 def test_coordination_validation_returns_specific_peripheral_nonmetal_error() -> None:
     smiles = "[Tc](=O)(Cl)(Cl)(Cl)(Cl)(Cl)CN(C)(C)(C)C"
     mol, parse_error = ocsr_oracle._parse_oracle_mol_with_error(
