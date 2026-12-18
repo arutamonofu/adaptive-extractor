@@ -162,9 +162,9 @@ class GeminiClient:
         self._stage_usage_by_scope: dict[str, dict[str, StageUsage]] = {}
         self._counters_by_scope: dict[str, dict[str, int]] = {}
 
-        # Thread-safe cache for a BLOCK_NONE -> BLOCK_ONLY_HIGH safety fallback
+        # Thread-safe per-model cache for a BLOCK_NONE -> BLOCK_ONLY_HIGH safety fallback
         self._safety_lock = threading.Lock()
-        self._resolved_safety_threshold: Optional[str] = None
+        self._resolved_safety_thresholds: dict[str, str] = {}
 
         # Thread-safe lazy initialization of the underlying Gemini SDK client
         self._client_lock = threading.Lock()
@@ -390,23 +390,29 @@ class GeminiClient:
         )
         return "BLOCK_NONE"
 
-    def _get_safety_threshold(self) -> str:
+    def _safety_threshold_key(self, model_name: Optional[str] = None) -> str:
+        return (model_name or self._default_model).strip()
+
+    def _get_safety_threshold(self, model_name: Optional[str] = None) -> str:
+        key = self._safety_threshold_key(model_name)
         with self._safety_lock:
-            resolved = self._resolved_safety_threshold
+            resolved = self._resolved_safety_thresholds.get(key)
         if resolved is not None:
             return resolved
         return self._default_safety_threshold()
 
-    def _remember_safety_threshold_fallback(self) -> None:
+    def _remember_safety_threshold_fallback(self, model_name: Optional[str] = None) -> None:
+        key = self._safety_threshold_key(model_name)
         should_log = False
         with self._safety_lock:
-            if self._resolved_safety_threshold != "BLOCK_ONLY_HIGH":
-                self._resolved_safety_threshold = "BLOCK_ONLY_HIGH"
+            if self._resolved_safety_thresholds.get(key) != "BLOCK_ONLY_HIGH":
+                self._resolved_safety_thresholds[key] = "BLOCK_ONLY_HIGH"
                 should_log = True
         if should_log:
             logger.warning(
-                "Gemini API rejected BLOCK_NONE safety threshold; "
-                "using BLOCK_ONLY_HIGH for subsequent requests"
+                "Gemini API rejected BLOCK_NONE safety threshold for model %s; "
+                "using BLOCK_ONLY_HIGH for subsequent requests",
+                key,
             )
 
     def _build_safety_settings(self, threshold: str) -> list[Any]:
@@ -1043,6 +1049,24 @@ class GeminiClient:
         return str(content or "")
 
     @staticmethod
+    def _extract_http_status_code(exc: Exception) -> Optional[int]:
+        """Extract a valid HTTP status code from an exception's attributes."""
+        response = getattr(exc, "response", None)
+        candidates = (
+            getattr(exc, "code", None),
+            getattr(exc, "status_code", None),
+            getattr(response, "status_code", None),
+        )
+        for value in candidates:
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and 100 <= value <= 599
+            ):
+                return value
+        return None
+
+    @staticmethod
     def _is_unsupported_safety_threshold_error(exc: Exception) -> bool:
         text = str(exc).lower()
         validation_hint = any(
@@ -1067,7 +1091,7 @@ class GeminiClient:
         norm_contents: list[Any],
         config_kwargs: dict[str, Any],
     ) -> Any:
-        threshold = self._get_safety_threshold()
+        threshold = self._get_safety_threshold(model_name)
 
         def _invoke(safety_threshold: str) -> Any:
             config = self._build_config(
@@ -1096,7 +1120,7 @@ class GeminiClient:
             except _UnsupportedSafetyThreshold as fallback_exc:
                 raise fallback_exc.original_exc from fallback_exc.__cause__
 
-            self._remember_safety_threshold_fallback()
+            self._remember_safety_threshold_fallback(model_name)
             return response
 
     def _call_with_safety_retry(
@@ -1314,6 +1338,13 @@ class GeminiClient:
                     if safety_threshold == "BLOCK_NONE":
                         raise _UnsupportedSafetyThreshold(exc) from exc
                     raise
+                status_code = self._extract_http_status_code(exc)
+                if (
+                    status_code is not None
+                    and 400 <= status_code < 500
+                    and status_code not in (408, 429)
+                ):
+                    raise
                 last_exc = exc
                 logger.warning(
                     f"Gemini API call failed (attempt {attempt}/{total_attempts}): {exc}",
@@ -1512,7 +1543,7 @@ class GeminiClient:
 
         for chunk_idx, chunk_specs in enumerate(chunks, 1):
             model_name = chunk_specs[0].model or self._default_model
-            threshold = self._get_safety_threshold()
+            threshold = self._get_safety_threshold(model_name)
 
             def _build_chunk_requests(safety_threshold: str) -> list[Any]:
                 requests = []
@@ -1568,7 +1599,7 @@ class GeminiClient:
                     )
                 except _UnsupportedSafetyThreshold as fallback_exc:
                     raise fallback_exc.original_exc from fallback_exc.__cause__
-                self._remember_safety_threshold_fallback()
+                self._remember_safety_threshold_fallback(model_name)
 
             deadline = time.monotonic() + timeout_s
             while True:
