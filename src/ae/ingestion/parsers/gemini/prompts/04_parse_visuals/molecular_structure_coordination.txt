@@ -1,5 +1,6 @@
 ### Coordination Complex Rules (OCSR):
 - Use dative bonds (`->` / `<-`) for neutral donor ligands such as `PR3`, `SR2`, `NR3`, `CO`, `H2O`, `NH`, and similar neutral donors.
+- For carbonyl and isocyanide ligands prefer the RDKit-valid zwitterionic spelling with a dative bond from carbon: `[C-]#[O+]` (not `C#O`) and `[C-]#[N+]R` (not `C#NR`), e.g. `[M](<-[C-]#[O+])(<-[C-]#[O+])`.
 - For a generic metal `M` represented as dummy `[*:1]`, use dative bonds `->[*:1]` from neutral donors (`CO`, thioethers, phosphines, amines) just as for an explicit metal, and write charges before the colon (`[*+:1]`, not `[*:1+]`).
 - Do NOT add fictitious hydrogens (`[PH]`, `[SH]`) to tertiary phosphines or thioethers; reflect explicit `NH` labels exactly as drawn.
 - Preserve formal charges on donor atoms consistently with the drawing, and do not aromatize non-aromatic rings (or mark aromatic rings as non-aromatic).

@@ -113,13 +113,70 @@ def _has_dative_bond(mol: Any) -> bool:
     return any(bond.GetBondType() in dative_types for bond in mol.GetBonds())
 
 
-def _has_coordination_metal_neighbor(atom: Any) -> bool:
-    """Return True if ``atom`` is bonded to a metal or coordination dummy placeholder."""
+def _has_coordination_metal_neighbor(atom: Any, Chem: Any = None) -> bool:
+    """Return True if ``atom`` is bonded to a metal or coordination dummy placeholder.
+
+    A dummy atom (``[*:k]``, atomic number 0) only counts as a coordination center
+    when its bond to ``atom`` is dative, or when the molecule has no explicit metal
+    and the dummy participates in a dative coordination bond. Plain Markush
+    attachments must not mask invalid organic valence.
+    """
+    if Chem is None:
+        Chem, _ = _import_rdkit()
+    mol = atom.GetOwningMol()
+    dummy_neighbors = []
     for neighbor in atom.GetNeighbors():
-        atomic_num = neighbor.GetAtomicNum()
-        if _is_metal_atom(neighbor) or atomic_num == 0:
+        if _is_metal_atom(neighbor):
+            return True
+        if neighbor.GetAtomicNum() == 0:
+            dummy_neighbors.append(neighbor)
+    if not dummy_neighbors:
+        return False
+
+    dative_types = _dative_bond_types(Chem)
+    has_explicit_metal = any(_is_metal_atom(other) for other in mol.GetAtoms())
+    for dummy in dummy_neighbors:
+        bond = mol.GetBondBetweenAtoms(atom.GetIdx(), dummy.GetIdx())
+        if bond is not None and bond.GetBondType() in dative_types:
+            return True
+        if not has_explicit_metal and any(
+            dummy_bond.GetBondType() in dative_types
+            for dummy_bond in dummy.GetBonds()
+        ):
             return True
     return False
+
+
+def _is_coordinated_triple_donor_heteroatom(Chem: Any, atom: Any) -> bool:
+    """Return True for neutral O(val 3)/N(val 4) triple-bonded to a metal-bound carbon.
+
+    Tolerates neutral dative carbonyl (``M<-C#O``) and isocyanide (``M<-C#N-R``)
+    spellings in coordination fallback without weakening organic valence checks.
+    """
+    atomic_num = atom.GetAtomicNum()
+    if atomic_num not in (7, 8):
+        return False
+    if atom.GetFormalCharge() != 0:
+        return False
+    try:
+        explicit_valence = atom.GetExplicitValence()
+    except Exception:
+        return False
+    if atomic_num == 8 and explicit_valence != 3:
+        return False
+    if atomic_num == 7 and explicit_valence != 4:
+        return False
+    triple_carbons = []
+    for bond in atom.GetBonds():
+        if bond.GetBondType() != Chem.BondType.TRIPLE:
+            continue
+        other = bond.GetOtherAtom(atom)
+        if other.GetAtomicNum() != 6:
+            return False
+        triple_carbons.append(other)
+    if len(triple_carbons) != 1:
+        return False
+    return _has_coordination_metal_neighbor(triple_carbons[0], Chem)
 
 
 def _find_unallowed_coordination_valence_error(Chem: Any, mol: Any) -> Optional[str]:
@@ -144,7 +201,9 @@ def _find_unallowed_coordination_valence_error(Chem: Any, mol: Any) -> Optional[
         atomic_num = atom.GetAtomicNum()
         if atomic_num == 0 or atomic_num not in _NON_METAL_ATOMIC_NUMS:
             continue
-        if _has_coordination_metal_neighbor(atom):
+        if _has_coordination_metal_neighbor(atom, Chem):
+            continue
+        if _is_coordinated_triple_donor_heteroatom(Chem, atom):
             continue
         message = str(problem.Message() or "atom valence violation").strip()
         return (

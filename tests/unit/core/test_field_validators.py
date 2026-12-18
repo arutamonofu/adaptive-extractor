@@ -1604,3 +1604,102 @@ def test_parse_smiles_mol_accepts_audited_coordination_classes():
         )
         assert mol is not None, f"Expected {smi!r} to validate, got {err}"
         assert err is None
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_accepts_metal_bound_carbonyl_and_isocyanide_dative_forms():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    valid_cases = (
+        "[Tc](<-C#O)(<-C#O)(<-C#O)Cl",
+        "[Re](<-C#O)(<-C#O)(<-C#O)(Cl)N",
+        "[Tc](<-C#NC)(<-C#NC)(<-C#NC)(<-C#NC)(<-C#NC)C#NC",
+        "[*:1](<-C#O)(<-C#O)(<-C#O)Cl",
+        "c1cc[cH-]c1",
+        "[Tc](c1cc[cH-]c1)(<-[C-]#[O+])(<-[C-]#[O+])Cl",
+        "[Cl-][Ga+2]",
+    )
+    for smi in valid_cases:
+        mol, err = _parse_smiles_mol(
+            smi,
+            allow_dummy_atoms=True,
+            allow_coordination_complexes=True,
+        )
+        assert mol is not None, f"Expected {smi!r} to validate, got {err}"
+        assert err is None
+
+    for smi in valid_cases[:3]:
+        strict_mol, strict_err = _parse_smiles_mol(
+            smi,
+            allow_dummy_atoms=True,
+            allow_coordination_complexes=False,
+        )
+        assert strict_mol is None
+        assert strict_err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("smi", ["C->[*:1]", "N->[*:1]"])
+def test_parse_smiles_mol_accepts_dative_dummy_coordination_center(smi):
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    mol, err = _parse_smiles_mol(
+        smi,
+        allow_dummy_atoms=True,
+        allow_coordination_complexes=True,
+    )
+    assert mol is not None, f"Expected {smi!r} to validate, got {err}"
+    assert err is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("allow_dummy_atoms", [False, True])
+def test_parse_smiles_mol_rejects_markush_dummy_masking_invalid_valence(
+    allow_dummy_atoms,
+):
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    smi = "[Tc](=O)Cl.CN(C)(C)(C)[*:1]"
+    mol, err = _parse_smiles_mol(
+        smi,
+        allow_dummy_atoms=allow_dummy_atoms,
+        allow_coordination_complexes=True,
+    )
+    assert mol is None
+    assert "valence" in (err or "").lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_rejects_markush_dummy_inside_coordination_fragment():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    smi = "[Tc](=O)(Cl)CN(C)(C)[*:1]"
+    mol, err = _parse_smiles_mol(
+        smi,
+        allow_dummy_atoms=True,
+        allow_coordination_complexes=True,
+    )
+    assert mol is None
+    assert "valence" in (err or "").lower()
+    assert "without a metal neighbor" in (err or "").lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_rejects_peripheral_bad_valence_with_coordinated_triple_donor():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    bad_cases = (
+        # Peripheral neutral N(IV) on a coordinated ligand, not bonded to metal.
+        "[Tc](<-[C-]#[O+])(Cl)CN(C)(C)C",
+        # Neutral C#O whose triple-bond carbon is not attached to the metal.
+        "[Tc](<-[C-]#[O+])(Cl)CC#O",
+    )
+    for smi in bad_cases:
+        mol, err = _parse_smiles_mol(
+            smi,
+            allow_dummy_atoms=True,
+            allow_coordination_complexes=True,
+        )
+        assert mol is None, f"Expected {smi!r} to be rejected"
+        assert "valence" in (err or "").lower()
+        assert "without a metal neighbor" in (err or "").lower()
