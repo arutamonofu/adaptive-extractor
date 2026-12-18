@@ -911,38 +911,75 @@ def _apply_roundtrip_acceptance(
 
 def _run_visual_roundtrip_syntax_retry(
     client: Any,
-    cand_smi: str,
-    diagnostic: str,
+    candidates: list[tuple[str, str, str, str]],
     *,
     gen_kwargs: dict[str, Any],
-) -> Optional[str]:
-    """Make one lightweight text-only syntax repair attempt for a rejected candidate."""
+    allow_coordination_complexes: bool,
+) -> list[Optional[str]]:
+    """Make one batched lightweight text-only syntax repair attempt for rejected candidates."""
+    if not candidates:
+        return []
+
+    desc_lines: list[str] = []
+    for prompt_label, _, cand_smi, diagnostic in candidates:
+        desc_lines.append(
+            f"- Label '{prompt_label}': candidate SMILES `{cand_smi}`; "
+            f"RDKit validation error: {diagnostic}"
+        )
     prompt = (
         "SMILES Syntax Micro-Repair:\n"
-        "A proposed corrected SMILES was rejected by RDKit. Fix ONLY its SMILES syntax, "
-        "valence, or invalid duplicate ring-closure edge so it parses cleanly. Preserve "
-        "the intended atom connectivity and all valid fragments; do not redesign the "
-        "molecule.\n"
-        f"Candidate SMILES: `{cand_smi}`\n"
-        f"RDKit validation error: {diagnostic}\n"
-        "Return JSON with `corrections`: one item providing `corrected_smiles`."
+        "Proposed corrected SMILES below were rejected by RDKit. For each label, fix ONLY "
+        "its SMILES syntax, valence, or invalid duplicate ring-closure edge so it parses "
+        "cleanly. Preserve the intended atom connectivity and all valid fragments; do not "
+        "redesign the molecule.\n"
+        + "\n".join(desc_lines)
+        + (
+            "\nReturn JSON with `corrections`: one item per label providing `label` and "
+            "`corrected_smiles`."
+        )
     )
     retry_kwargs = dict(gen_kwargs)
+    retry_kwargs.pop("media_resolution", None)
+    current_tokens = retry_kwargs.get("max_output_tokens")
+    retry_kwargs["max_output_tokens"] = (
+        min(int(current_tokens), 4096) if current_tokens is not None else 4096
+    )
     retry_kwargs["response_schema"] = SmilesCorrectionResponse
     retry_kwargs["stage_name"] = "visual_roundtrip_syntax_repair"
+    if allow_coordination_complexes:
+        retry_kwargs["system_instruction"] = _read_rdkit_coordination_fragment()
+    else:
+        retry_kwargs.pop("system_instruction", None)
     try:
         retry_res: SmilesCorrectionResponse = client.generate_structured(
             [prompt], **retry_kwargs
         )
     except Exception as exc:
         logger.warning(f"Visual round-trip syntax micro-repair failed: {exc}")
-        return None
+        return [None] * len(candidates)
 
+    corrections_by_label: dict[str, deque[SmilesCorrectionItem]] = {}
     for item in getattr(retry_res, "corrections", []) or []:
-        corrected = (getattr(item, "corrected_smiles", None) or "").strip()
-        if corrected:
-            return corrected
-    return None
+        lbl = (getattr(item, "label", None) or "").strip().lower()
+        if lbl:
+            corrections_by_label.setdefault(lbl, deque()).append(item)
+
+    results: list[Optional[str]] = []
+    for prompt_label, fallback_label, _, _ in candidates:
+        exact_key = (prompt_label or "").strip().lower()
+        fallback_key = (fallback_label or "").strip().lower()
+        item: Optional[SmilesCorrectionItem] = None
+        if exact_key in corrections_by_label and corrections_by_label[exact_key]:
+            item = corrections_by_label[exact_key].popleft()
+        elif fallback_key in corrections_by_label and corrections_by_label[fallback_key]:
+            item = corrections_by_label[fallback_key].popleft()
+        corrected = (
+            (getattr(item, "corrected_smiles", None) or "").strip()
+            if item is not None
+            else ""
+        )
+        results.append(corrected or None)
+    return results
 
 
 def _run_visual_roundtrip_repair(
@@ -1006,6 +1043,7 @@ def _run_visual_roundtrip_repair(
         if lbl:
             items_by_label.setdefault(lbl, deque()).append(it)
 
+    invalid_candidates: list[tuple[str, int, ChemicalEntity, str, str, str]] = []
     for prompt_label, idx, ent, disc, _ in repair_candidates:
         exact_key = prompt_label.strip().lower()
         fallback_key = (ent.label or "").strip().lower()
@@ -1033,26 +1071,61 @@ def _run_visual_roundtrip_repair(
             finding=finding,
         )
         if outcome == "invalid" and allow_coordination_complexes:
-            retry_smi = _run_visual_roundtrip_syntax_retry(
-                client,
-                cand_smi,
-                note,
-                gen_kwargs=gen_kwargs,
-            )
-            if retry_smi:
-                outcome, new_can, note = _evaluate_roundtrip_candidate(
-                    ent,
-                    retry_smi,
-                    disc,
-                    enable_chembl=enable_chembl,
-                    chembl_severity_threshold=chembl_severity_threshold,
-                    chembl_exempt_macrocycles=chembl_exempt_macrocycles,
-                    chembl_exempt_carbenes=chembl_exempt_carbenes,
-                    allow_coordination_complexes=allow_coordination_complexes,
-                    finding=finding,
-                )
+            invalid_candidates.append((prompt_label, idx, ent, disc, cand_smi, note))
+            continue
         if outcome != "accepted":
             # Keep the original mismatch diagnosis; repair rejections must not replace it.
+            logger.info(
+                f"Visual round-trip repair for '{ent.label}' rejected ({outcome}): {note}"
+            )
+            continue
+
+        _apply_roundtrip_acceptance(
+            ent,
+            new_can,
+            disc,
+            replacements,
+            idx=idx,
+            findings=findings,
+            note_prefix="visual_roundtrip_repaired",
+            enable_chembl=enable_chembl,
+            chembl_severity_threshold=chembl_severity_threshold,
+            chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+            chembl_exempt_carbenes=chembl_exempt_carbenes,
+            allow_coordination_complexes=allow_coordination_complexes,
+        )
+
+    if not invalid_candidates:
+        return
+
+    retry_results = _run_visual_roundtrip_syntax_retry(
+        client,
+        [
+            (prompt_label, ent.label or "", cand_smi, note)
+            for prompt_label, _idx, ent, _disc, cand_smi, note in invalid_candidates
+        ],
+        gen_kwargs=gen_kwargs,
+        allow_coordination_complexes=allow_coordination_complexes,
+    )
+    for (_prompt_label, idx, ent, disc, _cand_smi, note), retry_smi in zip(
+        invalid_candidates, retry_results, strict=True
+    ):
+        outcome = "invalid"
+        new_can = ""
+        if retry_smi:
+            finding = findings[idx] if findings is not None and idx < len(findings) else None
+            outcome, new_can, note = _evaluate_roundtrip_candidate(
+                ent,
+                retry_smi,
+                disc,
+                enable_chembl=enable_chembl,
+                chembl_severity_threshold=chembl_severity_threshold,
+                chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                chembl_exempt_carbenes=chembl_exempt_carbenes,
+                allow_coordination_complexes=allow_coordination_complexes,
+                finding=finding,
+            )
+        if outcome != "accepted":
             logger.info(
                 f"Visual round-trip repair for '{ent.label}' rejected ({outcome}): {note}"
             )

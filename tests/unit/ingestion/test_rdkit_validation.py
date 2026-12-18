@@ -1328,6 +1328,7 @@ def test_dative_ring_fallback_candidate_is_forced_into_vicor(tmp_path) -> None:
     )
     assert client.generate_structured.call_count == 1
 
+
 def test_dative_ring_fallback_survives_rdkit_correction_and_reverify(
     no_opsin, monkeypatch, tmp_path
 ) -> None:
@@ -1502,3 +1503,103 @@ def test_evaluate_roundtrip_candidate_marks_dative_fallback() -> None:
     assert not rdkit_validation._has_dative_ring_fallback_note(ent_no_coord)
 
 
+def test_visual_roundtrip_syntax_retry_is_single_batched_call() -> None:
+    entities = [
+        ChemicalEntity(label="1", smiles="CCCO", smiles_valid=True),
+        ChemicalEntity(label="2", smiles="CCCN", smiles_valid=True),
+        ChemicalEntity(label="3", smiles="CCCC", smiles_valid=True),
+    ]
+    repair_candidates = [
+        ("1", 0, entities[0], "bad one", None),
+        ("2", 1, entities[1], "bad two", None),
+        ("3", 2, entities[2], "bad three", None),
+    ]
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label=lbl,
+                    matches_drawing=False,
+                    corrected_smiles="C1CC",
+                )
+                for lbl in ("1", "2", "3")
+            ]
+        ),
+        SmilesCorrectionResponse(
+            corrections=[
+                SmilesCorrectionItem(label="3", corrected_smiles="CCC"),
+                SmilesCorrectionItem(label="decoy", corrected_smiles="CCCl"),
+                SmilesCorrectionItem(label="1", corrected_smiles="CCO"),
+                SmilesCorrectionItem(label="2", corrected_smiles="CCN"),
+            ]
+        ),
+    ]
+    replacements: dict[str, str] = {}
+    rdkit_validation._run_visual_roundtrip_repair(
+        repair_candidates,
+        [],
+        client,
+        replacements,
+        gen_kwargs={
+            "response_schema": VisualRoundTripResponse,
+            "stage_name": "visual_roundtrip_check",
+            "media_resolution": "high",
+            "max_output_tokens": 32768,
+            "thinking_level": "medium",
+        },
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+        findings=None,
+    )
+    assert client.generate_structured.call_count == 2
+    retry_call = client.generate_structured.call_args_list[1]
+    assert retry_call.kwargs["stage_name"] == "visual_roundtrip_syntax_repair"
+    assert "media_resolution" not in retry_call.kwargs
+    assert retry_call.kwargs["max_output_tokens"] == 4096
+    system_instruction = retry_call.kwargs["system_instruction"]
+    assert system_instruction == rdkit_validation._read_rdkit_coordination_fragment()
+    assert "central metal atom" in system_instruction
+    assert "dative" in system_instruction
+    retry_prompt = retry_call.args[0][0]
+    for lbl in ("1", "2", "3"):
+        assert f"Label '{lbl}'" in retry_prompt
+    assert [e.smiles for e in entities] == ["CCO", "CCN", "CCC"]
+    assert replacements == {"CCCO": "CCO", "CCCN": "CCN", "CCCC": "CCC"}
+
+
+def test_visual_roundtrip_syntax_retry_disabled_without_coordination() -> None:
+    ent = ChemicalEntity(label="1", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(
+        items=[
+            VisualRoundTripItem(
+                label="1",
+                matches_drawing=False,
+                corrected_smiles="C1CC",
+            )
+        ]
+    )
+    replacements: dict[str, str] = {}
+    rdkit_validation._run_visual_roundtrip_repair(
+        [("1", 0, ent, "bad", None)],
+        [],
+        client,
+        replacements,
+        gen_kwargs={
+            "response_schema": VisualRoundTripResponse,
+            "stage_name": "visual_roundtrip_check",
+        },
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+        findings=None,
+    )
+    assert client.generate_structured.call_count == 1
+    assert replacements == {}
+    assert ent.smiles == "CCCO"
