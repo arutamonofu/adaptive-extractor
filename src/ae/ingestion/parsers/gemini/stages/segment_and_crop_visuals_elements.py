@@ -795,7 +795,12 @@ def select_elements_by_hint(
         if isinstance(stage_prov, str) and stage_prov.strip().lower() not in ("", "gemini")
         else {}
     )
-    temperature = 0.0
+    raw_temp = getattr(stage_cfg, "temperature", None)
+    temperature = (
+        float(raw_temp)
+        if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool)
+        else 1.0
+    )
 
     try:
         res: ElementSelectionResult = client.generate_structured(

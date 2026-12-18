@@ -86,11 +86,11 @@ def _seed_valid_stage34_metas(
 
 
 # ---------------------------------------------------------------------------
-# R2b: Deterministic temperatures in ingestion.yaml & select_elements_by_hint
+# R2b: Gemini temperatures in ingestion.yaml & select_elements_by_hint
 # ---------------------------------------------------------------------------
 
 
-def test_ingestion_yaml_stage03_04_deterministic_temperatures_and_subdir():
+def test_ingestion_yaml_stage03_04_temperatures_and_subdir():
     yaml_path = Path(__file__).resolve().parents[3] / "config" / "ingestion.yaml"
     raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     cfg = IngestionConfig.model_validate(raw["ingestion"])
@@ -99,21 +99,34 @@ def test_ingestion_yaml_stage03_04_deterministic_temperatures_and_subdir():
     assert cfg.stages.parse_text.model.temperature == 1.0
     assert cfg.stages.classify.model.temperature == 1.0
 
-    # Stage 03-04 deterministic (Stage 03 decompose fixed to Gemini temp=1.0 after A/B test)
-    assert cfg.stages.localize.model.temperature == 0.0
+    # All stages running on gemini-3.8-flash use temperature=1.0
+    assert cfg.stages.localize.model.provider == "gemini"
+    assert cfg.stages.localize.model.model == "gemini-3.8-flash"
+    assert cfg.stages.localize.model.temperature == 1.0
     assert cfg.stages.decompose.model.provider == "gemini"
     assert cfg.stages.decompose.model.model == "gemini-3.8-flash"
     assert cfg.stages.decompose.model.temperature == 1.0
     assert cfg.stages.decompose.model.thinking_level == "medium"
-    assert cfg.stages.parse_visuals.table.model.temperature == 0.0
-    assert cfg.stages.parse_visuals.chart.model.temperature == 0.0
-    assert cfg.stages.parse_visuals.molecule.model.temperature == 0.0
+    assert cfg.stages.parse_visuals.table.model.temperature == 1.0
+    assert cfg.stages.parse_visuals.chart.model.temperature == 1.0
+    assert cfg.stages.parse_visuals.molecule.model.temperature == 1.0
+
+    def _iter_model_configs(node: Any):
+        if isinstance(node, dict):
+            if node.get("model") == "gemini-3.8-flash" and "temperature" in node:
+                yield node
+            for value in node.values():
+                yield from _iter_model_configs(value)
+
+    gemini_model_configs = list(_iter_model_configs(raw["ingestion"]))
+    assert gemini_model_configs
+    assert all(model_cfg["temperature"] == 1.0 for model_cfg in gemini_model_configs)
 
     # Isolated Stage 04 cache subdir for n=1
     assert cfg.execution.parse_visuals_subdir == "04_parse_visuals_n1"
 
 
-def test_select_elements_by_hint_enforces_zero_temperature():
+def test_select_elements_by_hint_uses_stage_temperature_and_fallback():
     cfg = IngestionConfig.model_validate(
         {
             "stages": {
@@ -149,7 +162,43 @@ def test_select_elements_by_hint_enforces_zero_temperature():
     )
     assert selected == ["mol_b"]
     _, kwargs = mock_client.generate_structured.call_args
-    assert kwargs["temperature"] == 0.0
+    assert kwargs["temperature"] == 1.0
+
+    # Configured stage temperature is forwarded as-is
+    cfg_custom = IngestionConfig.model_validate(
+        {
+            "stages": {
+                "decompose": {
+                    "model": {
+                        "model": "gemini-3.8-flash",
+                        "temperature": 0.35,
+                    }
+                }
+            }
+        }
+    )
+    mock_client.reset_mock()
+    mock_client.generate_structured.return_value = ElementSelectionResult(
+        selected_element_ids=["mol_b"]
+    )
+    selected = select_elements_by_hint(
+        mock_client, "Scheme_1", elements, "inhibitory activity against MRSA", cfg_custom
+    )
+    assert selected == ["mol_b"]
+    _, kwargs = mock_client.generate_structured.call_args
+    assert kwargs["temperature"] == 0.35
+
+    # Without config, select_elements_by_hint falls back to temperature=1.0
+    mock_client.reset_mock()
+    mock_client.generate_structured.return_value = ElementSelectionResult(
+        selected_element_ids=["mol_b"]
+    )
+    selected = select_elements_by_hint(
+        mock_client, "Scheme_1", elements, "inhibitory activity against MRSA", None
+    )
+    assert selected == ["mol_b"]
+    _, kwargs = mock_client.generate_structured.call_args
+    assert kwargs["temperature"] == 1.0
 
 
 # ---------------------------------------------------------------------------
