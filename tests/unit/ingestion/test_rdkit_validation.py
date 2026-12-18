@@ -1267,6 +1267,209 @@ def test_render_smiles_to_pil_serializes_fitz_svg_access(monkeypatch) -> None:
         img.close()
 
 
+def test_render_smiles_to_pil_locks_rdkit_outside_fitz_and_pil(monkeypatch) -> None:
+    """RDKit render runs under the capture lock; MuPDF and PIL decoding do not."""
+    import pymupdf
+    from PIL import Image as PILImage
+    from rdkit.Chem import Draw, rdCoordGen
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    lock = rdkit_validation._RDKIT_CAPTURE_LOCK
+    fitz_lock = rdkit_validation.FITZ_LOCK
+
+    def _fail_cairo(*args, **kwargs):
+        raise RuntimeError("Cairo disabled for lock-scope test")
+
+    def _fail_mol_to_image(*args, **kwargs):
+        raise RuntimeError("Draw.MolToImage disabled for lock-scope test")
+
+    monkeypatch.setattr(rdMolDraw2D, "MolDraw2DCairo", _fail_cairo)
+    monkeypatch.setattr(Draw, "MolToImage", _fail_mol_to_image)
+
+    add_coords_states: list[bool] = []
+    real_add_coords = rdCoordGen.AddCoords
+
+    def _tracked_add_coords(*args, **kwargs):
+        add_coords_states.append(lock._is_owned())
+        return real_add_coords(*args, **kwargs)
+
+    monkeypatch.setattr(rdCoordGen, "AddCoords", _tracked_add_coords)
+
+    real_open = pymupdf.open
+    fitz_open_states: list[tuple[bool, bool]] = []
+
+    def _tracked_fitz_open(*args, **kwargs):
+        fitz_open_states.append((lock._is_owned(), fitz_lock._is_owned()))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(pymupdf, "open", _tracked_fitz_open)
+
+    real_image_open = PILImage.open
+    image_open_states: list[tuple[bool, bool]] = []
+
+    def _tracked_image_open(*args, **kwargs):
+        image_open_states.append((lock._is_owned(), fitz_lock._is_owned()))
+        return real_image_open(*args, **kwargs)
+
+    monkeypatch.setattr(PILImage, "open", _tracked_image_open)
+
+    img = rdkit_validation._render_smiles_to_pil("CCO", size=(120, 120))
+    assert img is not None
+    assert img.mode == "RGB"
+    img.close()
+
+    assert add_coords_states and all(add_coords_states)
+    assert fitz_open_states == [(False, True)]
+    assert image_open_states
+    assert all(not rdkit_owned and not fitz_owned for rdkit_owned, fitz_owned in image_open_states)
+
+
+def test_smiles_text_has_metal_handles_unknown_element_under_lock(monkeypatch) -> None:
+    from rdkit import Chem
+
+    lock = rdkit_validation._RDKIT_CAPTURE_LOCK
+    real_table = Chem.GetPeriodicTable()
+    lock_states: list[bool] = []
+
+    class _TrackedTable:
+        def GetAtomicNumber(self, symbol: str) -> int:
+            lock_states.append(lock._is_owned())
+            return real_table.GetAtomicNumber(symbol)
+
+    tracked_table = _TrackedTable()
+    monkeypatch.setattr(Chem, "GetPeriodicTable", lambda: tracked_table)
+
+    assert rdkit_validation._smiles_text_has_metal("[Me]") is False
+    assert rdkit_validation._smiles_text_has_metal("[Fe]") is True
+    assert lock_states == [True, True]
+
+
+def test_last_resort_override_calc_formula_uses_rdkit_lock(primed_opsin, monkeypatch) -> None:
+    from rdkit.Chem import rdMolDescriptors
+
+    lock = rdkit_validation._RDKIT_CAPTURE_LOCK
+    lock_states: list[bool] = []
+    real_calc_formula = rdMolDescriptors.CalcMolFormula
+
+    def _tracked_calc_formula(mol, *args, **kwargs):
+        lock_states.append(lock._is_owned())
+        return real_calc_formula(mol, *args, **kwargs)
+
+    monkeypatch.setattr(rdMolDescriptors, "CalcMolFormula", _tracked_calc_formula)
+
+    entities = [ChemicalEntity(label="37", smiles=BAD_37)]
+    updated, _ = validate_and_correct_entities(
+        entities=entities,
+        crop_paths=[],
+        client=None,
+        config=_default_config(),
+        max_attempts=0,
+        context=CTX_37,
+    )
+
+    assert updated[0].smiles == validate_and_canonicalize(SMI_37)[1]
+    assert lock_states and all(lock_states)
+
+
+def test_rdkit_capture_lock_isolates_capture_from_render_and_metal_workers(
+    monkeypatch,
+) -> None:
+    """Concurrent render/metal calls must not leak RDKit logs into another worker's capture."""
+    import time
+
+    from rdkit import Chem
+    from rdkit.Chem import rdCoordGen
+
+    lock = rdkit_validation._RDKIT_CAPTURE_LOCK
+    capture_ready = threading.Event()
+    release_capture = threading.Event()
+    real_mol_from_smiles = Chem.MolFromSmiles
+
+    def _blocking_mol_from_smiles(smiles: str, *args, **kwargs):
+        if smiles == "C1CC" and threading.current_thread().name == "capture-worker":
+            capture_ready.set()
+            assert release_capture.wait(timeout=5), "capture worker was not released"
+        return real_mol_from_smiles(smiles, *args, **kwargs)
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", _blocking_mol_from_smiles)
+
+    render_lock_states: list[bool] = []
+    real_add_coords = rdCoordGen.AddCoords
+
+    def _tracked_add_coords(*args, **kwargs):
+        owned = lock._is_owned()
+        render_lock_states.append(owned)
+        if not owned:
+            # Reproduce a cross-thread RDKit error if rendering bypasses the lock.
+            real_mol_from_smiles("C2CC")
+        return real_add_coords(*args, **kwargs)
+
+    monkeypatch.setattr(rdCoordGen, "AddCoords", _tracked_add_coords)
+
+    capture_result: dict[str, str] = {}
+    failures: list[str] = []
+    started_count = 0
+    started_lock = threading.Lock()
+    all_started = threading.Event()
+    worker_count = 8
+
+    def _mark_started() -> None:
+        nonlocal started_count
+        with started_lock:
+            started_count += 1
+            if started_count == worker_count:
+                all_started.set()
+
+    def _capture_worker() -> None:
+        try:
+            capture_result["diagnostic"] = rdkit_validation._diagnose_rdkit_parse_failure(
+                "C1CC"
+            )
+        except Exception as exc:
+            failures.append(f"capture: {exc!r}")
+
+    def _other_worker(index: int):
+        _mark_started()
+        if index % 2 == 0:
+            return "metal", rdkit_validation._smiles_text_has_metal("[Me]")
+        return "render", rdkit_validation._render_smiles_to_pil("CCO", size=(64, 64))
+
+    capture_thread = threading.Thread(target=_capture_worker, name="capture-worker")
+    capture_thread.start()
+    assert capture_ready.wait(timeout=5), "capture worker did not reach the capture"
+
+    results = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(_other_worker, i) for i in range(worker_count)]
+            assert all_started.wait(timeout=5), "worker tasks did not start"
+            # Give pre-fix workers time to run inside the active capture window.
+            time.sleep(0.08)
+            release_capture.set()
+            for future in futures:
+                results.append(future.result(timeout=10))
+    finally:
+        release_capture.set()
+        capture_thread.join(timeout=5)
+
+    assert not capture_thread.is_alive()
+    assert failures == []
+    assert render_lock_states and all(render_lock_states)
+    diagnostic = capture_result.get("diagnostic", "")
+    assert "unclosed ring for input: 'C1CC'" in diagnostic
+    assert "Element 'Me' not found" not in diagnostic
+    assert "C2CC" not in diagnostic
+    assert "Post-condition Violation" not in diagnostic
+
+    for kind, value in results:
+        if kind == "metal":
+            assert value is False
+        else:
+            assert value is not None
+            assert value.mode == "RGB"
+            value.close()
+
+
 def test_coordination_validation_returns_specific_peripheral_nonmetal_error() -> None:
     smiles = "[Tc](=O)(Cl)(Cl)(Cl)(Cl)(Cl)CN(C)(C)(C)C"
     mol, parse_error = ocsr_oracle._parse_oracle_mol_with_error(

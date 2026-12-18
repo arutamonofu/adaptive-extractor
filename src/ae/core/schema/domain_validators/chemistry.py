@@ -233,21 +233,22 @@ def _find_unallowed_coordination_valence_error(Chem: Any, mol: Any) -> Optional[
 
 def _normalize_dative_to_single(mol: Any) -> Any:
     """Return a copy of ``mol`` with dative coordination bonds converted to single bonds."""
-    Chem, _ = _import_rdkit()
-    dative_types = _dative_bond_types(Chem)
-    rw = Chem.RWMol(mol)
-    changed = False
-    for bond in rw.GetBonds():
-        if bond.GetBondType() in dative_types:
-            bond.SetBondType(Chem.BondType.SINGLE)
-            changed = True
-    out = rw.GetMol()
-    if changed:
-        try:
-            out.UpdatePropertyCache(strict=False)
-        except Exception:
-            pass
-    return out
+    with RDKIT_CAPTURE_LOCK:
+        Chem, _ = _import_rdkit()
+        dative_types = _dative_bond_types(Chem)
+        rw = Chem.RWMol(mol)
+        changed = False
+        for bond in rw.GetBonds():
+            if bond.GetBondType() in dative_types:
+                bond.SetBondType(Chem.BondType.SINGLE)
+                changed = True
+        out = rw.GetMol()
+        if changed:
+            try:
+                out.UpdatePropertyCache(strict=False)
+            except Exception:
+                pass
+        return out
 
 
 def _bond_stereo_compatible(
@@ -282,49 +283,50 @@ def _bond_stereo_compatible(
 
 def _stereo_compatible_without_conflict(mol_a: Any, mol_b: Any) -> bool:
     """Return True if there is a graph isomorphism with zero conflicting chiral/bond stereo."""
-    Chem, _ = _import_rdkit()
-    chiral_a = dict(
-        Chem.FindMolChiralCenters(mol_a, includeUnassigned=True, useLegacyImplementation=False)
-    )
-    chiral_b = dict(
-        Chem.FindMolChiralCenters(mol_b, includeUnassigned=True, useLegacyImplementation=False)
-    )
-    matches = mol_a.GetSubstructMatches(
-        mol_b, useChirality=False, uniquify=False, maxMatches=1000
-    )
-    num_atoms = mol_b.GetNumAtoms()
-    for match in matches:
-        if any(
-            mol_a.GetAtomWithIdx(match[i]).GetAtomicNum()
-            != mol_b.GetAtomWithIdx(i).GetAtomicNum()
-            for i in range(num_atoms)
-        ):
-            continue
-        chiral_ok = True
-        for b_idx, lbl_b in chiral_b.items():
-            if lbl_b in ("?", ""):
+    with RDKIT_CAPTURE_LOCK:
+        Chem, _ = _import_rdkit()
+        chiral_a = dict(
+            Chem.FindMolChiralCenters(mol_a, includeUnassigned=True, useLegacyImplementation=False)
+        )
+        chiral_b = dict(
+            Chem.FindMolChiralCenters(mol_b, includeUnassigned=True, useLegacyImplementation=False)
+        )
+        matches = mol_a.GetSubstructMatches(
+            mol_b, useChirality=False, uniquify=False, maxMatches=1000
+        )
+        num_atoms = mol_b.GetNumAtoms()
+        for match in matches:
+            if any(
+                mol_a.GetAtomWithIdx(match[i]).GetAtomicNum()
+                != mol_b.GetAtomWithIdx(i).GetAtomicNum()
+                for i in range(num_atoms)
+            ):
                 continue
-            lbl_a = chiral_a.get(match[b_idx], "?")
-            if lbl_a not in ("?", "") and lbl_a != lbl_b:
-                chiral_ok = False
-                break
-        if not chiral_ok:
-            continue
+            chiral_ok = True
+            for b_idx, lbl_b in chiral_b.items():
+                if lbl_b in ("?", ""):
+                    continue
+                lbl_a = chiral_a.get(match[b_idx], "?")
+                if lbl_a not in ("?", "") and lbl_a != lbl_b:
+                    chiral_ok = False
+                    break
+            if not chiral_ok:
+                continue
 
-        bond_ok = True
-        for bond_b in mol_b.GetBonds():
-            if bond_b.GetBondType() != Chem.BondType.DOUBLE:
-                continue
-            bond_a = mol_a.GetBondBetweenAtoms(
-                match[bond_b.GetBeginAtomIdx()],
-                match[bond_b.GetEndAtomIdx()],
-            )
-            if bond_a is None or not _bond_stereo_compatible(Chem, bond_a, bond_b, match):
-                bond_ok = False
-                break
-        if bond_ok:
-            return True
-    return False
+            bond_ok = True
+            for bond_b in mol_b.GetBonds():
+                if bond_b.GetBondType() != Chem.BondType.DOUBLE:
+                    continue
+                bond_a = mol_a.GetBondBetweenAtoms(
+                    match[bond_b.GetBeginAtomIdx()],
+                    match[bond_b.GetEndAtomIdx()],
+                )
+                if bond_a is None or not _bond_stereo_compatible(Chem, bond_a, bond_b, match):
+                    bond_ok = False
+                    break
+            if bond_ok:
+                return True
+        return False
 
 
 def _is_coordination_mol(mol: Any) -> bool:
@@ -682,49 +684,50 @@ def _compare_dative_normalized(
     allow_fragments: bool,
 ) -> Tuple[Optional[bool], Optional[str]]:
     """Compare coordination complexes after normalizing dative bonds to single bonds."""
-    mol_a, _ = _parse_smiles_mol(
-        clean_a,
-        allow_dummy_atoms=allow_dummy_atoms,
-        allow_fragments=allow_fragments,
-        allow_coordination_complexes=True,
-    )
-    mol_b, _ = _parse_smiles_mol(
-        clean_b,
-        allow_dummy_atoms=allow_dummy_atoms,
-        allow_fragments=allow_fragments,
-        allow_coordination_complexes=True,
-    )
-    if mol_a is None or mol_b is None or not (
-        _is_coordination_mol(mol_a) or _is_coordination_mol(mol_b)
-    ):
-        return False, "topology_mismatch"
-    norm_a = _normalize_dative_to_single(mol_a)
-    norm_b = _normalize_dative_to_single(mol_b)
-    norm_flat_a = _canonicalize_mol_to_smiles(
-        norm_a, canonicalize_tautomers=False, isomeric=False
-    )
-    norm_flat_b = _canonicalize_mol_to_smiles(
-        norm_b, canonicalize_tautomers=False, isomeric=False
-    )
-    same_graph = norm_flat_a == norm_flat_b or (
-        norm_a.HasSubstructMatch(norm_b, useChirality=False)
-        and norm_b.HasSubstructMatch(norm_a, useChirality=False)
-    )
-    if not same_graph:
-        return False, "topology_mismatch"
-    if not isomeric:
-        return True, None
-    norm_iso_a = _canonicalize_mol_to_smiles(
-        norm_a, canonicalize_tautomers=False, isomeric=True
-    )
-    norm_iso_b = _canonicalize_mol_to_smiles(
-        norm_b, canonicalize_tautomers=False, isomeric=True
-    )
-    if norm_iso_a == norm_iso_b:
-        return True, None
-    if ignore_unassigned_stereo and _stereo_compatible_without_conflict(norm_a, norm_b):
-        return True, None
-    return False, "stereo_diff"
+    with RDKIT_CAPTURE_LOCK:
+        mol_a, _ = _parse_smiles_mol(
+            clean_a,
+            allow_dummy_atoms=allow_dummy_atoms,
+            allow_fragments=allow_fragments,
+            allow_coordination_complexes=True,
+        )
+        mol_b, _ = _parse_smiles_mol(
+            clean_b,
+            allow_dummy_atoms=allow_dummy_atoms,
+            allow_fragments=allow_fragments,
+            allow_coordination_complexes=True,
+        )
+        if mol_a is None or mol_b is None or not (
+            _is_coordination_mol(mol_a) or _is_coordination_mol(mol_b)
+        ):
+            return False, "topology_mismatch"
+        norm_a = _normalize_dative_to_single(mol_a)
+        norm_b = _normalize_dative_to_single(mol_b)
+        norm_flat_a = _canonicalize_mol_to_smiles(
+            norm_a, canonicalize_tautomers=False, isomeric=False
+        )
+        norm_flat_b = _canonicalize_mol_to_smiles(
+            norm_b, canonicalize_tautomers=False, isomeric=False
+        )
+        same_graph = norm_flat_a == norm_flat_b or (
+            norm_a.HasSubstructMatch(norm_b, useChirality=False)
+            and norm_b.HasSubstructMatch(norm_a, useChirality=False)
+        )
+        if not same_graph:
+            return False, "topology_mismatch"
+        if not isomeric:
+            return True, None
+        norm_iso_a = _canonicalize_mol_to_smiles(
+            norm_a, canonicalize_tautomers=False, isomeric=True
+        )
+        norm_iso_b = _canonicalize_mol_to_smiles(
+            norm_b, canonicalize_tautomers=False, isomeric=True
+        )
+        if norm_iso_a == norm_iso_b:
+            return True, None
+        if ignore_unassigned_stereo and _stereo_compatible_without_conflict(norm_a, norm_b):
+            return True, None
+        return False, "stereo_diff"
 
 
 def compare_smiles_values(

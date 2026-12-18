@@ -12,8 +12,8 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from ae.core.schema.domain_validators.chemistry import (
-    RDKIT_CAPTURE_LOCK,
     _NON_METAL_ATOMIC_NUMS,
+    RDKIT_CAPTURE_LOCK,
     _has_coordination_metal_atom,
     _has_metal_atom,
     ensure_rdkit_logs_disabled,
@@ -661,106 +661,121 @@ def _render_smiles_to_pil(
     height = max(height, 1)
 
     try:
-        from rdkit import Chem
+        from io import BytesIO
 
-        render_mol = Chem.Mol(mol)
-        # Explicitly draw hydrogens on donor heteroatoms (N, O, P, S, Se) so NH/OH/SH
-        # donors are visible in the comparison render; carbon hydrogens stay implicit.
-        try:
-            donor_idxs = [
-                atom.GetIdx()
-                for atom in render_mol.GetAtoms()
-                if atom.GetAtomicNum() in (7, 8, 15, 16, 34)
-                and atom.GetTotalNumHs() > 0
-            ]
-            if donor_idxs:
-                render_mol = Chem.AddHs(render_mol, onlyOnAtoms=donor_idxs, addCoords=False)
-        except Exception:
-            pass
+        from PIL import Image
 
-        try:
-            from rdkit.Chem import rdCoordGen
+        png_bytes: Optional[bytes] = None
+        legacy_image: Optional[Any] = None
+        svg_bytes: Optional[bytes] = None
 
-            rdCoordGen.AddCoords(render_mol)
-        except Exception:
+        with _RDKIT_CAPTURE_LOCK:
+            from rdkit import Chem
+
+            render_mol = Chem.Mol(mol)
+            # Explicitly draw hydrogens on donor heteroatoms (N, O, P, S, Se) so NH/OH/SH
+            # donors are visible in the comparison render; carbon hydrogens stay implicit.
             try:
-                from rdkit.Chem import rdDepictor
-
-                rdDepictor.Compute2DCoords(render_mol)
+                donor_idxs = [
+                    atom.GetIdx()
+                    for atom in render_mol.GetAtoms()
+                    if atom.GetAtomicNum() in (7, 8, 15, 16, 34)
+                    and atom.GetTotalNumHs() > 0
+                ]
+                if donor_idxs:
+                    render_mol = Chem.AddHs(render_mol, onlyOnAtoms=donor_idxs, addCoords=False)
             except Exception:
                 pass
 
-        try:
-            from io import BytesIO
-
-            from PIL import Image
-            from rdkit.Chem.Draw import rdMolDraw2D
-
-            drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
-            opts = drawer.drawOptions()
             try:
-                opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
-                opts.clearBackground = True
+                from rdkit.Chem import rdCoordGen
+
+                rdCoordGen.AddCoords(render_mol)
             except Exception:
-                pass
-            opts.includeRadicals = True
-            try:
-                opts.useDefaultAtomPalette()
-            except Exception:
-                pass
-            try:
-                opts.minFontSize = max(int(getattr(opts, "minFontSize", 6)), 12)
-                opts.maxFontSize = max(int(getattr(opts, "maxFontSize", 40)), 48)
-            except Exception:
-                pass
-
-            drawer.DrawMolecule(render_mol)
-            drawer.FinishDrawing()
-            png_bytes = drawer.GetDrawingText()
-            img = Image.open(BytesIO(png_bytes))
-            img.load()
-            return img.convert("RGB")
-        except Exception as cairo_exc:
-            logger.debug(
-                f"Cairo render failed for SMILES '{smiles}' ({cairo_exc}); falling back to "
-                "Draw.MolToImage/SVG rasterization."
-            )
-            try:
-                from rdkit.Chem import Draw
-
-                return Draw.MolToImage(render_mol, size=(width, height))
-            except Exception as legacy_exc:
-                logger.debug(f"Draw.MolToImage fallback failed for '{smiles}': {legacy_exc}")
-            try:
-                from io import BytesIO
-
-                import pymupdf as fitz
-                from PIL import Image
-                from rdkit.Chem.Draw import rdMolDraw2D
-
-                svg_drawer = rdMolDraw2D.MolDraw2DSVG(width, height)
-                svg_opts = svg_drawer.drawOptions()
                 try:
-                    svg_opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
-                    svg_opts.clearBackground = True
+                    from rdkit.Chem import rdDepictor
+
+                    rdDepictor.Compute2DCoords(render_mol)
                 except Exception:
                     pass
-                svg_drawer.DrawMolecule(render_mol)
-                svg_drawer.FinishDrawing()
-                svg_bytes = svg_drawer.GetDrawingText().encode("utf-8")
-                with _FITZ_SVG_LOCK:
+
+            try:
+                from rdkit.Chem.Draw import rdMolDraw2D
+
+                drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
+                opts = drawer.drawOptions()
+                try:
+                    opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
+                    opts.clearBackground = True
+                except Exception:
+                    pass
+                opts.includeRadicals = True
+                try:
+                    opts.useDefaultAtomPalette()
+                except Exception:
+                    pass
+                try:
+                    opts.minFontSize = max(int(getattr(opts, "minFontSize", 6)), 12)
+                    opts.maxFontSize = max(int(getattr(opts, "maxFontSize", 40)), 48)
+                except Exception:
+                    pass
+
+                drawer.DrawMolecule(render_mol)
+                drawer.FinishDrawing()
+                png_bytes = drawer.GetDrawingText()
+            except Exception as cairo_exc:
+                logger.debug(
+                    f"Cairo render failed for SMILES '{smiles}' ({cairo_exc}); falling back to "
+                    "Draw.MolToImage/SVG rasterization."
+                )
+                try:
+                    from rdkit.Chem import Draw
+
+                    legacy_image = Draw.MolToImage(render_mol, size=(width, height))
+                except Exception as legacy_exc:
+                    logger.debug(
+                        f"Draw.MolToImage fallback failed for '{smiles}': {legacy_exc}"
+                    )
+                    try:
+                        from rdkit.Chem.Draw import rdMolDraw2D
+
+                        svg_drawer = rdMolDraw2D.MolDraw2DSVG(width, height)
+                        svg_opts = svg_drawer.drawOptions()
+                        try:
+                            svg_opts.backgroundColour = (1.0, 1.0, 1.0, 1.0)
+                            svg_opts.clearBackground = True
+                        except Exception:
+                            pass
+                        svg_drawer.DrawMolecule(render_mol)
+                        svg_drawer.FinishDrawing()
+                        svg_bytes = svg_drawer.GetDrawingText().encode("utf-8")
+                    except Exception as svg_exc:
+                        logger.debug(
+                            f"SVG fallback failed for SMILES '{smiles}': {svg_exc}"
+                        )
+                        return None
+
+        if legacy_image is not None:
+            return legacy_image
+        if png_bytes is None:
+            if svg_bytes is None:
+                return None
+            try:
+                import pymupdf as fitz
+
+                with FITZ_LOCK:
                     svg_doc = fitz.open(stream=svg_bytes, filetype="svg")
                     try:
                         pix = svg_doc[0].get_pixmap(alpha=False)
                         png_bytes = pix.tobytes("png")
                     finally:
                         svg_doc.close()
-                img = Image.open(BytesIO(png_bytes))
-                img.load()
-                return img.convert("RGB")
             except Exception as svg_exc:
                 logger.debug(f"SVG fallback failed for SMILES '{smiles}': {svg_exc}")
                 return None
+        img = Image.open(BytesIO(png_bytes))
+        img.load()
+        return img.convert("RGB")
     except Exception as exc:
         logger.debug(f"Could not render SMILES '{smiles}' to PIL image: {exc}")
         return None
@@ -772,17 +787,19 @@ def _append_oracle_note(ent: Any, note: str) -> None:
 
 def _smiles_text_has_metal(smiles: str) -> bool:
     """Fallback metal detection for syntactically unparseable SMILES text."""
-    from rdkit import Chem
+    from rdkit import Chem, rdBase
 
-    table = Chem.GetPeriodicTable()
-    for symbol in re.findall(r"\[(?:\d*)([A-Z][a-z]?)", smiles):
-        try:
-            atomic_num = table.GetAtomicNumber(symbol)
-        except Exception:
-            continue
-        if atomic_num > 0 and atomic_num not in _NON_METAL_ATOMIC_NUMS:
-            return True
-    return False
+    _ensure_rdkit_logs_disabled(rdBase)
+    with _RDKIT_CAPTURE_LOCK:
+        table = Chem.GetPeriodicTable()
+        for symbol in re.findall(r"\[(?:\d*)([A-Z][a-z]?)", smiles):
+            try:
+                atomic_num = table.GetAtomicNumber(symbol)
+            except Exception:
+                continue
+            if atomic_num > 0 and atomic_num not in _NON_METAL_ATOMIC_NUMS:
+                return True
+        return False
 
 
 def _drops_metal_center(
@@ -1982,7 +1999,8 @@ def validate_and_correct_entities(
                 continue
             candidate_formulas = _finding_expected_formulas(f)
             if candidate_formulas:
-                can_formula = rdMolDescriptors.CalcMolFormula(can_mol)
+                with _RDKIT_CAPTURE_LOCK:
+                    can_formula = rdMolDescriptors.CalcMolFormula(can_mol)
                 if not any(
                     formulas_compatible(can_formula, exp_f, context=f.expected_adduct_context)
                     for exp_f in candidate_formulas

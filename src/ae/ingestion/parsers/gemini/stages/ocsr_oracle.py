@@ -664,10 +664,11 @@ def same_connectivity(mol_a: Any, mol_b: Any) -> bool:
             except Exception:
                 pass
 
-        pat_a, pat_b = _radical_pattern(mol_a), _radical_pattern(mol_b)
-        if pat_a is None or pat_b is None:
-            return False
-        return bool(mol_a.HasSubstructMatch(pat_b) and mol_b.HasSubstructMatch(pat_a))
+        with RDKIT_CAPTURE_LOCK:
+            pat_a, pat_b = _radical_pattern(mol_a), _radical_pattern(mol_b)
+            if pat_a is None or pat_b is None:
+                return False
+            return bool(mol_a.HasSubstructMatch(pat_b) and mol_b.HasSubstructMatch(pat_a))
 
 
 def _finding_expected_formulas(finding: OracleFinding) -> list[str]:
@@ -890,7 +891,8 @@ def _markush_core_violations(
     if not valid_members:
         return []
 
-    matched = sum(1 for m_mol in valid_members if m_mol.HasSubstructMatch(core_mol))
+    with RDKIT_CAPTURE_LOCK:
+        matched = sum(1 for m_mol in valid_members if m_mol.HasSubstructMatch(core_mol))
     if matched == 0 or (len(valid_members) >= 3 and matched * 2 < len(valid_members)):
         example_name = (
             finding.expected_member_iupac[0]
