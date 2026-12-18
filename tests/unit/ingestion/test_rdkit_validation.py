@@ -2322,6 +2322,46 @@ def test_drops_metal_center_inactive_without_coordination_flag() -> None:
     ) is False
 
 
+@pytest.mark.parametrize(
+    ("old_smiles", "new_can"),
+    [
+        ("[99mTc](=O)(S)S", "CC(=O)S"),
+        ("[188Re]Cl", "CCl"),
+        ("[195mPtCl4]", "CCCC"),
+    ],
+)
+def test_drops_metal_center_detects_metastable_isotope_metal(
+    old_smiles: str,
+    new_can: str,
+) -> None:
+    assert rdkit_validation._drops_metal_center(
+        old_smiles,
+        new_can,
+        allow_coordination_complexes=True,
+    ) is True
+
+
+def test_drops_metal_center_ignores_nonmetal_fragments() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[NH4+].[CH3-]",
+        "CN",
+        allow_coordination_complexes=True,
+    ) is False
+
+
+@pytest.mark.parametrize("smiles", ["[*:1]", "[13C]"])
+def test_smiles_text_has_metal_ignores_nonmetal_bracket_tokens(smiles: str) -> None:
+    assert rdkit_validation._smiles_text_has_metal(smiles) is False
+
+
+def test_drops_metal_center_ignores_isotope_dummy_atom_candidate() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[99mTc](=O)S",
+        "[1*]S",
+        allow_coordination_complexes=True,
+    ) is False
+
+
 def test_visual_roundtrip_empty_label_matches_check(tmp_path) -> None:
     from PIL import Image
 

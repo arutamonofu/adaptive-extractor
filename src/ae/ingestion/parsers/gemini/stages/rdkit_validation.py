@@ -792,7 +792,7 @@ def _smiles_text_has_metal(smiles: str) -> bool:
     _ensure_rdkit_logs_disabled(rdBase)
     with _RDKIT_CAPTURE_LOCK:
         table = Chem.GetPeriodicTable()
-        for symbol in re.findall(r"\[(?:\d*)([A-Z][a-z]?)", smiles):
+        for symbol in re.findall(r"\[(?:\d+m?)?([A-Z][a-z]?)", smiles):
             try:
                 atomic_num = table.GetAtomicNumber(symbol)
             except Exception:
@@ -832,7 +832,7 @@ def _drops_metal_center(
         new_mol is not None
         and old_has_metal
         and not _has_metal_atom(new_mol)
-        and "[*" not in new_can
+        and not any(atom.GetAtomicNum() == 0 for atom in new_mol.GetAtoms())
     )
 
 
