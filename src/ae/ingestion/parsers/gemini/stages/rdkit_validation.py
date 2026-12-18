@@ -197,8 +197,32 @@ def _mark_dative_ring_fallback(ent: Any) -> None:
     )
 
 
+def _clear_dative_ring_fallback(ent: Any) -> None:
+    """Remove the dative ring-syntax fallback marker while preserving other notes."""
+    notes = getattr(ent, "oracle_notes", None)
+    if not notes:
+        return
+    parts = [part.strip() for part in str(notes).split("; ") if part.strip()]
+    remaining = [part for part in parts if part != _DATIVE_RING_FALLBACK_NOTE]
+    ent.oracle_notes = "; ".join(remaining) if remaining else None
+
+
 def _has_dative_ring_fallback_note(ent: Any) -> bool:
     return _DATIVE_RING_FALLBACK_NOTE in (getattr(ent, "oracle_notes", None) or "")
+
+
+def _sync_dative_ring_fallback_state(
+    ent: Any,
+    indices: set[int],
+    idx: int,
+    used_dative_fallback: bool,
+) -> None:
+    if used_dative_fallback:
+        indices.add(idx)
+        _mark_dative_ring_fallback(ent)
+    else:
+        indices.discard(idx)
+        _clear_dative_ring_fallback(ent)
 
 
 def _restore_dative_ring_fallback_marks(
@@ -779,26 +803,27 @@ def _evaluate_roundtrip_candidate(
     chembl_exempt_carbenes: bool,
     allow_coordination_complexes: bool,
     finding: Optional[OracleFinding],
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, bool]:
     """Apply the shared ViCoR acceptance gates to a candidate SMILES.
 
-    Returns ``(outcome, canonical_or_candidate, note)`` where ``outcome`` is one of
-    ``accepted``, ``invalid``, ``noop``, ``metal_loss``, ``chembl`` or ``prose``.
+    Returns ``(outcome, canonical_or_candidate, note, used_dative_fallback)`` where
+    ``outcome`` is one of ``accepted``, ``invalid``, ``noop``, ``metal_loss``,
+    ``chembl`` or ``prose``. Does not mutate the entity; callers apply the fallback
+    marker only when the candidate is accepted.
     """
     valid, new_can, validation_err, used_dative_fallback = _validate_and_canonicalize_impl(
         cand_smi, allow_coordination_complexes=allow_coordination_complexes
     )
-    if used_dative_fallback:
-        _mark_dative_ring_fallback(ent)
     if not valid or _is_markush_smiles(new_can):
         detail = validation_err or "invalid SMILES"
         return (
             "invalid",
             cand_smi,
             f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc}); RDKit: {detail}",
+            used_dative_fallback,
         )
     if new_can == ent.smiles:
-        return "noop", new_can, f"visual_roundtrip_mismatch: {disc}"
+        return "noop", new_can, f"visual_roundtrip_mismatch: {disc}", used_dative_fallback
 
     if _drops_metal_center(
         ent.smiles,
@@ -811,6 +836,7 @@ def _evaluate_roundtrip_candidate(
             "metal_loss",
             new_can,
             f"visual_roundtrip_rejected_metal_loss: {new_can}",
+            used_dative_fallback,
         )
 
     if enable_chembl:
@@ -842,6 +868,7 @@ def _evaluate_roundtrip_candidate(
                     "chembl",
                     new_can,
                     f"visual_roundtrip_rejected_chembl: {new_can}",
+                    used_dative_fallback,
                 )
 
     if finding is not None:
@@ -856,9 +883,10 @@ def _evaluate_roundtrip_candidate(
                 "prose",
                 new_can,
                 f"visual_roundtrip_rejected_prose: {new_can} ({'; '.join(violations)})",
+                used_dative_fallback,
             )
 
-    return "accepted", new_can, ""
+    return "accepted", new_can, "", used_dative_fallback
 
 
 def _apply_roundtrip_acceptance(
@@ -875,10 +903,10 @@ def _apply_roundtrip_acceptance(
     chembl_exempt_macrocycles: bool,
     chembl_exempt_carbenes: bool,
     allow_coordination_complexes: bool,
+    used_dative_fallback: bool = False,
 ) -> None:
     """Commit an accepted ViCoR candidate, keeping oracle findings in sync."""
     old_smiles = ent.smiles
-    had_dative_note = _has_dative_ring_fallback_note(ent)
     replacements[old_smiles] = new_can
     ent.smiles = new_can
     ent.smiles_valid = True
@@ -895,8 +923,10 @@ def _apply_roundtrip_acceptance(
             chembl_exempt_carbenes=chembl_exempt_carbenes,
             allow_coordination_complexes=allow_coordination_complexes,
         )
-    if had_dative_note:
+    if used_dative_fallback:
         _mark_dative_ring_fallback(ent)
+    else:
+        _clear_dative_ring_fallback(ent)
     _append_oracle_note(ent, f"{note_prefix} ({disc})")
 
 
@@ -1050,7 +1080,7 @@ def _run_visual_roundtrip_repair(
             continue
 
         finding = findings[idx] if findings is not None and idx < len(findings) else None
-        outcome, new_can, note = _evaluate_roundtrip_candidate(
+        outcome, new_can, note, used_dative_fallback = _evaluate_roundtrip_candidate(
             ent,
             cand_smi,
             disc,
@@ -1084,6 +1114,7 @@ def _run_visual_roundtrip_repair(
             chembl_exempt_macrocycles=chembl_exempt_macrocycles,
             chembl_exempt_carbenes=chembl_exempt_carbenes,
             allow_coordination_complexes=allow_coordination_complexes,
+            used_dative_fallback=used_dative_fallback,
         )
 
     if not invalid_candidates:
@@ -1103,9 +1134,10 @@ def _run_visual_roundtrip_repair(
     ):
         outcome = "invalid"
         new_can = ""
+        used_dative_fallback = False
         if retry_smi:
             finding = findings[idx] if findings is not None and idx < len(findings) else None
-            outcome, new_can, note = _evaluate_roundtrip_candidate(
+            outcome, new_can, note, used_dative_fallback = _evaluate_roundtrip_candidate(
                 ent,
                 retry_smi,
                 disc,
@@ -1135,6 +1167,7 @@ def _run_visual_roundtrip_repair(
             chembl_exempt_macrocycles=chembl_exempt_macrocycles,
             chembl_exempt_carbenes=chembl_exempt_carbenes,
             allow_coordination_complexes=allow_coordination_complexes,
+            used_dative_fallback=used_dative_fallback,
         )
 
 
@@ -1271,7 +1304,7 @@ def _run_visual_roundtrip_check(
             continue
 
         finding = findings[idx] if findings is not None and idx < len(findings) else None
-        outcome, new_can, note = _evaluate_roundtrip_candidate(
+        outcome, new_can, note, used_dative_fallback = _evaluate_roundtrip_candidate(
             ent,
             cand_smi,
             disc,
@@ -1296,6 +1329,7 @@ def _run_visual_roundtrip_check(
                 chembl_exempt_macrocycles=chembl_exempt_macrocycles,
                 chembl_exempt_carbenes=chembl_exempt_carbenes,
                 allow_coordination_complexes=allow_coordination_complexes,
+                used_dative_fallback=used_dative_fallback,
             )
             continue
 
@@ -1459,9 +1493,9 @@ def validate_and_correct_entities(
             ent.smiles = can
             ent.smiles_valid = True
             ent.rdkit_error = None
-            if used_dative_fallback:
-                dative_fallback_indices.add(idx)
-                _mark_dative_ring_fallback(ent)
+            _sync_dative_ring_fallback_state(
+                ent, dative_fallback_indices, idx, used_dative_fallback
+            )
             if orig != can:
                 replacements[orig] = can
         else:
@@ -1606,9 +1640,6 @@ def validate_and_correct_entities(
                         corrected_smiles,
                         allow_coordination_complexes=allow_coordination_complexes,
                     )
-                    if used_dative_fallback:
-                        dative_fallback_indices.add(idx)
-                        _mark_dative_ring_fallback(ent)
                     if not valid:
                         if ent.smiles_valid:
                             rejection_notes.setdefault(idx, []).append(
@@ -1739,6 +1770,9 @@ def validate_and_correct_entities(
                             ent.smiles_valid = True
                             ent.rdkit_error = None
                             ent.provenance_status = "mismatch_flagged"
+                            _sync_dative_ring_fallback_state(
+                                ent, dative_fallback_indices, idx, used_dative_fallback
+                            )
                             if corr_item.attachment_points is not None:
                                 ent.attachment_points = list(corr_item.attachment_points)
                             if _is_markush_smiles(old_smiles) and not _is_markush_smiles(can):
@@ -1780,6 +1814,9 @@ def validate_and_correct_entities(
                     ent.smiles = can
                     ent.smiles_valid = True
                     ent.rdkit_error = None
+                    _sync_dative_ring_fallback_state(
+                        ent, dative_fallback_indices, idx, used_dative_fallback
+                    )
                     if corr_item.attachment_points is not None:
                         ent.attachment_points = list(corr_item.attachment_points)
                     if _is_markush_smiles(old_smiles) and not _is_markush_smiles(can):
@@ -1870,7 +1907,7 @@ def validate_and_correct_entities(
                     else "deterministic override skipped (VLM trusted drawing)"
                 ]
                 continue
-            ok, can, _ = validate_and_canonicalize(
+            ok, can, _err, used_dative_fallback = _validate_and_canonicalize_impl(
                 f.expected_smiles,
                 allow_coordination_complexes=allow_coordination_complexes,
             )
@@ -1917,6 +1954,9 @@ def validate_and_correct_entities(
             ent.smiles = can
             ent.smiles_valid = True
             ent.rdkit_error = None
+            _sync_dative_ring_fallback_state(
+                ent, dative_fallback_indices, idx, used_dative_fallback
+            )
             override_notes[idx] = ["overridden from prose IUPAC heading (stereo may be lost)"]
         if override_notes:
             for idx in sorted(override_notes):
