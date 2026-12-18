@@ -263,6 +263,82 @@ def test_expand_clip_rect_micro_step_is_axis_specific() -> None:
     assert zero_x_statuses["right"] == "blocked_by_sibling"
 
 
+@pytest.mark.parametrize(
+    ("side", "sibling", "attr", "expected"),
+    [
+        ("left", fitz.Rect(80, 150, 89.5, 160), "x0", 90.5),
+        ("right", fitz.Rect(210.5, 150, 220, 160), "x1", 209.5),
+        ("top", fitz.Rect(150, 80, 160, 89.5), "y0", 90.5),
+        ("bottom", fitz.Rect(150, 210.5, 160, 220), "y1", 209.5),
+    ],
+)
+def test_expand_clip_rect_respects_safety_gap_for_all_sides(
+    side: str, sibling: fitz.Rect, attr: str, expected: float
+) -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    clip = fitz.Rect(100, 100, 200, 200)
+    touches = {name: name == side for name in ("left", "right", "top", "bottom")}
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [sibling],
+        touches,
+        expand_x=10.0,
+        expand_y=10.0,
+    )
+
+    assert statuses[side] in ("expanded_capped_by_sibling", "blocked_by_sibling")
+    assert getattr(expanded, attr) == pytest.approx(expected)
+    if side == "left":
+        assert expanded.x0 - sibling.x1 == pytest.approx(1.0)
+    elif side == "right":
+        assert sibling.x0 - expanded.x1 == pytest.approx(1.0)
+    elif side == "top":
+        assert expanded.y0 - sibling.y1 == pytest.approx(1.0)
+    else:
+        assert sibling.y0 - expanded.y1 == pytest.approx(1.0)
+    assert not expanded.is_empty
+    assert expanded.width >= 1.0
+    assert expanded.height >= 1.0
+    assert expanded.x0 < expanded.x1
+    assert expanded.y0 < expanded.y1
+
+
+@pytest.mark.parametrize(
+    ("side", "sibling", "attr", "expected"),
+    [
+        ("left", fitz.Rect(78, 150, 88, 160), "x0", 90.0),
+        ("right", fitz.Rect(212, 150, 222, 160), "x1", 210.0),
+        ("top", fitz.Rect(150, 78, 160, 88), "y0", 90.0),
+        ("bottom", fitz.Rect(150, 212, 160, 222), "y1", 210.0),
+    ],
+)
+def test_expand_clip_rect_ignores_sibling_beyond_safety_gap(
+    side: str, sibling: fitz.Rect, attr: str, expected: float
+) -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    clip = fitz.Rect(100, 100, 200, 200)
+    touches = {name: name == side for name in ("left", "right", "top", "bottom")}
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [sibling],
+        touches,
+        expand_x=10.0,
+        expand_y=10.0,
+    )
+
+    assert statuses[side] == "expanded"
+    assert getattr(expanded, attr) == pytest.approx(expected)
+    assert not expanded.is_empty
+    assert expanded.width >= 1.0
+    assert expanded.height >= 1.0
+    assert expanded.x0 < expanded.x1
+    assert expanded.y0 < expanded.y1
+
+
 def test_initial_element_padding_capped_at_sibling_gap_midpoint() -> None:
     part = fitz.Rect(100, 100, 200, 200)
     page = fitz.Rect(0, 0, 400, 400)

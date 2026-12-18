@@ -1211,7 +1211,7 @@ def _expand_clip_rect_for_border_touch(
             for sib in sibling_rects
             if _x_overlap(sib, clip_rect.y0, clip_rect.y1)
             and sib.x0 < clip_rect.x0 + eps
-            and sib.x1 > candidate - eps
+            and sib.x1 + safety > candidate - eps
         ]
         limiting_blockers = [
             sib for sib in blockers if sib.x1 + safety > candidate + eps
@@ -1258,7 +1258,7 @@ def _expand_clip_rect_for_border_touch(
             for sib in sibling_rects
             if _x_overlap(sib, clip_rect.y0, clip_rect.y1)
             and sib.x1 > clip_rect.x1 - eps
-            and sib.x0 < candidate + eps
+            and sib.x0 - safety < candidate + eps
         ]
         limiting_blockers = [
             sib for sib in blockers if sib.x0 - safety < candidate - eps
@@ -1305,7 +1305,7 @@ def _expand_clip_rect_for_border_touch(
             for sib in sibling_rects
             if _y_overlap(sib, clip_rect.x0, clip_rect.x1)
             and sib.y0 < clip_rect.y0 + eps
-            and sib.y1 > candidate - eps
+            and sib.y1 + safety > candidate - eps
         ]
         limiting_blockers = [
             sib for sib in blockers if sib.y1 + safety > candidate + eps
@@ -1352,7 +1352,7 @@ def _expand_clip_rect_for_border_touch(
             for sib in sibling_rects
             if _y_overlap(sib, clip_rect.x0, clip_rect.x1)
             and sib.y1 > clip_rect.y1 - eps
-            and sib.y0 < candidate + eps
+            and sib.y0 - safety < candidate - eps
         ]
         limiting_blockers = [
             sib for sib in blockers if sib.y0 - safety < candidate - eps
