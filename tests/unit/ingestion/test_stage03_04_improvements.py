@@ -984,11 +984,33 @@ def test_silent_guard_molecular_entity_panel_labels() -> None:
     assert _molecular_entity_panel("3C") == "C"
     assert _molecular_entity_panel("3D") == "D"
     assert _molecular_entity_panel("3E") == "E"
+    assert _molecular_entity_panel("3a") == "A"
+    assert _molecular_entity_panel("Figure 3A") == "A"
+    assert _molecular_entity_panel("Fig. 3D") == "D"
+    assert _molecular_entity_panel("panel B") == "B"
     assert _molecular_entity_panel("Complex A") == "A"
+    assert _molecular_entity_panel("Complex 2C") == "C"
     assert _molecular_entity_panel("(A)") == "A"
-    # Chemical compound labels are not panel labels.
-    assert _molecular_entity_panel("2a") is None
-    assert _molecular_entity_panel("5f") is None
+    assert _molecular_entity_panel("2a") == "A"
+    assert _molecular_entity_panel("5f") == "F"
+
+
+def test_silent_guard_figure_panel_range_with_numeric_compound_labels() -> None:
+    result = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label=label, smiles="CCO") for label in ("2a", "2b", "2c", "2d")
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption="Figure 1 (A\u2013D)",
+            description="",
+        )
+        is None
+    )
 
 
 def test_silent_guard_accepts_prefixed_panel_labels_and_detects_gap() -> None:

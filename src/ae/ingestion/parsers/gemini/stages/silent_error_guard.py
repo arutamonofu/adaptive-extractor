@@ -414,8 +414,8 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
 
 def _molecular_entity_panel(label: Any) -> Optional[str]:
     match = re.match(
-        r"^\s*\(?\s*(?:(?i:complex|panel)\s+)?"
-        r"(?:(\d+)([A-Z])|([A-Za-z]))"
+        r"^\s*\(?\s*(?:(?i:complex|panel|figure|fig\.?)\s+)?"
+        r"(?:(\d+)([A-Za-z])|([A-Za-z]))"
         r"\s*\)?(?![A-Za-z0-9])",
         str(label or ""),
     )
