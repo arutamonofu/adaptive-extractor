@@ -569,3 +569,45 @@ def test_local_text_context_keeps_table_reference_in_callouts() -> None:
     assert "Table 1" in callout_body
     assert "C13H11NO2" not in callout_body
 
+
+def test_callout_heading_not_merged_with_paragraph_separated_by_foreign_visual_ref() -> None:
+    heading = "### 4.2. Complex 3C"
+    foreign_ref = "See Figure 2 for the synthesis of the related complex."
+    characterisation = "Yield 85%, HRMS calcd for C10H10O2: 162.0681, found 162.0685."
+    visual = '<visual id="Figure_3">\nFigure 3. Complex 3C.\n</visual>'
+
+    doc_md = "\n\n".join([visual, heading, foreign_ref, characterisation])
+
+    local_ctx = extract_local_text_context(
+        doc_md,
+        "Figure_3",
+        caption_map={"Figure_3": "Complex 3C"},
+        max_before_chars=0,
+        max_after_chars=0,
+        max_ref_chars=0,
+    )
+    element_ctx = extract_element_callout_context(doc_md, "3C", visual_id="Figure_3")
+
+    glued = f"{heading}\n{characterisation}"
+    for ctx in (local_ctx, element_ctx):
+        assert glued not in ctx
+        assert foreign_ref not in ctx
+
+    adjacent_doc_md = "\n\n".join([visual, heading, characterisation])
+    adjacent_local_ctx = extract_local_text_context(
+        adjacent_doc_md,
+        "Figure_3",
+        caption_map={"Figure_3": "Complex 3C"},
+        max_before_chars=0,
+        max_after_chars=0,
+        max_ref_chars=0,
+    )
+    adjacent_element_ctx = extract_element_callout_context(
+        adjacent_doc_md,
+        "3C",
+        visual_id="Figure_3",
+    )
+
+    for ctx in (adjacent_local_ctx, adjacent_element_ctx):
+        assert glued in ctx
+

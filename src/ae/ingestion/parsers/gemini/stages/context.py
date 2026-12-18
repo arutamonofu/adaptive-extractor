@@ -254,6 +254,7 @@ def _select_callout_paragraphs(
     already_included: str = "",
     max_callout_chars: int = 2000,
     priority_tokens: Optional[list[str]] = None,
+    excluded_indices: Optional[set[int]] = None,
 ) -> list[str]:
     """Select callout paragraphs sorted in 2 tiers with priority & round-robin token fairness."""
     if max_callout_chars <= 0:
@@ -282,13 +283,20 @@ def _select_callout_paragraphs(
     seen_cands: set[str] = set()
 
     for idx, p_clean in enumerate(paragraphs):
+        if excluded_indices and idx in excluded_indices:
+            continue
         if idx in consumed_indices:
             continue
         if p_clean in already_included:
             continue
 
         cand_text: Optional[str] = None
-        if p_clean.startswith("#") and tok_pat.search(p_clean) and idx + 1 < len(paragraphs):
+        if (
+            p_clean.startswith("#")
+            and tok_pat.search(p_clean)
+            and idx + 1 < len(paragraphs)
+            and not (excluded_indices and (idx + 1) in excluded_indices)
+        ):
             next_p = paragraphs[idx + 1]
             if not next_p.startswith("#"):
                 combined = f"{p_clean}\n{next_p}"
@@ -429,20 +437,21 @@ def extract_element_callout_context(
     prose_only = _ANY_VISUAL_RE.sub("", doc_md)
     prose_only = _COMMENT_RE.sub("", prose_only)
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", prose_only) if p.strip()]
-    callout_candidates = paragraphs
+    excluded_indices: Optional[set[int]] = None
     if visual_id:
         mention_re = _build_visual_mention_pattern(visual_id)
-        callout_candidates = [
-            p_clean
-            for p_clean in paragraphs
-            if not _references_other_visual(p_clean, mention_re)
-        ]
+        excluded_indices = {
+            idx
+            for idx, p_clean in enumerate(paragraphs)
+            if _references_other_visual(p_clean, mention_re)
+        }
     callout_paras = _select_callout_paragraphs(
-        callout_candidates,
+        paragraphs,
         tokens,
         already_included=exclude_text,
         max_callout_chars=max_callout_chars,
         priority_tokens=priority_tokens,
+        excluded_indices=excluded_indices,
     )
     if not callout_paras:
         return ""
@@ -573,17 +582,18 @@ def extract_local_text_context(
             extra_tokens or priority_tokens or not visual_id.lower().startswith("unlabeled")
         ):
             already_included = window_text + "\n" + "\n".join(ref_paras)
-            callout_candidates = [
-                p_clean
-                for p_clean in paragraphs
-                if not _references_other_visual(p_clean, mention_re)
-            ]
+            excluded_indices = {
+                idx
+                for idx, p_clean in enumerate(paragraphs)
+                if _references_other_visual(p_clean, mention_re)
+            }
             callout_paras = _select_callout_paragraphs(
-                callout_candidates,
+                paragraphs,
                 compound_tokens,
                 already_included=already_included,
                 max_callout_chars=max_callout_chars,
                 priority_tokens=priority_tokens,
+                excluded_indices=excluded_indices,
             )
             if callout_paras:
                 sections.append("In-text callouts:\n" + "\n\n".join(callout_paras))
