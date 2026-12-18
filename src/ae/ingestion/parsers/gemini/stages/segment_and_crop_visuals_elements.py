@@ -1114,11 +1114,12 @@ def _is_partial_sibling_overlap(
         )
     if perp_span <= eps or axis_span <= eps:
         return False
-    if perp_overlap <= eps or axis_overlap <= eps:
-        return False
-    if perp_overlap >= perp_span - eps:
-        return False
-    return axis_overlap < axis_span * _BORDER_TOUCH_PARTIAL_OVERLAP_MAX_FRACTION - eps
+    return (
+        perp_overlap > eps
+        and perp_overlap < perp_span - eps
+        and axis_overlap
+        < axis_span * _BORDER_TOUCH_PARTIAL_OVERLAP_MAX_FRACTION - eps
+    )
 
 
 def _initial_element_crop_rect(
@@ -1178,7 +1179,8 @@ def _expand_clip_rect_for_border_touch(
     eps = 0.01
     min_expand = _BORDER_TOUCH_MIN_EXPAND_PT
     safety = _BORDER_TOUCH_SAFETY_GAP_PT
-    micro_step = min(max(expand_x, expand_y, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
+    micro_step_x = min(max(expand_x, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
+    micro_step_y = min(max(expand_y, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
     x0, y0, x1, y1 = clip_rect.x0, clip_rect.y0, clip_rect.x1, clip_rect.y1
     statuses: dict[str, str] = {}
 
@@ -1199,6 +1201,9 @@ def _expand_clip_rect_for_border_touch(
             and sib.x0 < clip_rect.x0 + eps
             and sib.x1 > candidate - eps
         ]
+        limiting_blockers = [
+            sib for sib in blockers if sib.x1 + safety > candidate + eps
+        ]
         sibling_clipped = False
         if blockers:
             limit = max(sib.x1 for sib in blockers) + safety
@@ -1207,10 +1212,11 @@ def _expand_clip_rect_for_border_touch(
                 sibling_clipped = True
         if candidate >= clip_rect.x0 - min_expand:
             micro_candidate = None
-            if blockers and any(
-                _is_partial_sibling_overlap(sib, clip_rect, "left") for sib in blockers
+            if limiting_blockers and all(
+                _is_partial_sibling_overlap(sib, clip_rect, "left")
+                for sib in limiting_blockers
             ):
-                micro_candidate = max(parent_rect.x0, clip_rect.x0 - micro_step)
+                micro_candidate = max(parent_rect.x0, clip_rect.x0 - micro_step_x)
                 if micro_candidate >= clip_rect.x0 - eps:
                     micro_candidate = None
             if micro_candidate is not None:
@@ -1242,6 +1248,9 @@ def _expand_clip_rect_for_border_touch(
             and sib.x1 > clip_rect.x1 - eps
             and sib.x0 < candidate + eps
         ]
+        limiting_blockers = [
+            sib for sib in blockers if sib.x0 - safety < candidate - eps
+        ]
         sibling_clipped = False
         if blockers:
             limit = min(sib.x0 for sib in blockers) - safety
@@ -1250,10 +1259,11 @@ def _expand_clip_rect_for_border_touch(
                 sibling_clipped = True
         if candidate <= clip_rect.x1 + min_expand:
             micro_candidate = None
-            if blockers and any(
-                _is_partial_sibling_overlap(sib, clip_rect, "right") for sib in blockers
+            if limiting_blockers and all(
+                _is_partial_sibling_overlap(sib, clip_rect, "right")
+                for sib in limiting_blockers
             ):
-                micro_candidate = min(parent_rect.x1, clip_rect.x1 + micro_step)
+                micro_candidate = min(parent_rect.x1, clip_rect.x1 + micro_step_x)
                 if micro_candidate <= clip_rect.x1 + eps:
                     micro_candidate = None
             if micro_candidate is not None:
@@ -1285,6 +1295,9 @@ def _expand_clip_rect_for_border_touch(
             and sib.y0 < clip_rect.y0 + eps
             and sib.y1 > candidate - eps
         ]
+        limiting_blockers = [
+            sib for sib in blockers if sib.y1 + safety > candidate + eps
+        ]
         sibling_clipped = False
         if blockers:
             limit = max(sib.y1 for sib in blockers) + safety
@@ -1293,10 +1306,11 @@ def _expand_clip_rect_for_border_touch(
                 sibling_clipped = True
         if candidate >= clip_rect.y0 - min_expand:
             micro_candidate = None
-            if blockers and any(
-                _is_partial_sibling_overlap(sib, clip_rect, "top") for sib in blockers
+            if limiting_blockers and all(
+                _is_partial_sibling_overlap(sib, clip_rect, "top")
+                for sib in limiting_blockers
             ):
-                micro_candidate = max(parent_rect.y0, clip_rect.y0 - micro_step)
+                micro_candidate = max(parent_rect.y0, clip_rect.y0 - micro_step_y)
                 if micro_candidate >= clip_rect.y0 - eps:
                     micro_candidate = None
             if micro_candidate is not None:
@@ -1328,6 +1342,9 @@ def _expand_clip_rect_for_border_touch(
             and sib.y1 > clip_rect.y1 - eps
             and sib.y0 < candidate + eps
         ]
+        limiting_blockers = [
+            sib for sib in blockers if sib.y0 - safety < candidate - eps
+        ]
         sibling_clipped = False
         if blockers:
             limit = min(sib.y0 for sib in blockers) - safety
@@ -1336,10 +1353,11 @@ def _expand_clip_rect_for_border_touch(
                 sibling_clipped = True
         if candidate <= clip_rect.y1 + min_expand:
             micro_candidate = None
-            if blockers and any(
-                _is_partial_sibling_overlap(sib, clip_rect, "bottom") for sib in blockers
+            if limiting_blockers and all(
+                _is_partial_sibling_overlap(sib, clip_rect, "bottom")
+                for sib in limiting_blockers
             ):
-                micro_candidate = min(parent_rect.y1, clip_rect.y1 + micro_step)
+                micro_candidate = min(parent_rect.y1, clip_rect.y1 + micro_step_y)
                 if micro_candidate <= clip_rect.y1 + eps:
                     micro_candidate = None
             if micro_candidate is not None:

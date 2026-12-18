@@ -39,6 +39,7 @@ from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_t
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     _expand_clip_rect_for_border_touch,
     _initial_element_crop_rect,
+    _is_partial_sibling_overlap,
     compute_crop_rect_and_dpi,
     crop_elements,
     decompose_visual,
@@ -157,6 +158,102 @@ def test_expand_clip_rect_respects_sibling_and_parent_bounds() -> None:
     )
     assert statuses_micro["left"] == "expanded_micro_step"
     assert clip.x0 - 0.5 <= micro.x0 < clip.x0
+
+
+def test_partial_sibling_overlap_accepts_close_non_overlapping_neighbor() -> None:
+    clip = fitz.Rect(0, 0, 100, 100)
+    sibling = fitz.Rect(100.5, 10, 120, 30)
+
+    assert _is_partial_sibling_overlap(sibling, clip, "right") is True
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        fitz.Rect(0, 0, 300, 300),
+        [sibling],
+        {"right": True},
+        expand_x=1.0,
+        expand_y=1.0,
+    )
+    assert statuses["right"] == "expanded_micro_step"
+    assert expanded.x1 == 100.5
+    assert expanded.height >= 1.0
+    assert max(0.0, min(expanded.x1, sibling.x1) - max(expanded.x0, sibling.x0)) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("side", "hard", "partial"),
+    [
+        ("left", fitz.Rect(80, 100, 100, 200), fitz.Rect(80, 100, 105, 115)),
+        ("right", fitz.Rect(200, 100, 220, 200), fitz.Rect(195, 100, 220, 115)),
+        ("top", fitz.Rect(100, 80, 200, 100), fitz.Rect(100, 80, 115, 105)),
+        ("bottom", fitz.Rect(100, 200, 200, 220), fitz.Rect(100, 195, 115, 220)),
+    ],
+)
+def test_expand_clip_rect_micro_step_requires_all_blockers_partial(
+    side: str, hard: fitz.Rect, partial: fitz.Rect
+) -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    clip = fitz.Rect(100, 100, 200, 200)
+    touches = {name: name == side for name in ("left", "right", "top", "bottom")}
+
+    assert _is_partial_sibling_overlap(hard, clip, side) is False
+    assert _is_partial_sibling_overlap(partial, clip, side) is True
+
+    expanded, statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [hard, partial],
+        touches,
+        expand_x=1.0,
+        expand_y=1.0,
+    )
+    assert expanded == clip
+    assert statuses[side] == "blocked_by_sibling"
+    assert expanded.width >= 1.0
+    assert expanded.height >= 1.0
+
+
+def test_expand_clip_rect_micro_step_is_axis_specific() -> None:
+    parent = fitz.Rect(0, 0, 300, 300)
+    clip = fitz.Rect(100, 100, 200, 200)
+
+    # Horizontal micro-step follows expand_x (1/3), not the larger expand_y (2.0).
+    right_partial = fitz.Rect(198, 150, 220, 165)
+    horizontal, horizontal_statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [right_partial],
+        {"right": True},
+        expand_x=1.0 / 3.0,
+        expand_y=2.0,
+    )
+    assert horizontal_statuses["right"] == "expanded_micro_step"
+    assert horizontal.x1 == pytest.approx(clip.x1 + 1.0 / 3.0)
+
+    # Vertical micro-step follows expand_y (0.2), not the larger expand_x (6.0).
+    bottom_partial = fitz.Rect(150, 198, 165, 220)
+    vertical, vertical_statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [bottom_partial],
+        {"bottom": True},
+        expand_x=6.0,
+        expand_y=0.2,
+    )
+    assert vertical_statuses["bottom"] == "expanded_micro_step"
+    assert vertical.y1 == pytest.approx(clip.y1 + 0.2)
+
+    # Zero horizontal step must not produce a pseudo micro-expansion.
+    zero_x, zero_x_statuses = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [right_partial],
+        {"right": True},
+        expand_x=0.0,
+        expand_y=6.0,
+    )
+    assert zero_x == clip
+    assert zero_x_statuses["right"] == "blocked_by_sibling"
 
 
 def test_initial_element_padding_capped_at_sibling_gap_midpoint() -> None:
