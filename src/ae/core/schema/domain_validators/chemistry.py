@@ -113,6 +113,47 @@ def _has_dative_bond(mol: Any) -> bool:
     return any(bond.GetBondType() in dative_types for bond in mol.GetBonds())
 
 
+def _has_coordination_metal_neighbor(atom: Any) -> bool:
+    """Return True if ``atom`` is bonded to a metal or coordination dummy placeholder."""
+    for neighbor in atom.GetNeighbors():
+        atomic_num = neighbor.GetAtomicNum()
+        if _is_metal_atom(neighbor) or atomic_num == 0:
+            return True
+    return False
+
+
+def _find_unallowed_coordination_valence_error(Chem: Any, mol: Any) -> Optional[str]:
+    """Return a valence error for a non-metal atom not attached to a metal center.
+
+    Coordination fallback intentionally skips property sanitization so that metal
+    valence/radical states and unusual dative graphs can survive. That must not make
+    an isolated organic atom with an impossible valence valid.
+    """
+    try:
+        problems = Chem.DetectChemistryProblems(Chem.Mol(mol))
+    except Exception:
+        return None
+    for problem in problems:
+        problem_type = str(problem.GetType() or "")
+        if problem_type != "AtomValenceException":
+            continue
+        try:
+            atom = mol.GetAtomWithIdx(problem.GetAtomIdx())
+        except Exception:
+            continue
+        atomic_num = atom.GetAtomicNum()
+        if atomic_num == 0 or atomic_num not in _NON_METAL_ATOMIC_NUMS:
+            continue
+        if _has_coordination_metal_neighbor(atom):
+            continue
+        message = str(problem.Message() or "atom valence violation").strip()
+        return (
+            f"invalid non-metal valence without a metal neighbor in SMILES "
+            f"(atom #{atom.GetIdx()} {atom.GetSymbol()}): {message}"
+        )
+    return None
+
+
 def _normalize_dative_to_single(mol: Any) -> Any:
     """Return a copy of ``mol`` with dative coordination bonds converted to single bonds."""
     Chem, _ = _import_rdkit()
@@ -250,6 +291,9 @@ def _parse_smiles_mol(
                 try:
                     Chem.SanitizeMol(raw, flags)
                     raw.UpdatePropertyCache(strict=False)
+                    valence_error = _find_unallowed_coordination_valence_error(Chem, raw)
+                    if valence_error:
+                        return None, valence_error
                     mol = raw
                 except Exception:
                     raw_meta = Chem.MolFromSmiles(clean_smiles, sanitize=False)
@@ -258,6 +302,11 @@ def _parse_smiles_mol(
                         try:
                             Chem.SanitizeMol(raw_meta, meta_flags)
                             raw_meta.UpdatePropertyCache(strict=False)
+                            valence_error = _find_unallowed_coordination_valence_error(
+                                Chem, raw_meta
+                            )
+                            if valence_error:
+                                return None, valence_error
                             mol = raw_meta
                         except Exception:
                             mol = None

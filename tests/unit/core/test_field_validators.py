@@ -996,7 +996,7 @@ compute_validators:
         )
         for smi in (
             "C#O->[Fe]",
-            "[C-]#[O+]->[Fe](<-[C+]#[O-])",
+            "[C-]#[O+]->[Fe](<-[C-]#[O+])",
             "c1cc2c3c4c1[Fe]2345678c9c5c6c7c89",
             "O=C([O-])CN(CCN(CC(=O)[O-])CC(=O)[O-])CC(=O)[O-].[Gd+3]",
         ):
@@ -1173,7 +1173,7 @@ compute_validators:
 class TestSmilesEnvironmentDemetallation:
     MAG3 = "O=C(O)C[N]1C(=O)C[N]2C(=O)C[N]3C(=O)C[S][Tc-]132=[O]"
     MAG3_LIGAND = "O=C(O)C[N-]C(=O)C[N-]C(=O)C[N-]C(=O)C[S-].[O-2]"
-    COMPLEX_4A = "CC1=N(O)Tc(=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)Tc=O)(N2)1"
+    COMPLEX_4A = "CC1=N(O)[Tc](=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)[Tc]=O)(N2)1"
     NHC_RE = (
         "Cc1c(C)n(C)[c](=[Re+](=[O])(=[O])"
         "(=[c]2n(C)c(C)c(C)n2C)(=[c]2n(C)c(C)c(C)n2C)"
@@ -1564,3 +1564,43 @@ class TestSmilesEnvironmentDemetallation:
         )
         assert res.valid is False
         assert "dummy" in (res.error or "").lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_rejects_nonmetal_valence_without_metal_neighbor_coordination():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    bad_cases = (
+        "N(C)(C)(C)C",  # neutral N(IV), no metal neighbor (diag run1/2 final C class)
+        "C(C)(C)(C)(C)C",  # pentavalent C
+    )
+    for smi in bad_cases:
+        mol, err = _parse_smiles_mol(
+            smi,
+            allow_dummy_atoms=True,
+            allow_coordination_complexes=True,
+        )
+        assert mol is None, f"Expected {smi!r} to be rejected"
+        assert "valence" in (err or "").lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_accepts_audited_coordination_classes():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    valid_cases = (
+        "[C-]#[O+]->[*:1]12(<-[C-]#[O+])(<-[C-]#[O+])<-NC(Cc3c[nH]cn->1c3)C(=O)O2",
+        "CC1=N(O)[Tc](=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)[Tc]=O)(N2)1",
+        "[Fe]123456789(<-c%10c1c2c3c4%10)<-c1c5c6c7c8c91.F[P-](F)(F)(F)(F)F",
+        "[O]=[Tc](=[O])(=[O])[O-]",
+        "C#O->[Fe]",
+        "[Cl-][Ga+2]",
+    )
+    for smi in valid_cases:
+        mol, err = _parse_smiles_mol(
+            smi,
+            allow_dummy_atoms=True,
+            allow_coordination_complexes=True,
+        )
+        assert mol is not None, f"Expected {smi!r} to validate, got {err}"
+        assert err is None

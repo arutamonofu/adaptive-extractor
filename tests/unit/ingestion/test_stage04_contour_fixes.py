@@ -826,3 +826,162 @@ def test_vicor_no_targeted_repair_after_gate_rejection(tmp_path) -> None:
     assert ent.smiles == old_smiles
     assert ent.provenance_status == "mismatch_flagged"
     assert "visual_roundtrip_rejected_metal_loss" in (ent.oracle_notes or "")
+
+
+def test_vicor_repair_syntax_microretry_recovers_invalid_coordination_candidate(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "complex.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1"
+    invalid_check = "[Tc](=O)(=O)(=O)N1CCNCCN"
+    invalid_repair = "[Tc](=O)(=O)(=O)N1CCNCCNCC"
+    repaired = "[Tc](=O)(=O)(=O)N1CCNCCN1"
+    _, expected_can, _ = validate_and_canonicalize(
+        repaired, allow_coordination_complexes=True
+    )
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="1",
+                    matches_drawing=False,
+                    discrepancy="Macrocycle is open",
+                    corrected_smiles=invalid_check,
+                )
+            ]
+        ),
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="1",
+                    matches_drawing=False,
+                    discrepancy="Macrocycle is open",
+                    corrected_smiles=invalid_repair,
+                )
+            ]
+        ),
+        SmilesCorrectionResponse(
+            corrections=[SmilesCorrectionItem(label="1", corrected_smiles=repaired)]
+        ),
+    ]
+    ent = ChemicalEntity(label="1", smiles=old_smiles, smiles_valid=True)
+    replacements: dict[str, str] = {}
+
+    _run_vicor_check(
+        ent,
+        crop,
+        client,
+        replacements,
+        enable_chembl=False,
+        allow_coordination_complexes=True,
+    )
+
+    assert client.generate_structured.call_count == 3
+    assert ent.smiles == expected_can
+    assert replacements == {old_smiles: expected_can}
+    assert "visual_roundtrip_repaired" in (ent.oracle_notes or "")
+    micro_prompt = client.generate_structured.call_args_list[2][0][0][-1]
+    assert invalid_repair in micro_prompt
+    assert "unclosed ring" in micro_prompt.lower()
+
+
+def test_vicor_repair_syntax_microretry_failure_preserves_original_note(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "complex.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1"
+    invalid_check = "[Tc](=O)(=O)(=O)N1CCNCCN"
+    invalid_repair = "[Tc](=O)(=O)(=O)N1CCNCCNCC"
+    invalid_micro = "C1CC"
+    client = MagicMock()
+    client.generate_structured.side_effect = [
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="1",
+                    matches_drawing=False,
+                    discrepancy="Macrocycle is open",
+                    corrected_smiles=invalid_check,
+                )
+            ]
+        ),
+        VisualRoundTripResponse(
+            items=[
+                VisualRoundTripItem(
+                    label="1",
+                    matches_drawing=False,
+                    discrepancy="Macrocycle is open",
+                    corrected_smiles=invalid_repair,
+                )
+            ]
+        ),
+        SmilesCorrectionResponse(
+            corrections=[SmilesCorrectionItem(label="1", corrected_smiles=invalid_micro)]
+        ),
+    ]
+    ent = ChemicalEntity(label="1", smiles=old_smiles, smiles_valid=True)
+    replacements: dict[str, str] = {}
+
+    _run_vicor_check(
+        ent,
+        crop,
+        client,
+        replacements,
+        enable_chembl=False,
+        allow_coordination_complexes=True,
+    )
+
+    assert client.generate_structured.call_count == 3
+    assert ent.smiles == old_smiles
+    assert replacements == {}
+    assert ent.provenance_status == "mismatch_flagged"
+    notes = ent.oracle_notes or ""
+    assert notes.count("visual_roundtrip_rejected_invalid") == 1
+    assert invalid_check in notes
+    assert invalid_micro not in notes
+    assert "visual_roundtrip_repaired" not in notes
+
+
+def test_vicor_accepts_valid_pertechnetate_candidate_without_demetallation_gate(
+    tmp_path,
+) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "complex.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    old_smiles = "[Tc](=O)(=O)(=O)N1CCNCCNCC1"
+    candidate = "[O]=[Tc](=[O])(=[O])[O-]"
+    _, expected_can, _ = validate_and_canonicalize(
+        candidate, allow_coordination_complexes=True
+    )
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(
+        items=[
+            VisualRoundTripItem(
+                label="1",
+                matches_drawing=False,
+                discrepancy="Pertechnetate is the correct species",
+                corrected_smiles=candidate,
+            )
+        ]
+    )
+    ent = ChemicalEntity(label="1", smiles=old_smiles, smiles_valid=True)
+    replacements: dict[str, str] = {}
+
+    _run_vicor_check(
+        ent,
+        crop,
+        client,
+        replacements,
+        enable_chembl=False,
+        allow_coordination_complexes=True,
+    )
+
+    assert client.generate_structured.call_count == 1
+    assert ent.smiles == expected_can
+    assert replacements == {old_smiles: expected_can}
+    assert "visual_roundtrip_rejected_demetallate" not in (ent.oracle_notes or "")
+    assert "visual_roundtrip_repaired" not in (ent.oracle_notes or "")

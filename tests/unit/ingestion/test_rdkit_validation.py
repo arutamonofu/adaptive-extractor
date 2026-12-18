@@ -28,6 +28,8 @@ from ae.ingestion.parsers.gemini.stages.ocsr_oracle import (
 from ae.ingestion.parsers.gemini.stages.rdkit_validation import (
     SmilesCorrectionItem,
     SmilesCorrectionResponse,
+    VisualRoundTripItem,
+    VisualRoundTripResponse,
     _compose_rdkit_correction_prompt,
     _read_rdkit_correction_prompt,
     validate_and_canonicalize,
@@ -1008,3 +1010,215 @@ def test_correction_metal_loss_gate_allows_metal_free_origin(no_opsin):
     assert ent.smiles == "CCCCCC(=O)O"
     assert ent.smiles_valid is True
     assert "metal_loss" not in (ent.oracle_notes or "")
+
+
+@pytest.mark.parametrize(
+    ("smiles", "expected_fragment"),
+    [
+        ("CC???", "???"),
+        ("O[H]...[O-]", "..."),
+        ("C1CC", "unclosed ring"),
+        ("C[N+](C)(C)(C)C", "valence"),
+    ],
+)
+def test_validate_and_canonicalize_reports_concrete_rdkit_error(
+    smiles: str, expected_fragment: str
+) -> None:
+    valid, _canonical, err = validate_and_canonicalize(smiles)
+    assert valid is False
+    assert expected_fragment.lower() in (err or "").lower()
+
+
+def test_coordination_syntax_correction_preserves_configured_thinking_level(no_opsin) -> None:
+    cfg = IngestionConfig(
+        stages=IngestionStagesConfig(
+            parse_visuals=ParseVisualsStagesConfig(
+                molecule=MoleculeExtractStageConfig(
+                    model=StageModelConfig(thinking_level="medium"),
+                )
+            )
+        )
+    )
+    profile = SimpleNamespace(
+        allow_coordination_complexes=True,
+        enable_rdkit=True,
+        enable_ocsr=False,
+    )
+    client = MagicMock()
+    client.generate_structured.return_value = SmilesCorrectionResponse(
+        corrections=[SmilesCorrectionItem(label="1", corrected_smiles="CCO")],
+    )
+    validate_and_correct_entities(
+        entities=[ChemicalEntity(label="1", smiles="C1CC")],
+        crop_paths=[],
+        client=client,
+        config=cfg,
+        max_attempts=1,
+        visual_domain_profile=profile,
+    )
+    assert client.generate_structured.call_args.kwargs["thinking_level"] == "medium"
+
+
+def test_evaluate_roundtrip_accepts_valid_coordination_classes_without_demetallation_gate() -> None:
+    old = "[Tc](=O)(=O)(=O)N1CCNCCNCC1"
+    candidates = (
+        "[C-]#[O+]->[Tc]12(<-[C-]#[O+])(<-[C-]#[O+])<-NC(Cc3c[nH]cn->1c3)C(=O)O2",
+        "CC1=N(O)[Tc](=O)(N(O)=C1C(C)(C)N1CC(C)(C)CN(C2(C)C)[Tc]=O)(N2)1",
+        "[Fe]123456789(<-c%10c1c2c3c4%10)<-c1c5c6c7c8c91.F[P-](F)(F)(F)(F)F",
+        "[O]=[Tc](=[O])(=[O])[O-]",
+    )
+    kwargs = dict(
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+        finding=None,
+    )
+    ent = ChemicalEntity(label="1", smiles=old, smiles_valid=True)
+
+    for candidate in candidates:
+        outcome, _new_can, note = rdkit_validation._evaluate_roundtrip_candidate(
+            ent, candidate, "valid coordination correction", **kwargs
+        )
+        assert outcome == "accepted", f"{candidate!r} rejected: {note}"
+
+
+def test_evaluate_roundtrip_rejects_nonmetal_valence_without_metal_neighbor() -> None:
+    ent = ChemicalEntity(label="1", smiles="[Tc](=O)(=O)(=O)N1CCNCCNCC1", smiles_valid=True)
+    outcome, _new_can, note = rdkit_validation._evaluate_roundtrip_candidate(
+        ent,
+        "N(C)(C)(C)C",
+        "bad candidate",
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+        finding=None,
+    )
+    assert outcome == "invalid"
+    assert "valence" in note.lower()
+
+
+def test_evaluate_roundtrip_does_not_demetallate_without_coordination_profile(
+    monkeypatch,
+) -> None:
+    import ae.core.schema.domain_tools.chemistry as domain_chemistry
+
+    called = False
+
+    def _forbidden(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("demetallate_coordination_smiles must not be called")
+
+    monkeypatch.setattr(domain_chemistry, "demetallate_coordination_smiles", _forbidden)
+    ent = ChemicalEntity(label="1", smiles="CCCO", smiles_valid=True)
+    outcome, _new_can, _note = rdkit_validation._evaluate_roundtrip_candidate(
+        ent,
+        "CCO",
+        "chain corrected",
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+        finding=None,
+    )
+    assert outcome == "accepted"
+    assert called is False
+
+
+def test_dative_ring_fallback_is_used_only_after_primary_parse_fails(monkeypatch) -> None:
+    # D-like teboroxime closure syntax: parentheses around dative ring labels are rejected
+    # by the primary parse but produce a valid graph once normalized.
+    raw = (
+        "[C-]#[O+]->[*+:1]12(<-[C-]#[O+])(<-[C-]#[O+])"
+        "<-S3CCS(->1)CCS(->2)CC3"
+    )
+    cleaned = (
+        "[C-]#[O+]->[*+:1]12(<-[C-]#[O+])(<-[C-]#[O+])"
+        "<-S3CCS->1CCS->2CC3"
+    )
+    calls: list[str] = []
+    original = rdkit_validation._normalize_coordination_dative_ring_syntax
+
+    def _spy(value: str) -> str:
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(
+        rdkit_validation, "_normalize_coordination_dative_ring_syntax", _spy
+    )
+
+    valid, canonical, err = validate_and_canonicalize(
+        raw, allow_coordination_complexes=True
+    )
+    assert valid is True
+    assert err is None
+    assert len(calls) == 1
+    assert "->1" in canonical and "->2" in canonical
+    assert "(->" not in canonical
+    from ae.core.schema.domain_tools.chemistry import demetallate_coordination_smiles
+
+    demetallated = demetallate_coordination_smiles(canonical)
+    assert demetallated["status"] == "ok"
+    assert "C1CSCCSCCS1" in str(demetallated.get("smiles") or "")
+
+    calls.clear()
+    valid, _canonical, _err = validate_and_canonicalize(
+        cleaned, allow_coordination_complexes=True
+    )
+    assert valid is True
+    assert calls == []
+
+    calls.clear()
+    valid, _canonical, _err = validate_and_canonicalize(raw)
+    assert valid is False
+    assert calls == []
+
+    assert rdkit_validation._normalize_coordination_dative_ring_syntax(
+        "C1CC(->2)CC(<-3)C1"
+    ) == "C1CC->2CC<-3C1"
+
+
+def test_dative_ring_fallback_candidate_is_forced_into_vicor(tmp_path) -> None:
+    from PIL import Image
+
+    crop = tmp_path / "complex.png"
+    Image.new("RGB", (32, 32), color="white").save(crop)
+    smiles = "[Tc]1CCN->1"
+    ent = ChemicalEntity(label="1", smiles=smiles, smiles_valid=True)
+    assert rdkit_validation._is_roundtrip_risky_molecule(
+        smiles,
+        min_chain_carbons=6,
+        min_heavy_atoms=35,
+        allow_coordination_complexes=True,
+    ) is False
+    rdkit_validation._mark_dative_ring_fallback(ent)
+
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(
+        items=[VisualRoundTripItem(label="1", matches_drawing=True)]
+    )
+
+    rdkit_validation._run_visual_roundtrip_check(
+        [ent],
+        [crop],
+        client,
+        {},
+        mode="unverified_risky",
+        min_chain_carbons=6,
+        min_heavy_atoms=35,
+        resolved_model=None,
+        resolved_temp=None,
+        resolved_tokens=None,
+        resolved_res=None,
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+    )
+    assert client.generate_structured.call_count == 1

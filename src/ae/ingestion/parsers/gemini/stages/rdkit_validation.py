@@ -160,18 +160,95 @@ def _normalize_dummy_atom_charge_syntax(smiles: str) -> str:
     return re.sub(r"\[\*:(\d+)([+-]\d*)\]", r"[*\2:\1]", smiles)
 
 
-def validate_and_canonicalize(
+_DATIVE_RING_FALLBACK_NOTE = "coordination_dative_ring_syntax_normalized"
+
+
+def _normalize_coordination_dative_ring_syntax(smiles: str) -> str:
+    """Drop redundant parentheses around dative ring-closure labels (``(->2)`` -> ``->2``)."""
+    return re.sub(r"\((->|<-)(\d|%\d{2})\)", r"\1\2", smiles)
+
+
+def _mark_dative_ring_fallback(ent: Any) -> None:
+    """Record that an entity only parsed after dative ring-syntax normalization."""
+    notes = (getattr(ent, "oracle_notes", None) or "").strip()
+    if _DATIVE_RING_FALLBACK_NOTE in notes:
+        return
+    ent.oracle_notes = (
+        f"{notes}; {_DATIVE_RING_FALLBACK_NOTE}" if notes else _DATIVE_RING_FALLBACK_NOTE
+    )
+
+
+def _has_dative_ring_fallback_note(ent: Any) -> bool:
+    return _DATIVE_RING_FALLBACK_NOTE in (getattr(ent, "oracle_notes", None) or "")
+
+
+def _summarize_rdkit_error_log(messages: list[str]) -> str:
+    """Return the most useful RDKit parse/sanitize line without stderr noise."""
+    useful: list[str] = []
+    for raw in messages:
+        line = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", str(raw or "")).strip()
+        if (
+            not line
+            or line.startswith("~")
+            or "check for mistakes" in line
+            or "Failed parsing SMILES" in line
+        ):
+            continue
+        if line not in useful:
+            useful.append(line)
+        if len(useful) >= 2:
+            break
+    return "; ".join(useful)
+
+
+def _diagnose_rdkit_parse_failure(smiles: str) -> str:
+    """Produce a concrete RDKit failure reason without changing global log settings."""
+    if "???" in smiles:
+        return "invalid or truncated token '???' in SMILES"
+    if "..." in smiles:
+        return "invalid non-covalent/ellipsis token '...' in SMILES"
+
+    try:
+        from rdkit import Chem, rdBase
+    except Exception as exc:
+        return str(exc)
+
+    captured: list[str] = []
+    capture_cls = getattr(rdBase, "CaptureErrorLog", None)
+    try:
+        if capture_cls is not None:
+            with capture_cls() as capture:
+                raw = Chem.MolFromSmiles(smiles, sanitize=False)
+            captured_messages = getattr(capture, "messages", []) or []
+            if isinstance(captured_messages, str):
+                captured = captured_messages.splitlines()
+            else:
+                captured = [str(message) for message in captured_messages]
+        else:
+            raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    except Exception as exc:
+        return str(exc)
+
+    if raw is None:
+        summary = _summarize_rdkit_error_log(captured)
+        return summary or f"SMILES parse error: {smiles}"
+
+    try:
+        Chem.SanitizeMol(raw)
+    except Exception as exc:
+        return str(exc).strip() or f"RDKit sanitization failed: {smiles}"
+
+    return "RDKit could not validate SMILES under the active chemistry profile"
+
+
+def _validate_and_canonicalize_impl(
     smiles: str,
     *,
     allow_coordination_complexes: bool = False,
-) -> tuple[bool, str, Optional[str]]:
-    """Validate SMILES string using RDKit and return canonicalized representation.
-
-    Returns:
-        (is_valid, canonical_smiles_or_original, error_message_if_any)
-    """
+) -> tuple[bool, str, Optional[str], bool]:
+    """Internal validator returning whether dative ring-syntax fallback was used."""
     if not smiles or not smiles.strip():
-        return False, smiles, "Empty SMILES string"
+        return False, smiles, "Empty SMILES string", False
 
     clean_smiles = _normalize_dummy_atom_charge_syntax(smiles.strip())
     try:
@@ -185,13 +262,42 @@ def validate_and_canonicalize(
             clean_smiles,
             allow_coordination_complexes=allow_coordination_complexes,
         )
+        used_dative_fallback = False
+        if mol is None and allow_coordination_complexes:
+            normalized = _normalize_coordination_dative_ring_syntax(clean_smiles)
+            if normalized != clean_smiles:
+                normalized_mol = _parse_oracle_mol(
+                    normalized,
+                    allow_coordination_complexes=True,
+                )
+                if normalized_mol is not None:
+                    mol = normalized_mol
+                    used_dative_fallback = True
         if mol is None:
-            return False, clean_smiles, f"RDKit Chem.MolFromSmiles failed to parse: {clean_smiles}"
+            reason = _diagnose_rdkit_parse_failure(clean_smiles)
+            return False, clean_smiles, f"RDKit parse failed: {reason}", False
 
         canonical = Chem.MolToSmiles(mol)
-        return True, canonical, None
+        return True, canonical, None, used_dative_fallback
     except Exception as exc:
-        return False, clean_smiles, str(exc)
+        return False, clean_smiles, str(exc), False
+
+
+def validate_and_canonicalize(
+    smiles: str,
+    *,
+    allow_coordination_complexes: bool = False,
+) -> tuple[bool, str, Optional[str]]:
+    """Validate SMILES string using RDKit and return canonicalized representation.
+
+    Returns:
+        (is_valid, canonical_smiles_or_original, error_message_if_any)
+    """
+    valid, canonical, error, _used_fallback = _validate_and_canonicalize_impl(
+        smiles,
+        allow_coordination_complexes=allow_coordination_complexes,
+    )
+    return valid, canonical, error
 
 
 def _candidate_violations(
@@ -643,11 +749,16 @@ def _evaluate_roundtrip_candidate(
     Returns ``(outcome, canonical_or_candidate, note)`` where ``outcome`` is one of
     ``accepted``, ``invalid``, ``noop``, ``metal_loss``, ``chembl`` or ``prose``.
     """
-    valid, new_can, _ = validate_and_canonicalize(
+    valid, new_can, validation_err = validate_and_canonicalize(
         cand_smi, allow_coordination_complexes=allow_coordination_complexes
     )
     if not valid or _is_markush_smiles(new_can):
-        return "invalid", cand_smi, f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc})"
+        detail = validation_err or "invalid SMILES"
+        return (
+            "invalid",
+            cand_smi,
+            f"visual_roundtrip_rejected_invalid: {cand_smi} ({disc}); RDKit: {detail}",
+        )
     if new_can == ent.smiles:
         return "noop", new_can, f"visual_roundtrip_mismatch: {disc}"
 
@@ -748,6 +859,42 @@ def _apply_roundtrip_acceptance(
     _append_oracle_note(ent, f"{note_prefix} ({disc})")
 
 
+def _run_visual_roundtrip_syntax_retry(
+    client: Any,
+    cand_smi: str,
+    diagnostic: str,
+    *,
+    gen_kwargs: dict[str, Any],
+) -> Optional[str]:
+    """Make one lightweight text-only syntax repair attempt for a rejected candidate."""
+    prompt = (
+        "SMILES Syntax Micro-Repair:\n"
+        "A proposed corrected SMILES was rejected by RDKit. Fix ONLY its SMILES syntax, "
+        "valence, or invalid duplicate ring-closure edge so it parses cleanly. Preserve "
+        "the intended atom connectivity and all valid fragments; do not redesign the "
+        "molecule.\n"
+        f"Candidate SMILES: `{cand_smi}`\n"
+        f"RDKit validation error: {diagnostic}\n"
+        "Return JSON with `corrections`: one item providing `corrected_smiles`."
+    )
+    retry_kwargs = dict(gen_kwargs)
+    retry_kwargs["response_schema"] = SmilesCorrectionResponse
+    retry_kwargs["stage_name"] = "visual_roundtrip_syntax_repair"
+    try:
+        retry_res: SmilesCorrectionResponse = client.generate_structured(
+            [prompt], **retry_kwargs
+        )
+    except Exception as exc:
+        logger.warning(f"Visual round-trip syntax micro-repair failed: {exc}")
+        return None
+
+    for item in getattr(retry_res, "corrections", []) or []:
+        corrected = (getattr(item, "corrected_smiles", None) or "").strip()
+        if corrected:
+            return corrected
+    return None
+
+
 def _run_visual_roundtrip_repair(
     repair_candidates: list[tuple[str, int, ChemicalEntity, str, Any]],
     crop_paths: list[Any],
@@ -835,6 +982,25 @@ def _run_visual_roundtrip_repair(
             allow_coordination_complexes=allow_coordination_complexes,
             finding=finding,
         )
+        if outcome == "invalid" and allow_coordination_complexes:
+            retry_smi = _run_visual_roundtrip_syntax_retry(
+                client,
+                cand_smi,
+                note,
+                gen_kwargs=gen_kwargs,
+            )
+            if retry_smi:
+                outcome, new_can, note = _evaluate_roundtrip_candidate(
+                    ent,
+                    retry_smi,
+                    disc,
+                    enable_chembl=enable_chembl,
+                    chembl_severity_threshold=chembl_severity_threshold,
+                    chembl_exempt_macrocycles=chembl_exempt_macrocycles,
+                    chembl_exempt_carbenes=chembl_exempt_carbenes,
+                    allow_coordination_complexes=allow_coordination_complexes,
+                    finding=finding,
+                )
         if outcome != "accepted":
             # Keep the original mismatch diagnosis; repair rejections must not replace it.
             logger.info(
@@ -892,11 +1058,15 @@ def _run_visual_roundtrip_check(
             continue
         if getattr(ent, "provenance_status", "unverified_valid") != "unverified_valid":
             continue
-        if mode == "unverified_risky" and not _is_roundtrip_risky_molecule(
-            ent.smiles,
-            min_chain_carbons=min_chain_carbons,
-            min_heavy_atoms=min_heavy_atoms,
-            allow_coordination_complexes=allow_coordination_complexes,
+        if (
+            mode == "unverified_risky"
+            and not _is_roundtrip_risky_molecule(
+                ent.smiles,
+                min_chain_carbons=min_chain_carbons,
+                min_heavy_atoms=min_heavy_atoms,
+                allow_coordination_complexes=allow_coordination_complexes,
+            )
+            and not _has_dative_ring_fallback_note(ent)
         ):
             continue
         rendered = _render_smiles_to_pil(
@@ -1018,7 +1188,7 @@ def _run_visual_roundtrip_check(
         _append_oracle_note(ent, note)
         ent.provenance_status = "mismatch_flagged"
         if outcome in ("invalid", "noop"):
-            # Only missing/unparseable/no-op corrections get one targeted repair attempt.
+            # Missing/unparseable/no-op corrections get one targeted repair attempt.
             repair_candidates.append((prompt_labels[cand_pos], idx, ent, disc, rendered))
 
     _run_visual_roundtrip_repair(
@@ -1165,18 +1335,19 @@ def validate_and_correct_entities(
         return entities, replacements
 
     # Initial RDKit validation pass
-    for ent in entities:
+    dative_fallback_indices: set[int] = set()
+    for idx, ent in enumerate(entities):
         orig = ent.smiles
-        if allow_coordination_complexes:
-            valid, can, err = validate_and_canonicalize(
-                orig, allow_coordination_complexes=True
-            )
-        else:
-            valid, can, err = validate_and_canonicalize(orig)
+        valid, can, err, used_dative_fallback = _validate_and_canonicalize_impl(
+            orig, allow_coordination_complexes=allow_coordination_complexes
+        )
         if valid:
             ent.smiles = can
             ent.smiles_valid = True
             ent.rdkit_error = None
+            if used_dative_fallback:
+                dative_fallback_indices.add(idx)
+                _mark_dative_ring_fallback(ent)
             if orig != can:
                 replacements[orig] = can
         else:
@@ -1198,6 +1369,9 @@ def validate_and_correct_entities(
         )
         if len(findings) != len(entities):
             findings = None
+        for idx in dative_fallback_indices:
+            if idx < len(entities):
+                _mark_dative_ring_fallback(entities[idx])
 
     # If client is provided and there are invalid SMILES or oracle mismatches, enter retry loop
     trust_drawing_reasons: dict[int, Optional[str]] = {}
@@ -1258,6 +1432,7 @@ def validate_and_correct_entities(
             attempt_tlevel = (
                 "low"
                 if is_pure_syntax_only
+                and not allow_coordination_complexes
                 and resolved_tbudget is None
                 and resolved_tlevel in ("medium", "high")
                 else resolved_tlevel

@@ -1318,6 +1318,37 @@ def test_bug063_mismatch_reload_handles_parens_colons_and_composite_element_orde
     assert loaded.mismatch_flagged_smiles == 4
 
 
+
+
+
+
+
+
+def test_coordination_prompt_rules_are_profile_gated() -> None:
+    vis = ManifestVisual(
+        id="Figure_1",
+        type="molecular_structure",
+        description="Coordination complexes",
+        panel_label="A",
+    )
+    organic_prompt, _ = compose_parse_prompt(
+        vis,
+        caption="Complexes",
+        crops_count=1,
+        visual_domain_profile="organic_molecules",
+    )
+    coordination_prompt, _ = compose_parse_prompt(
+        vis,
+        caption="Complexes",
+        crops_count=1,
+        visual_domain_profile="coordination_complexes",
+    )
+    rule = "Do not encode dashed hydrogen bonds"
+    assert rule not in organic_prompt
+    assert rule in coordination_prompt
+    assert "never duplicate `[M]` in branches" in coordination_prompt
+
+
 def test_silent_guard_detects_truncated_smiles_and_missing_panels() -> None:
     truncated_result = MolecularParseResult(
         status="success",
