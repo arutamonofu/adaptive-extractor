@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -191,6 +192,71 @@ def test_gemini_client_routes_openrouter_multimodal_and_records_cost(
     usage = client.get_all_stage_usage()["classify"]
     assert usage.calls == 1
     assert usage.cost_usd == pytest.approx(0.00042)
+
+
+@pytest.mark.unit
+def test_openrouter_safety_block_retries_once_and_succeeds(monkeypatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+
+    payloads = [
+        {
+            "choices": [{"finish_reason": "content_filter", "message": {"content": ""}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+        },
+        {
+            "choices": [{"finish_reason": "stop", "message": {"content": "recovered"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        },
+        {
+            "choices": [{"finish_reason": "safety", "message": {"content": ""}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"kind": "chart"})},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+        },
+    ]
+
+    def _post(url: str, **kwargs: Any) -> SimpleNamespace:
+        payload = payloads.pop(0)
+        return SimpleNamespace(
+            status_code=200,
+            text="ok",
+            request=None,
+            raise_for_status=lambda: None,
+            json=lambda: payload,
+        )
+
+    with (
+        patch("ae.ingestion.parsers.gemini.client.httpx.post", side_effect=_post) as mock_post,
+        patch("ae.ingestion.parsers.gemini.client.time.sleep") as mock_sleep,
+        patch("google.genai.Client"),
+    ):
+        client = GeminiClient(GeminiParserConfig(max_retries=1, retry_delay=0.0), api_key="gem-key")
+        text = client.generate_text(
+            ["hello"],
+            stage_name="parse_text",
+            model="z-ai/glm-5.3-flash",
+            provider="api",
+        )
+        assert text == "recovered"
+        assert mock_post.call_count == 2
+
+        parsed = client.generate_structured(
+            ["hello"],
+            _ClassifyDummy,
+            stage_name="classify",
+            model="z-ai/glm-5.3-flash",
+            provider="api",
+        )
+        assert parsed.kind == "chart"
+        assert mock_post.call_count == 4
+        assert mock_sleep.call_count == 2
 
 
 @pytest.mark.unit

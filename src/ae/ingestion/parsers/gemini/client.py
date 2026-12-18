@@ -88,9 +88,23 @@ _SAFETY_CATEGORIES = (
     "HARM_CATEGORY_SEXUALLY_EXPLICIT",
 )
 
+_STANDARD_SAFETY_THRESHOLDS = frozenset(
+    {
+        "OFF",
+        "BLOCK_NONE",
+        "BLOCK_ONLY_HIGH",
+        "BLOCK_MEDIUM_AND_ABOVE",
+        "BLOCK_LOW_AND_ABOVE",
+    }
+)
+
 
 class _UnsupportedSafetyThreshold(RuntimeError):
     """Internal signal that the API rejected the configured BLOCK_NONE threshold."""
+
+    def __init__(self, original_exc: Exception) -> None:
+        super().__init__(str(original_exc))
+        self.original_exc = original_exc
 
 
 class GeminiClient:
@@ -147,6 +161,10 @@ class GeminiClient:
         self._usage_lock = threading.Lock()
         self._stage_usage_by_scope: dict[str, dict[str, StageUsage]] = {}
         self._counters_by_scope: dict[str, dict[str, int]] = {}
+
+        # Thread-safe cache for a BLOCK_NONE -> BLOCK_ONLY_HIGH safety fallback
+        self._safety_lock = threading.Lock()
+        self._resolved_safety_threshold: Optional[str] = None
 
         # Thread-safe lazy initialization of the underlying Gemini SDK client
         self._client_lock = threading.Lock()
@@ -364,9 +382,32 @@ class GeminiClient:
         )
         name = getattr(raw, "name", raw)
         value = str(name or "BLOCK_NONE").strip().upper()
-        if value in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+        if value in _STANDARD_SAFETY_THRESHOLDS:
             return value
+        logger.warning(
+            "Unknown Gemini safety threshold %r; falling back to 'BLOCK_NONE'",
+            raw,
+        )
         return "BLOCK_NONE"
+
+    def _get_safety_threshold(self) -> str:
+        with self._safety_lock:
+            resolved = self._resolved_safety_threshold
+        if resolved is not None:
+            return resolved
+        return self._default_safety_threshold()
+
+    def _remember_safety_threshold_fallback(self) -> None:
+        should_log = False
+        with self._safety_lock:
+            if self._resolved_safety_threshold != "BLOCK_ONLY_HIGH":
+                self._resolved_safety_threshold = "BLOCK_ONLY_HIGH"
+                should_log = True
+        if should_log:
+            logger.warning(
+                "Gemini API rejected BLOCK_NONE safety threshold; "
+                "using BLOCK_ONLY_HIGH for subsequent requests"
+            )
 
     def _build_safety_settings(self, threshold: str) -> list[Any]:
         settings: list[Any] = []
@@ -398,12 +439,18 @@ class GeminiClient:
         res_str = media_resolution or self._default_media_resolution
         norm_res = _MEDIA_RESOLUTION_MAP.get(res_str.lower(), res_str)
 
-        threshold = (
-            str(safety_threshold).strip().upper()
+        raw_threshold = (
+            safety_threshold
             if safety_threshold is not None
-            else self._default_safety_threshold()
+            else self._get_safety_threshold()
         )
-        if threshold not in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+        name = getattr(raw_threshold, "name", raw_threshold)
+        threshold = str(name or "BLOCK_NONE").strip().upper()
+        if threshold not in _STANDARD_SAFETY_THRESHOLDS:
+            logger.warning(
+                "Unknown Gemini safety threshold %r; falling back to 'BLOCK_NONE'",
+                raw_threshold,
+            )
             threshold = "BLOCK_NONE"
         kwargs: dict[str, Any] = {
             "temperature": temp,
@@ -998,9 +1045,21 @@ class GeminiClient:
     @staticmethod
     def _is_unsupported_safety_threshold_error(exc: Exception) -> bool:
         text = str(exc).lower()
-        if "block_none" not in text and "safety" not in text:
-            return False
-        return any(token in text for token in ("not supported", "unsupported", "invalid", "rejected"))
+        validation_hint = any(
+            token in text
+            for token in (
+                "400",
+                "invalid_argument",
+                "unsupported",
+                "not supported",
+                "rejected",
+            )
+        )
+        safety_hint = any(
+            token in text
+            for token in ("block_none", "safety_settings", "safety threshold")
+        )
+        return validation_hint and safety_hint
 
     def _call_gemini_with_safety_fallback(
         self,
@@ -1008,27 +1067,64 @@ class GeminiClient:
         norm_contents: list[Any],
         config_kwargs: dict[str, Any],
     ) -> Any:
-        threshold = self._default_safety_threshold()
+        threshold = self._get_safety_threshold()
+
+        def _invoke(safety_threshold: str) -> Any:
+            config = self._build_config(
+                safety_threshold=safety_threshold, **config_kwargs
+            )
+            return self._call_with_retry(
+                model_name,
+                norm_contents,
+                config,
+                safety_threshold=safety_threshold,
+            )
+
         try:
-            config = self._build_config(safety_threshold=threshold, **config_kwargs)
+            return _invoke(threshold)
         except Exception as exc:
-            if threshold != "BLOCK_NONE" or not self._is_unsupported_safety_threshold_error(
+            if isinstance(exc, _UnsupportedSafetyThreshold):
+                if threshold != "BLOCK_NONE":
+                    raise exc.original_exc from exc.__cause__
+            elif threshold != "BLOCK_NONE" or not self._is_unsupported_safety_threshold_error(
                 exc
             ):
                 raise
-            fallback_config = self._build_config(
-                safety_threshold="BLOCK_ONLY_HIGH", **config_kwargs
-            )
-            return self._call_with_retry(model_name, norm_contents, fallback_config)
-        try:
-            return self._call_with_retry(model_name, norm_contents, config)
-        except _UnsupportedSafetyThreshold:
-            if threshold != "BLOCK_NONE":
-                raise
-            fallback_config = self._build_config(
-                safety_threshold="BLOCK_ONLY_HIGH", **config_kwargs
-            )
-            return self._call_with_retry(model_name, norm_contents, fallback_config)
+
+            try:
+                response = _invoke("BLOCK_ONLY_HIGH")
+            except _UnsupportedSafetyThreshold as fallback_exc:
+                raise fallback_exc.original_exc from fallback_exc.__cause__
+
+            self._remember_safety_threshold_fallback()
+            return response
+
+    def _call_with_safety_retry(
+        self,
+        call: Callable[[], Any],
+        *,
+        stage_name: str,
+        safety_attempts: int = 2,
+    ) -> Any:
+        for attempt in range(1, safety_attempts + 1):
+            try:
+                return call()
+            except GeminiSafetyError as exc:
+                if attempt >= safety_attempts:
+                    raise
+                delay = min(2.0, random.uniform(0.1, 0.4) * attempt)
+                logger.info(
+                    "Retrying stage '%s' after safety block in %.2fs "
+                    "(attempt %d/%d, finish_reason=%s, block_reason=%s)",
+                    stage_name,
+                    delay,
+                    attempt + 1,
+                    safety_attempts,
+                    getattr(exc, "finish_reason", None),
+                    getattr(exc, "block_reason", None),
+                )
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def _call_and_validate_gemini(
         self,
@@ -1039,30 +1135,17 @@ class GeminiClient:
         stage_name: str,
         allow_empty: bool = False,
     ) -> Any:
-        safety_attempts = 2
-        for attempt in range(1, safety_attempts + 1):
-            try:
-                response = self._call_gemini_with_safety_fallback(
-                    model_name, norm_contents, config_kwargs
-                )
-                self._record_response_usage(stage_name, response, model=model_name)
-                self._validate_response(
-                    response, stage_name=stage_name, allow_empty=allow_empty
-                )
-                return response
-            except GeminiSafetyError as exc:
-                if attempt >= safety_attempts:
-                    raise
-                delay = min(2.0, random.uniform(0.1, 0.4) * attempt)
-                logger.info(
-                    "Retrying Gemini stage '%s' after safety block in %.2fs (attempt %d/%d)",
-                    stage_name,
-                    delay,
-                    attempt + 1,
-                    safety_attempts,
-                )
-                time.sleep(delay)
-        raise AssertionError("unreachable")
+        def _call() -> Any:
+            response = self._call_gemini_with_safety_fallback(
+                model_name, norm_contents, config_kwargs
+            )
+            self._record_response_usage(stage_name, response, model=model_name)
+            self._validate_response(
+                response, stage_name=stage_name, allow_empty=allow_empty
+            )
+            return response
+
+        return self._call_with_safety_retry(_call, stage_name=stage_name)
 
     def generate_text(
         self,
@@ -1083,16 +1166,19 @@ class GeminiClient:
         model_name = model or self._default_model
         norm_contents = self._normalize_contents(contents)
         if self._normalize_provider(provider) == "openrouter":
-            text = self._call_openrouter_chat(
-                model_name=model_name,
-                norm_contents=norm_contents,
+            text = self._call_with_safety_retry(
+                lambda: self._call_openrouter_chat(
+                    model_name=model_name,
+                    norm_contents=norm_contents,
+                    stage_name=stage_name,
+                    system_instruction=system_instruction,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    media_resolution=media_resolution,
+                    thinking_level=thinking_level,
+                    thinking_budget=thinking_budget,
+                ),
                 stage_name=stage_name,
-                system_instruction=system_instruction,
-                max_output_tokens=max_output_tokens,
-                temperature=temperature,
-                media_resolution=media_resolution,
-                thinking_level=thinking_level,
-                thinking_budget=thinking_budget,
             )
             if not allow_empty and not text.strip():
                 raise GeminiEmptyResponseError(
@@ -1143,17 +1229,20 @@ class GeminiClient:
         model_name = model or self._default_model
         norm_contents = self._normalize_contents(contents)
         if self._normalize_provider(provider) == "openrouter":
-            raw_text = self._call_openrouter_chat(
-                model_name=model_name,
-                norm_contents=norm_contents,
+            raw_text = self._call_with_safety_retry(
+                lambda: self._call_openrouter_chat(
+                    model_name=model_name,
+                    norm_contents=norm_contents,
+                    stage_name=stage_name,
+                    system_instruction=system_instruction,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    media_resolution=media_resolution,
+                    thinking_level=thinking_level,
+                    thinking_budget=thinking_budget,
+                    response_schema=response_schema,
+                ),
                 stage_name=stage_name,
-                system_instruction=system_instruction,
-                max_output_tokens=max_output_tokens,
-                temperature=temperature,
-                media_resolution=media_resolution,
-                thinking_level=thinking_level,
-                thinking_budget=thinking_budget,
-                response_schema=response_schema,
             )
             if not raw_text.strip():
                 raise GeminiEmptyResponseError(
@@ -1201,7 +1290,14 @@ class GeminiClient:
     # Retry loop & Token tracking
     # ------------------------------------------------------------------
 
-    def _call_with_retry(self, model: str, contents: list, config: Any) -> Any:
+    def _call_with_retry(
+        self,
+        model: str,
+        contents: list,
+        config: Any,
+        *,
+        safety_threshold: Optional[str] = None,
+    ) -> Any:
         sdk_client = self._client
         last_exc: Exception | None = None
         total_attempts = max(1, self._max_retries)
@@ -1215,7 +1311,9 @@ class GeminiClient:
                     )
             except Exception as exc:
                 if self._is_unsupported_safety_threshold_error(exc):
-                    raise _UnsupportedSafetyThreshold(str(exc)) from exc
+                    if safety_threshold == "BLOCK_NONE":
+                        raise _UnsupportedSafetyThreshold(exc) from exc
+                    raise
                 last_exc = exc
                 logger.warning(
                     f"Gemini API call failed (attempt {attempt}/{total_attempts}): {exc}",
@@ -1414,36 +1512,63 @@ class GeminiClient:
 
         for chunk_idx, chunk_specs in enumerate(chunks, 1):
             model_name = chunk_specs[0].model or self._default_model
-            inlined_requests = []
-            for spec in chunk_specs:
-                norm_contents = [self._to_batch_part(c) for c in spec.contents]
-                cfg = self._build_config(
-                    system_instruction=spec.system_instruction,
-                    temperature=spec.temperature,
-                    max_output_tokens=spec.max_output_tokens,
-                    media_resolution=spec.media_resolution,
-                    thinking_level=spec.thinking_level,
-                    thinking_budget=spec.thinking_budget,
-                    response_schema=spec.response_schema,
-                )
-                inlined_requests.append(
-                    types.InlinedRequest(
-                        model=spec.model or model_name,
-                        contents=norm_contents,
-                        metadata={"key": spec.key},
-                        config=cfg,
-                    )
-                )
+            threshold = self._get_safety_threshold()
 
+            def _build_chunk_requests(safety_threshold: str) -> list[Any]:
+                requests = []
+                for spec in chunk_specs:
+                    norm_contents = [self._to_batch_part(c) for c in spec.contents]
+                    cfg = self._build_config(
+                        system_instruction=spec.system_instruction,
+                        temperature=spec.temperature,
+                        max_output_tokens=spec.max_output_tokens,
+                        media_resolution=spec.media_resolution,
+                        thinking_level=spec.thinking_level,
+                        thinking_budget=spec.thinking_budget,
+                        response_schema=spec.response_schema,
+                        safety_threshold=safety_threshold,
+                    )
+                    requests.append(
+                        types.InlinedRequest(
+                            model=spec.model or model_name,
+                            contents=norm_contents,
+                            metadata={"key": spec.key},
+                            config=cfg,
+                        )
+                    )
+                return requests
+
+            inlined_requests = _build_chunk_requests(threshold)
             logger.info(
                 f"Submitting Gemini Batch job '{display_name}' chunk {chunk_idx}/{len(chunks)} "
                 f"({len(chunk_specs)} requests, model={model_name})..."
             )
-            job = self._client.batches.create(
-                model=model_name,
-                src=inlined_requests,
-                config=types.CreateBatchJobConfig(display_name=f"{display_name}-{chunk_idx}"),
-            )
+            try:
+                job = self._client.batches.create(
+                    model=model_name,
+                    src=inlined_requests,
+                    config=types.CreateBatchJobConfig(
+                        display_name=f"{display_name}-{chunk_idx}"
+                    ),
+                )
+            except Exception as exc:
+                if threshold != "BLOCK_NONE" or not self._is_unsupported_safety_threshold_error(
+                    exc
+                ):
+                    raise
+
+                fallback_requests = _build_chunk_requests("BLOCK_ONLY_HIGH")
+                try:
+                    job = self._client.batches.create(
+                        model=model_name,
+                        src=fallback_requests,
+                        config=types.CreateBatchJobConfig(
+                            display_name=f"{display_name}-{chunk_idx}"
+                        ),
+                    )
+                except _UnsupportedSafetyThreshold as fallback_exc:
+                    raise fallback_exc.original_exc from fallback_exc.__cause__
+                self._remember_safety_threshold_fallback()
 
             deadline = time.monotonic() + timeout_s
             while True:

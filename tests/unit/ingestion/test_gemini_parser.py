@@ -1629,6 +1629,71 @@ def test_client_build_config_passes_scientific_safety_settings():
     assert fallback_thresholds == {"BLOCK_ONLY_HIGH"}
 
 
+class _SafetyThresholdConfig(GeminiParserConfig):
+    safety_block_threshold: str = "BLOCK_NONE"
+
+
+def _safety_thresholds_from_config(cfg) -> set[str]:
+    return {
+        getattr(getattr(item, "threshold", None), "name", str(getattr(item, "threshold", item)))
+        for item in cfg.safety_settings
+    }
+
+
+def test_client_build_config_passes_block_medium_and_above_safety_settings():
+    client = GeminiClient(
+        _SafetyThresholdConfig(safety_block_threshold="BLOCK_MEDIUM_AND_ABOVE"),
+        api_key="test_key",
+    )
+    assert client._default_safety_threshold() == "BLOCK_MEDIUM_AND_ABOVE"
+
+    cfg = client._build_config()
+    assert len(cfg.safety_settings) == 4
+    assert _safety_thresholds_from_config(cfg) == {"BLOCK_MEDIUM_AND_ABOVE"}
+
+
+@pytest.mark.parametrize(
+    "threshold",
+    [
+        "OFF",
+        "BLOCK_NONE",
+        "BLOCK_ONLY_HIGH",
+        "BLOCK_MEDIUM_AND_ABOVE",
+        "BLOCK_LOW_AND_ABOVE",
+    ],
+)
+def test_client_default_safety_threshold_supports_standard_values(threshold):
+    client = GeminiClient(
+        _SafetyThresholdConfig(safety_block_threshold=threshold),
+        api_key="test_key",
+    )
+    assert client._default_safety_threshold() == threshold
+    assert _safety_thresholds_from_config(client._build_config()) == {threshold}
+
+
+def test_client_unknown_safety_threshold_warns_and_falls_back_to_block_none(caplog):
+    client = GeminiClient(
+        _SafetyThresholdConfig(safety_block_threshold="BLOCK_SOMETHING_UNKNOWN"),
+        api_key="test_key",
+    )
+
+    with caplog.at_level("WARNING", logger="ae.ingestion.parsers.gemini.client"):
+        assert client._default_safety_threshold() == "BLOCK_NONE"
+    assert any(
+        "BLOCK_SOMETHING_UNKNOWN" in rec.getMessage() and "BLOCK_NONE" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="ae.ingestion.parsers.gemini.client"):
+        cfg = client._build_config(safety_threshold="ANOTHER_UNKNOWN")
+    assert _safety_thresholds_from_config(cfg) == {"BLOCK_NONE"}
+    assert any(
+        "ANOTHER_UNKNOWN" in rec.getMessage() and "BLOCK_NONE" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
 def test_client_validate_response_logs_safety_ratings_and_adds_summary(caplog):
     client = GeminiClient(GeminiParserConfig(), api_key="test_key")
     resp = _gemini_response(
@@ -1717,3 +1782,156 @@ def test_client_falls_back_to_block_only_high_when_block_none_rejected(monkeypat
     second = {getattr(x.threshold, "name", str(x.threshold)) for x in seen_configs[1].safety_settings}
     assert first == {"BLOCK_NONE"}
     assert second == {"BLOCK_ONLY_HIGH"}
+
+
+def _config_threshold(config) -> str:
+    values = {
+        getattr(x.threshold, "name", str(x.threshold)) for x in config.safety_settings
+    }
+    assert len(values) == 1, f"Expected single safety threshold, got {values}"
+    return next(iter(values))
+
+
+class _BlockOnlyHighConfig(GeminiParserConfig):
+    safety_block_threshold: str = "BLOCK_ONLY_HIGH"
+
+
+def test_client_block_only_high_does_not_leak_private_safety_exception():
+    from ae.ingestion.parsers.gemini.client import _UnsupportedSafetyThreshold
+
+    client = GeminiClient(_BlockOnlyHighConfig(max_retries=1, retry_delay=0.0), api_key="test_key")
+    sdk = MagicMock()
+    seen_configs = []
+
+    def _generate_content(*, model, contents, config):
+        seen_configs.append(config)
+        raise ValueError(
+            "400 INVALID_ARGUMENT: safety_settings threshold BLOCK_ONLY_HIGH is not supported"
+        )
+
+    sdk.models.generate_content.side_effect = _generate_content
+    client._client = sdk
+
+    with pytest.raises(ValueError) as exc_info:
+        client.generate_text(["content"], stage_name="extract")
+
+    assert not isinstance(exc_info.value, _UnsupportedSafetyThreshold)
+    assert len(seen_configs) == 1
+    assert _config_threshold(seen_configs[0]) == "BLOCK_ONLY_HIGH"
+    assert client._resolved_safety_threshold is None
+
+
+def test_client_caches_block_only_high_fallback_between_calls(monkeypatch, caplog):
+    client = GeminiClient(
+        GeminiParserConfig(max_retries=1, retry_delay=0.0), api_key="test_key"
+    )
+    sdk = MagicMock()
+    seen_thresholds = []
+
+    def _generate_content(*, model, contents, config):
+        threshold = _config_threshold(config)
+        seen_thresholds.append(threshold)
+        if threshold == "BLOCK_NONE":
+            raise ValueError("400 INVALID_ARGUMENT: safety_settings BLOCK_NONE rejected")
+        return _gemini_response(finish_reason="STOP", text="ok")
+
+    sdk.models.generate_content.side_effect = _generate_content
+    client._client = sdk
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    with caplog.at_level("WARNING"):
+        first = client.generate_text(["first"], stage_name="extract")
+        second = client.generate_text(["second"], stage_name="extract")
+
+    assert first == "ok"
+    assert second == "ok"
+    assert seen_thresholds == ["BLOCK_NONE", "BLOCK_ONLY_HIGH", "BLOCK_ONLY_HIGH"]
+    assert client._resolved_safety_threshold == "BLOCK_ONLY_HIGH"
+    fallback_warnings = [
+        rec
+        for rec in caplog.records
+        if "BLOCK_NONE" in rec.getMessage() and "BLOCK_ONLY_HIGH" in rec.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
+
+
+def test_client_non_safety_400_uses_normal_error_path(monkeypatch):
+    from ae.ingestion.parsers.gemini.client import _UnsupportedSafetyThreshold
+
+    client = GeminiClient(
+        GeminiParserConfig(max_retries=1, retry_delay=0.0), api_key="test_key"
+    )
+    sdk = MagicMock()
+    seen_thresholds = []
+
+    def _generate_content(*, model, contents, config):
+        seen_thresholds.append(_config_threshold(config))
+        raise ValueError("400 INVALID_ARGUMENT: request field is invalid")
+
+    sdk.models.generate_content.side_effect = _generate_content
+    client._client = sdk
+    monkeypatch.setattr("ae.ingestion.parsers.gemini.client.time.sleep", lambda _s: None)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        client.generate_text(["content"], stage_name="extract")
+
+    assert not isinstance(exc_info.value, _UnsupportedSafetyThreshold)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert seen_thresholds == ["BLOCK_NONE"]
+    assert client._resolved_safety_threshold is None
+
+
+def test_client_safety_threshold_matcher_is_narrow():
+    from ae.ingestion.parsers.gemini.client import GeminiClient as _GeminiClient
+
+    assert not _GeminiClient._is_unsupported_safety_threshold_error(
+        ValueError("invalid safety argument")
+    )
+    assert _GeminiClient._is_unsupported_safety_threshold_error(
+        ValueError("400 INVALID_ARGUMENT: safety_settings rejected")
+    )
+    assert not _GeminiClient._is_unsupported_safety_threshold_error(
+        ValueError("400 INVALID_ARGUMENT: request field is invalid")
+    )
+
+
+def test_client_run_batch_requests_falls_back_to_block_only_high(caplog):
+    from ae.ingestion.parsers.gemini.client import BatchRequestSpec
+
+    client = GeminiClient(
+        GeminiParserConfig(max_retries=1, retry_delay=0.0), api_key="test_key"
+    )
+    sdk = MagicMock()
+    created_thresholds = []
+
+    def _create(*, model, src, config):
+        created_thresholds.append([_config_threshold(req.config) for req in src])
+        if len(created_thresholds) == 1:
+            raise ValueError("400 INVALID_ARGUMENT: safety_settings BLOCK_NONE rejected")
+        job = MagicMock()
+        job.state = "JOB_STATE_SUCCEEDED"
+        job.name = "jobs/1"
+        job.dest.file_name = None
+        inlined = MagicMock()
+        inlined.error = None
+        inlined.response = _gemini_response(finish_reason="STOP", text="ok")
+        job.dest.inlined_responses = [inlined]
+        return job
+
+    sdk.batches.create.side_effect = _create
+    client._client = sdk
+    spec = BatchRequestSpec(key="k1", contents=["hello"], stage_name="extract")
+
+    with caplog.at_level("WARNING"):
+        results = client.run_batch_requests([spec], poll_interval=0.0, timeout_s=1.0)
+
+    assert created_thresholds == [["BLOCK_NONE"], ["BLOCK_ONLY_HIGH"]]
+    assert results["k1"].text == "ok"
+    assert results["k1"].error is None
+    assert client._resolved_safety_threshold == "BLOCK_ONLY_HIGH"
+    fallback_warnings = [
+        rec
+        for rec in caplog.records
+        if "BLOCK_NONE" in rec.getMessage() and "BLOCK_ONLY_HIGH" in rec.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
