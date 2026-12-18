@@ -918,6 +918,8 @@ def test_silent_guard_detects_real_missing_panel_with_typographic_dash() -> None
         ("Panels A-C", set("ABC")),
         ("Figure 3: A\u2013D", set("ABCD")),
         ("[A\u2013D]", set("ABCD")),
+        ("(A\u2013C)", set("ABC")),
+        ("Figure 1 (A\u2013L)", set("ABCDEFGHIJKL")),
     ],
 )
 def test_silent_guard_detects_panel_ranges_in_anchored_and_bracket_forms(
@@ -951,6 +953,9 @@ def test_silent_guard_detects_panel_ranges_in_anchored_and_bracket_forms(
         "Complex M-O",
         "Complexes with (C\u2013N) and (C\u2013O) chelates",
         "(M\u2013O)",
+        "(C\u2013N)",
+        "(A\u2013T)",
+        "(A\u2013U)",
         "Figure 3 (E\u2013A)",
         "PanelsA-C",
     ],

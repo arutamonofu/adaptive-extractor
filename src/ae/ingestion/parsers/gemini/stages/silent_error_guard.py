@@ -394,6 +394,7 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
     labels: set[str] = set()
     for text in (caption or "", description or ""):
         for match in _PANEL_RANGE_RE.finditer(text):
+            is_anchored = match.group(1) is not None
             start = ord(match.group(1) or match.group(3))
             end = ord(match.group(2) or match.group(4))
             # Panel ranges start at A; this filters chemical bond notation such as
@@ -403,7 +404,10 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
             if end <= start:
                 continue
             size = end - start + 1
-            if 3 <= size <= 26:
+            # Unanchored bracketed ranges are capped to avoid base pairs such as
+            # "(A-T)" / "(A-U)" while keeping anchored ranges like "Figure 1 (A-L)".
+            max_size = 26 if is_anchored else 10
+            if 3 <= size <= max_size:
                 labels.update(chr(code) for code in range(start, end + 1))
     return labels
 
