@@ -1078,6 +1078,15 @@ def _run_visual_roundtrip_repair(
             f"suspected discrepancy: {disc} "
             f"(comparison render image #{i + 1} attached after source crop(s))."
         )
+    coordination_change_clause = (
+        ", coordination bonds to the metal" if allow_coordination_complexes else ""
+    )
+    coordination_keep_sentence = (
+        " When coordination complexes are allowed, you MUST keep the metal atom "
+        "and its coordination sphere."
+        if allow_coordination_complexes
+        else ""
+    )
     prompt = (
         "Visual Round-Trip Targeted Repair (ViCoR follow-up):\n"
         "The initial round-trip comparison flagged the structures below as not matching the "
@@ -1085,12 +1094,14 @@ def _run_visual_roundtrip_repair(
         "Re-inspect the ORIGINAL figure crop(s) directly. The `suspected_discrepancy` is only "
         "a hypothesis: verify it against the drawing before changing anything.\n"
         "Change ONLY the structural elements (bonds, rings, chain lengths, heteroatoms, "
-        "explicit NH/OH hydrogens on donor atoms, coordination bonds to the metal) that "
-        "genuinely contradict the original drawing. Do not break fragments that are already "
-        "correct.\n"
+        "explicit NH/OH hydrogens on donor atoms"
+        + coordination_change_clause
+        + ") that genuinely contradict the original drawing. Do not break fragments that are "
+        "already correct.\n"
         "Return a valid canonical SMILES in `corrected_smiles` for each repaired item, or "
-        "null if the structure cannot be reliably repaired. When coordination complexes are "
-        "allowed, you MUST keep the metal atom and its coordination sphere.\n"
+        "null if the structure cannot be reliably repaired."
+        + coordination_keep_sentence
+        + "\n"
         + "\n".join(desc_lines)
         + (
             "\nReturn JSON with `items`: for each label provide `corrected_smiles` and an "

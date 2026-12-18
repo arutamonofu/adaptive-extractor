@@ -2528,6 +2528,56 @@ def test_visual_roundtrip_empty_label_matches_syntax_retry(tmp_path) -> None:
     assert "- Label '[#1]':" in retry_prompt
 
 
+def test_visual_roundtrip_repair_prompt_excludes_coordination_when_disabled() -> None:
+    ent = ChemicalEntity(label="cmpd-1", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(items=[])
+
+    rdkit_validation._run_visual_roundtrip_repair(
+        [("cmpd-1", 0, ent, "chain length mismatch", object())],
+        [],
+        client,
+        {},
+        gen_kwargs={},
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=False,
+        findings=None,
+    )
+
+    prompt = client.generate_structured.call_args.args[0][-1]
+    assert "coordination" not in prompt
+    assert "metal" not in prompt
+    assert "coordination sphere" not in prompt
+    assert "explicit NH/OH hydrogens on donor atoms) that genuinely contradict" in prompt
+
+
+def test_visual_roundtrip_repair_prompt_includes_coordination_when_enabled() -> None:
+    ent = ChemicalEntity(label="cmpd-1", smiles="CCCO", smiles_valid=True)
+    client = MagicMock()
+    client.generate_structured.return_value = VisualRoundTripResponse(items=[])
+
+    rdkit_validation._run_visual_roundtrip_repair(
+        [("cmpd-1", 0, ent, "chain length mismatch", object())],
+        [],
+        client,
+        {},
+        gen_kwargs={},
+        enable_chembl=False,
+        chembl_severity_threshold=5,
+        chembl_exempt_macrocycles=False,
+        chembl_exempt_carbenes=False,
+        allow_coordination_complexes=True,
+        findings=None,
+    )
+
+    prompt = client.generate_structured.call_args.args[0][-1]
+    assert ", coordination bonds to the metal" in prompt
+    assert "MUST keep the metal atom and its coordination sphere" in prompt
+
+
 def test_rdkit_correction_empty_label_uses_bracket_prompt_and_matches() -> None:
     client = MagicMock()
     client.generate_structured.return_value = SmilesCorrectionResponse(
