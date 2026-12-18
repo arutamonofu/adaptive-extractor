@@ -997,6 +997,9 @@ _BORDER_TOUCH_EXTRA_PADDING_FACTOR = 0.5
 _BORDER_TOUCH_MIN_MARGIN_PT = 1.0
 _BORDER_TOUCH_SAFETY_GAP_PT = 1.0
 _BORDER_TOUCH_MIN_EXPAND_PT = 0.25
+_BORDER_TOUCH_MAX_ITERATIONS = 3
+_BORDER_TOUCH_MICRO_STEP_PT = 0.5
+_BORDER_TOUCH_PARTIAL_OVERLAP_MAX_FRACTION = 0.5
 
 
 def _pixmap_to_pil(pix: Any) -> Image.Image:
@@ -1079,6 +1082,89 @@ def _normalized_box_to_rect(
     )
 
 
+def _is_partial_sibling_overlap(
+    sibling: fitz.Rect,
+    clip_rect: fitz.Rect,
+    side: str,
+) -> bool:
+    """Return True when a blocking sibling only partially overlaps the crop edge.
+
+    A sibling that covers the full perpendicular span of the side, or that already
+    intrudes deeply into the crop along the expansion axis, remains a hard blocker.
+    Partially overlapping neighbours can be probed with a bounded micro-step.
+    """
+    eps = 0.01
+    if side in ("left", "right"):
+        perp_span = clip_rect.height
+        perp_overlap = max(
+            0.0, min(sibling.y1, clip_rect.y1) - max(sibling.y0, clip_rect.y0)
+        )
+        axis_span = clip_rect.width
+        axis_overlap = max(
+            0.0, min(sibling.x1, clip_rect.x1) - max(sibling.x0, clip_rect.x0)
+        )
+    else:
+        perp_span = clip_rect.width
+        perp_overlap = max(
+            0.0, min(sibling.x1, clip_rect.x1) - max(sibling.x0, clip_rect.x0)
+        )
+        axis_span = clip_rect.height
+        axis_overlap = max(
+            0.0, min(sibling.y1, clip_rect.y1) - max(sibling.y0, clip_rect.y0)
+        )
+    if perp_span <= eps or axis_span <= eps:
+        return False
+    if perp_overlap <= eps or axis_overlap <= eps:
+        return False
+    if perp_overlap >= perp_span - eps:
+        return False
+    return axis_overlap < axis_span * _BORDER_TOUCH_PARTIAL_OVERLAP_MAX_FRACTION - eps
+
+
+def _initial_element_crop_rect(
+    part_rect: fitz.Rect,
+    page_rect: fitz.Rect,
+    sibling_rects: list[fitz.Rect],
+    *,
+    pad_x: float,
+    pad_y: float,
+) -> fitz.Rect:
+    """Compute initial padded crop rect without entering non-overlapping sibling boxes.
+
+    Each side may expand by ``pad_x``/``pad_y`` at most up to the midpoint of the gap
+    to the nearest non-overlapping sibling on that axis.
+    """
+    eps = 0.01
+    x0 = max(page_rect.x0, part_rect.x0 - pad_x)
+    y0 = max(page_rect.y0, part_rect.y0 - pad_y)
+    x1 = min(page_rect.x1, part_rect.x1 + pad_x)
+    y1 = min(page_rect.y1, part_rect.y1 + pad_y)
+
+    def _y_overlap(sib: fitz.Rect) -> bool:
+        return sib.y1 > part_rect.y0 + eps and sib.y0 < part_rect.y1 - eps
+
+    def _x_overlap(sib: fitz.Rect) -> bool:
+        return sib.x1 > part_rect.x0 + eps and sib.x0 < part_rect.x1 - eps
+
+    for sib in sibling_rects:
+        if _y_overlap(sib):
+            if sib.x1 <= part_rect.x0 + eps:
+                midpoint = (sib.x1 + part_rect.x0) / 2.0
+                x0 = min(part_rect.x0, max(x0, midpoint))
+            if sib.x0 >= part_rect.x1 - eps:
+                midpoint = (part_rect.x1 + sib.x0) / 2.0
+                x1 = max(part_rect.x1, min(x1, midpoint))
+        if _x_overlap(sib):
+            if sib.y1 <= part_rect.y0 + eps:
+                midpoint = (sib.y1 + part_rect.y0) / 2.0
+                y0 = min(part_rect.y0, max(y0, midpoint))
+            if sib.y0 >= part_rect.y1 - eps:
+                midpoint = (part_rect.y1 + sib.y0) / 2.0
+                y1 = max(part_rect.y1, min(y1, midpoint))
+
+    return fitz.Rect(x0, y0, x1, y1)
+
+
 def _expand_clip_rect_for_border_touch(
     clip_rect: fitz.Rect,
     parent_rect: fitz.Rect,
@@ -1088,10 +1174,11 @@ def _expand_clip_rect_for_border_touch(
     expand_x: float,
     expand_y: float,
 ) -> tuple[fitz.Rect, dict[str, str]]:
-    """One-shot expansion of touched sides, clipped to parent and stopped before siblings."""
+    """Expand touched sides one step, clipped to parent and stopped before siblings."""
     eps = 0.01
     min_expand = _BORDER_TOUCH_MIN_EXPAND_PT
     safety = _BORDER_TOUCH_SAFETY_GAP_PT
+    micro_step = min(max(expand_x, expand_y, 0.0), _BORDER_TOUCH_MICRO_STEP_PT)
     x0, y0, x1, y1 = clip_rect.x0, clip_rect.y0, clip_rect.x1, clip_rect.y1
     statuses: dict[str, str] = {}
 
@@ -1119,7 +1206,17 @@ def _expand_clip_rect_for_border_touch(
                 candidate = limit
                 sibling_clipped = True
         if candidate >= clip_rect.x0 - min_expand:
-            if blockers:
+            micro_candidate = None
+            if blockers and any(
+                _is_partial_sibling_overlap(sib, clip_rect, "left") for sib in blockers
+            ):
+                micro_candidate = max(parent_rect.x0, clip_rect.x0 - micro_step)
+                if micro_candidate >= clip_rect.x0 - eps:
+                    micro_candidate = None
+            if micro_candidate is not None:
+                x0 = micro_candidate
+                statuses["left"] = "expanded_micro_step"
+            elif blockers:
                 statuses["left"] = "blocked_by_sibling"
             elif bounds_clipped or raw >= clip_rect.x0 - min_expand:
                 statuses["left"] = "blocked_by_bounds"
@@ -1152,7 +1249,17 @@ def _expand_clip_rect_for_border_touch(
                 candidate = limit
                 sibling_clipped = True
         if candidate <= clip_rect.x1 + min_expand:
-            if blockers:
+            micro_candidate = None
+            if blockers and any(
+                _is_partial_sibling_overlap(sib, clip_rect, "right") for sib in blockers
+            ):
+                micro_candidate = min(parent_rect.x1, clip_rect.x1 + micro_step)
+                if micro_candidate <= clip_rect.x1 + eps:
+                    micro_candidate = None
+            if micro_candidate is not None:
+                x1 = micro_candidate
+                statuses["right"] = "expanded_micro_step"
+            elif blockers:
                 statuses["right"] = "blocked_by_sibling"
             elif bounds_clipped or raw <= clip_rect.x1 + min_expand:
                 statuses["right"] = "blocked_by_bounds"
@@ -1185,7 +1292,17 @@ def _expand_clip_rect_for_border_touch(
                 candidate = limit
                 sibling_clipped = True
         if candidate >= clip_rect.y0 - min_expand:
-            if blockers:
+            micro_candidate = None
+            if blockers and any(
+                _is_partial_sibling_overlap(sib, clip_rect, "top") for sib in blockers
+            ):
+                micro_candidate = max(parent_rect.y0, clip_rect.y0 - micro_step)
+                if micro_candidate >= clip_rect.y0 - eps:
+                    micro_candidate = None
+            if micro_candidate is not None:
+                y0 = micro_candidate
+                statuses["top"] = "expanded_micro_step"
+            elif blockers:
                 statuses["top"] = "blocked_by_sibling"
             elif bounds_clipped or raw >= clip_rect.y0 - min_expand:
                 statuses["top"] = "blocked_by_bounds"
@@ -1218,7 +1335,17 @@ def _expand_clip_rect_for_border_touch(
                 candidate = limit
                 sibling_clipped = True
         if candidate <= clip_rect.y1 + min_expand:
-            if blockers:
+            micro_candidate = None
+            if blockers and any(
+                _is_partial_sibling_overlap(sib, clip_rect, "bottom") for sib in blockers
+            ):
+                micro_candidate = min(parent_rect.y1, clip_rect.y1 + micro_step)
+                if micro_candidate <= clip_rect.y1 + eps:
+                    micro_candidate = None
+            if micro_candidate is not None:
+                y1 = micro_candidate
+                statuses["bottom"] = "expanded_micro_step"
+            elif blockers:
                 statuses["bottom"] = "blocked_by_sibling"
             elif bounds_clipped or raw <= clip_rect.y1 + min_expand:
                 statuses["bottom"] = "blocked_by_bounds"
@@ -1323,13 +1450,20 @@ def crop_elements(
                 part_x1 = visual_clip_rect.x0 + (xmax / 1000.0) * width_pt
                 part_y1 = visual_clip_rect.y0 + (ymax / 1000.0) * height_pt
 
+                part_rect = fitz.Rect(part_x0, part_y0, part_x1, part_y1)
+                sibling_rects = [
+                    rect
+                    for sib_id, sib_part_idx, rect in sibling_parts
+                    if not (sib_id == box.id and sib_part_idx == part_idx)
+                ]
                 pad_x = pad_ratio * (part_x1 - part_x0)
                 pad_y = pad_ratio * (part_y1 - part_y0)
-                clip_rect = fitz.Rect(
-                    max(page.rect.x0, part_x0 - pad_x),
-                    max(page.rect.y0, part_y0 - pad_y),
-                    min(page.rect.x1, part_x1 + pad_x),
-                    min(page.rect.y1, part_y1 + pad_y),
+                clip_rect = _initial_element_crop_rect(
+                    part_rect,
+                    page.rect,
+                    sibling_rects,
+                    pad_x=pad_x,
+                    pad_y=pad_y,
                 )
                 if clip_rect.is_empty or clip_rect.width < 1.0 or clip_rect.height < 1.0:
                     logger.warning(
@@ -1345,11 +1479,10 @@ def crop_elements(
                     pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
                     touches = detect_border_touch(pix)
                     if any(touches.values()):
-                        sibling_rects = [
-                            rect
-                            for sib_id, sib_part_idx, rect in sibling_parts
-                            if not (sib_id == box.id and sib_part_idx == part_idx)
-                        ]
+                        original_rect = fitz.Rect(clip_rect)
+                        original_touching_sides = sorted(
+                            side for side, touched in touches.items() if touched
+                        )
                         expand_x = max(
                             pad_x * _BORDER_TOUCH_EXTRA_PADDING_FACTOR,
                             _BORDER_TOUCH_MIN_MARGIN_PT,
@@ -1358,27 +1491,55 @@ def crop_elements(
                             pad_y * _BORDER_TOUCH_EXTRA_PADDING_FACTOR,
                             _BORDER_TOUCH_MIN_MARGIN_PT,
                         )
-                        expanded_rect, statuses = _expand_clip_rect_for_border_touch(
-                            clip_rect,
-                            parent_rect,
-                            sibling_rects,
-                            touches,
-                            expand_x=expand_x,
-                            expand_y=expand_y,
-                        )
+                        step_expand_x = expand_x / _BORDER_TOUCH_MAX_ITERATIONS
+                        step_expand_y = expand_y / _BORDER_TOUCH_MAX_ITERATIONS
+                        statuses: dict[str, str] = {}
+                        terminal_sides: set[str] = set()
+                        iterations = 0
+                        for _ in range(_BORDER_TOUCH_MAX_ITERATIONS):
+                            active_touches = {
+                                side: touched
+                                for side, touched in touches.items()
+                                if touched and side not in terminal_sides
+                            }
+                            if not any(active_touches.values()):
+                                break
+                            expanded_rect, step_statuses = _expand_clip_rect_for_border_touch(
+                                clip_rect,
+                                parent_rect,
+                                sibling_rects,
+                                active_touches,
+                                expand_x=step_expand_x,
+                                expand_y=step_expand_y,
+                            )
+                            iterations += 1
+                            for side, status in step_statuses.items():
+                                statuses[side] = status
+                                if not status.startswith("expanded"):
+                                    terminal_sides.add(side)
+                            if expanded_rect == clip_rect:
+                                break
+                            clip_rect = expanded_rect
+                            target_dpi = _compute_target_dpi(
+                                clip_rect, crop_cfg, default_base_dpi=400
+                            )
+                            pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
+                            touches = detect_border_touch(pix)
                         event = {
                             "element_id": box.id,
                             "part": part_idx,
                             "crop_file": crop_file.name,
-                            "touching_sides": sorted(
+                            "touching_sides": original_touching_sides,
+                            "statuses": statuses,
+                            "iterations": iterations,
+                            "residual_touching_sides": sorted(
                                 side for side, touched in touches.items() if touched
                             ),
-                            "statuses": statuses,
-                            "original_rect": [round(v, 2) for v in clip_rect],
-                            "final_rect": [round(v, 2) for v in expanded_rect],
+                            "original_rect": [round(v, 2) for v in original_rect],
+                            "final_rect": [round(v, 2) for v in clip_rect],
                         }
                         border_touch_events.append(event)
-                        for side in event["touching_sides"]:
+                        for side in original_touching_sides:
                             status = statuses.get(side, "unknown")
                             if status.startswith("expanded"):
                                 logger.info(
@@ -1388,12 +1549,6 @@ def crop_elements(
                                 logger.warning(
                                     f"border_touch {crop_file.name}: side={side} status={status}"
                                 )
-                        if expanded_rect != clip_rect:
-                            clip_rect = expanded_rect
-                            target_dpi = _compute_target_dpi(
-                                clip_rect, crop_cfg, default_base_dpi=400
-                            )
-                            pix = page.get_pixmap(dpi=target_dpi, clip=clip_rect)
                     pix.save(str(crop_file))
 
                 crops_for_elem.append(crop_file)

@@ -38,6 +38,7 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
 from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_to_pil
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     _expand_clip_rect_for_border_touch,
+    _initial_element_crop_rect,
     compute_crop_rect_and_dpi,
     crop_elements,
     decompose_visual,
@@ -143,6 +144,123 @@ def test_expand_clip_rect_respects_sibling_and_parent_bounds() -> None:
     )
     assert blocked == clip
     assert statuses_blocked["left"] == "blocked_by_sibling"
+
+    # A shallow/partial overlap with confirmed ink allows only a bounded micro-step.
+    partial_sibling = fitz.Rect(115, 140, 130, 150)
+    micro, statuses_micro = _expand_clip_rect_for_border_touch(
+        clip,
+        parent,
+        [partial_sibling],
+        touches,
+        expand_x=10.0,
+        expand_y=10.0,
+    )
+    assert statuses_micro["left"] == "expanded_micro_step"
+    assert clip.x0 - 0.5 <= micro.x0 < clip.x0
+
+
+def test_initial_element_padding_capped_at_sibling_gap_midpoint() -> None:
+    part = fitz.Rect(100, 100, 200, 200)
+    page = fitz.Rect(0, 0, 400, 400)
+    right_sib = fitz.Rect(220, 100, 300, 200)  # gap 20 -> midpoint 210
+    bottom_sib = fitz.Rect(100, 210, 200, 300)  # gap 10 -> midpoint 205
+    diagonal_far = fitz.Rect(260, 260, 300, 300)  # diagonal, must not constrain
+
+    rect = _initial_element_crop_rect(
+        part,
+        page,
+        [right_sib, bottom_sib, diagonal_far],
+        pad_x=30.0,
+        pad_y=30.0,
+    )
+    assert rect.x0 == 70.0
+    assert rect.y0 == 70.0
+    assert rect.x1 == 210.0  # capped at midpoint, not 230 (would enter right sibling)
+    assert rect.y1 == 205.0  # capped at midpoint, not 230 (would enter bottom sibling)
+    assert not rect.intersects(right_sib)
+    assert not rect.intersects(bottom_sib)
+
+    # Overlapping siblings are not treated as non-overlapping gap neighbors.
+    overlapping = fitz.Rect(180, 100, 230, 200)
+    rect_overlap = _initial_element_crop_rect(
+        part, page, [overlapping], pad_x=10.0, pad_y=10.0
+    )
+    assert rect_overlap.x1 == 210.0
+
+
+def test_crop_elements_iterative_border_touch_stops_and_caps_at_three_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = _make_border_touch_pdf(tmp_path)
+    cfg = _cfg()
+    visual_clip_rect = fitz.Rect(0, 0, 300, 300)
+    box = VisualBox(id="elem_1", box_2d=[400, 400, 600, 600], found=True)
+
+    # Stop as soon as ink no longer touches: initial detect + 2 re-detects, 2 short steps.
+    call_count = {"n": 0}
+
+    def _fake_detect_stop(_img):
+        call_count["n"] += 1
+        touched = call_count["n"] <= 2
+        return {"top": False, "bottom": False, "left": touched, "right": False}
+
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements."
+        "detect_border_touch",
+        _fake_detect_stop,
+    )
+    artifacts_stop = ArtifactManager("iter_stop", base_dir=tmp_path / "out")
+    crop_elements(
+        pdf_path,
+        "Figure_Stop",
+        1,
+        visual_clip_rect,
+        [box],
+        artifacts_stop,
+        cfg,
+    )
+    assert call_count["n"] == 3
+    meta_stop = artifacts_stop.load_json(
+        artifacts_stop.debug_dir / "Figure_Stop_border_touch.json"
+    )
+    event_stop = meta_stop["events"][0]
+    assert event_stop["iterations"] == 2
+    assert event_stop["statuses"]["left"].startswith("expanded")
+    assert event_stop["original_rect"][0] - event_stop["final_rect"][0] == pytest.approx(
+        1.0, abs=0.05
+    )
+
+    # Persistent touch reaches the 3-step limit (initial detect + 3 re-detects).
+    limit_count = {"n": 0}
+
+    def _fake_detect_always(_img):
+        limit_count["n"] += 1
+        return {"top": False, "bottom": False, "left": True, "right": False}
+
+    monkeypatch.setattr(
+        "ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements."
+        "detect_border_touch",
+        _fake_detect_always,
+    )
+    artifacts_limit = ArtifactManager("iter_limit", base_dir=tmp_path / "out")
+    crop_elements(
+        pdf_path,
+        "Figure_Limit",
+        1,
+        visual_clip_rect,
+        [box],
+        artifacts_limit,
+        cfg,
+    )
+    assert limit_count["n"] == 4
+    meta_limit = artifacts_limit.load_json(
+        artifacts_limit.debug_dir / "Figure_Limit_border_touch.json"
+    )
+    event_limit = meta_limit["events"][0]
+    assert event_limit["iterations"] == 3
+    assert event_limit["original_rect"][0] - event_limit["final_rect"][0] == pytest.approx(
+        1.5, abs=0.05
+    )
 
 
 def test_decompose_visual_retries_composite_with_empty_elements(tmp_path: Path) -> None:
