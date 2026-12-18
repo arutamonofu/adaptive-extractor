@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from ae.core.schema.domain_validators.chemistry import (
     RDKIT_CAPTURE_LOCK,
+    _NON_METAL_ATOMIC_NUMS,
     _has_coordination_metal_atom,
     _has_metal_atom,
     ensure_rdkit_logs_disabled,
@@ -768,6 +769,21 @@ def _append_oracle_note(ent: Any, note: str) -> None:
     ent.oracle_notes = f"{ent.oracle_notes}; {note}" if ent.oracle_notes else note
 
 
+def _smiles_text_has_metal(smiles: str) -> bool:
+    """Fallback metal detection for syntactically unparseable SMILES text."""
+    from rdkit import Chem
+
+    table = Chem.GetPeriodicTable()
+    for symbol in re.findall(r"\[(?:\d*)([A-Z][a-z]?)", smiles):
+        try:
+            atomic_num = table.GetAtomicNumber(symbol)
+        except Exception:
+            continue
+        if atomic_num > 0 and atomic_num not in _NON_METAL_ATOMIC_NUMS:
+            return True
+    return False
+
+
 def _drops_metal_center(
     old_smiles: str,
     new_can: str,
@@ -781,12 +797,22 @@ def _drops_metal_center(
     if old_mol is None:
         from rdkit import Chem
 
-        old_mol = Chem.MolFromSmiles(old_smiles, sanitize=False)
+        with _RDKIT_CAPTURE_LOCK:
+            old_mol = Chem.MolFromSmiles(old_smiles, sanitize=False)
     new_mol = _parse_oracle_mol(new_can, allow_coordination_complexes=True)
+    if new_mol is None:
+        from rdkit import Chem
+
+        with _RDKIT_CAPTURE_LOCK:
+            new_mol = Chem.MolFromSmiles(new_can, sanitize=False)
+    old_has_metal = (
+        _has_metal_atom(old_mol)
+        if old_mol is not None
+        else _smiles_text_has_metal(old_smiles)
+    )
     return (
-        old_mol is not None
-        and new_mol is not None
-        and _has_metal_atom(old_mol)
+        new_mol is not None
+        and old_has_metal
         and not _has_metal_atom(new_mol)
         and "[*" not in new_can
     )

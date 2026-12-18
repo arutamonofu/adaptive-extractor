@@ -2078,3 +2078,43 @@ def test_visual_roundtrip_syntax_retry_respects_explicit_thinking_budget() -> No
     assert call_kwargs["thinking_budget"] == 512
 
 
+def test_drops_metal_center_handles_unparseable_metal_smiles() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[Re](<-C#O)(<-C#O",
+        "C#O",
+        allow_coordination_complexes=True,
+    ) is True
+
+
+def test_drops_metal_center_handles_isotope_prefixed_unparseable_metal_smiles() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[188Re](<-P",
+        "CP(C)C",
+        allow_coordination_complexes=True,
+    ) is True
+
+
+def test_drops_metal_center_ignores_nonmetal_bracket_tokens() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[NH4+](C",
+        "C",
+        allow_coordination_complexes=True,
+    ) is False
+
+
+def test_drops_metal_center_rejects_dummy_atom_candidate() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[Re](<-C#O",
+        "[*:1]",
+        allow_coordination_complexes=True,
+    ) is False
+
+
+def test_drops_metal_center_inactive_without_coordination_flag() -> None:
+    assert rdkit_validation._drops_metal_center(
+        "[Re](<-C#O",
+        "C#O",
+        allow_coordination_complexes=False,
+    ) is False
+
+
