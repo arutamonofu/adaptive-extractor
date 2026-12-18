@@ -1703,3 +1703,67 @@ def test_parse_smiles_mol_rejects_peripheral_bad_valence_with_coordinated_triple
         assert mol is None, f"Expected {smi!r} to be rejected"
         assert "valence" in (err or "").lower()
         assert "without a metal neighbor" in (err or "").lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_reports_organic_fragment_sanitization_error():
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    smi = "[Re](<-C#O).c1cccc1"
+    mol, err = _parse_smiles_mol(
+        smi,
+        allow_dummy_atoms=True,
+        allow_coordination_complexes=True,
+    )
+    assert mol is None
+    message = err or ""
+    assert "invalid organic fragment in coordination SMILES" in message
+    assert "kekul" in message.lower()
+    assert "invalid SMILES syntax or valence" not in message
+    assert "explicit valence for atom # 2 o" not in message.lower()
+
+
+@pytest.mark.unit
+def test_parse_smiles_mol_reports_raw_meta_sanitization_error(monkeypatch):
+    from rdkit import Chem
+
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    original_sanitize = Chem.SanitizeMol
+
+    def _sanitize(mol, sanitizeOps=None, *args, **kwargs):
+        if sanitizeOps is None:
+            return original_sanitize(mol, *args, **kwargs)
+        raise ValueError("coordination sanitize boom")
+
+    monkeypatch.setattr(Chem, "SanitizeMol", _sanitize)
+    mol, err = _parse_smiles_mol(
+        "[Re](<-C#O).C1=CC=CC=C1",
+        allow_dummy_atoms=True,
+        allow_coordination_complexes=True,
+    )
+    assert mol is None
+    assert err == "coordination SMILES sanitization failed: coordination sanitize boom"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("smi", "allow_coordination_complexes"),
+    [
+        ("[Re](<-C#O).c1cccc1", False),
+        ("C1CC", True),
+        ("C1CC", False),
+    ],
+)
+def test_parse_smiles_mol_keeps_generic_error_outside_coordination_fallback(
+    smi, allow_coordination_complexes
+):
+    from ae.core.schema.domain_validators.chemistry import _parse_smiles_mol
+
+    mol, err = _parse_smiles_mol(
+        smi,
+        allow_dummy_atoms=True,
+        allow_coordination_complexes=allow_coordination_complexes,
+    )
+    assert mol is None
+    assert err == f"invalid SMILES syntax or valence: {smi!r}"

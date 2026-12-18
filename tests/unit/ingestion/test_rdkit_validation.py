@@ -1283,6 +1283,63 @@ def test_coordination_validation_returns_specific_peripheral_nonmetal_error() ->
     assert "atom #8 N" in (err or "")
 
 
+def test_coordination_parse_preserves_organic_fragment_kekulize_error() -> None:
+    smiles = "[Re](<-C#O).c1cccc1"
+    mol, parse_error = ocsr_oracle._parse_oracle_mol_with_error(
+        smiles, allow_coordination_complexes=True
+    )
+    assert mol is None
+    message = parse_error or ""
+    assert "invalid organic fragment in coordination SMILES" in message
+    assert "kekul" in message.lower()
+    assert "invalid SMILES syntax or valence" not in message
+    assert "explicit valence for atom # 2 o" not in message.lower()
+
+    assert rdkit_validation._has_specific_parse_error(message) is True
+    assert (
+        rdkit_validation._has_specific_parse_error(
+            "coordination SMILES sanitization failed: boom"
+        )
+        is True
+    )
+    assert (
+        rdkit_validation._has_specific_parse_error(
+            "invalid SMILES syntax or valence: 'C1CC'"
+        )
+        is False
+    )
+
+
+def test_validate_and_canonicalize_impl_skips_generic_diagnosis_for_specific_parse_error(
+    monkeypatch,
+) -> None:
+    smiles = "[Re](<-C#O).c1cccc1"
+    diagnose_calls: list[str] = []
+
+    def _record_diagnose(candidate: str) -> str:
+        diagnose_calls.append(candidate)
+        return "GENERIC"
+
+    monkeypatch.setattr(
+        rdkit_validation, "_diagnose_rdkit_parse_failure", _record_diagnose
+    )
+
+    valid, canonical, error, used_fallback = (
+        rdkit_validation._validate_and_canonicalize_impl(
+            smiles, allow_coordination_complexes=True
+        )
+    )
+
+    assert valid is False
+    assert canonical == smiles
+    assert used_fallback is False
+    assert diagnose_calls == []
+    message = error or ""
+    assert "RDKit parse failed: invalid organic fragment in coordination SMILES" in message
+    assert "kekul" in message.lower()
+    assert "explicit valence for atom # 2 o" not in message.lower()
+
+
 def test_coordination_syntax_correction_preserves_configured_thinking_level(no_opsin) -> None:
     cfg = IngestionConfig(
         stages=IngestionStagesConfig(

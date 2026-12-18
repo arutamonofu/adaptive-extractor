@@ -353,41 +353,46 @@ def _parse_smiles_mol(
         if mol is None and allow_coordination_complexes:
             raw = Chem.MolFromSmiles(clean_smiles, sanitize=False)
             if raw is not None and _is_coordination_mol(raw):
-                organic_frags_valid = True
                 for frag in Chem.GetMolFrags(raw, asMols=True, sanitizeFrags=False):
                     if not _is_coordination_mol(frag):
                         try:
                             Chem.SanitizeMol(frag)
-                        except Exception:
-                            organic_frags_valid = False
-                            break
-                if organic_frags_valid:
-                    flags = (
-                        Chem.SanitizeFlags.SANITIZE_ALL
-                        ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
-                    )
-                    try:
-                        Chem.SanitizeMol(raw, flags)
-                        raw.UpdatePropertyCache(strict=False)
-                        valence_error = _find_unallowed_coordination_valence_error(Chem, raw)
-                        if valence_error:
-                            return None, valence_error
-                        mol = raw
-                    except Exception:
-                        raw_meta = Chem.MolFromSmiles(clean_smiles, sanitize=False)
-                        if raw_meta is not None:
-                            meta_flags = flags ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE
-                            try:
-                                Chem.SanitizeMol(raw_meta, meta_flags)
-                                raw_meta.UpdatePropertyCache(strict=False)
-                                valence_error = _find_unallowed_coordination_valence_error(
-                                    Chem, raw_meta
-                                )
-                                if valence_error:
-                                    return None, valence_error
-                                mol = raw_meta
-                            except Exception:
-                                mol = None
+                        except Exception as exc:
+                            detail = str(exc).strip() or "organic fragment sanitization failed"
+                            return (
+                                None,
+                                f"invalid organic fragment in coordination SMILES: {detail}",
+                            )
+                flags = (
+                    Chem.SanitizeFlags.SANITIZE_ALL
+                    ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+                )
+                try:
+                    Chem.SanitizeMol(raw, flags)
+                    raw.UpdatePropertyCache(strict=False)
+                    valence_error = _find_unallowed_coordination_valence_error(Chem, raw)
+                    if valence_error:
+                        return None, valence_error
+                    mol = raw
+                except Exception:
+                    raw_meta = Chem.MolFromSmiles(clean_smiles, sanitize=False)
+                    if raw_meta is not None:
+                        meta_flags = flags ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE
+                        try:
+                            Chem.SanitizeMol(raw_meta, meta_flags)
+                            raw_meta.UpdatePropertyCache(strict=False)
+                            valence_error = _find_unallowed_coordination_valence_error(
+                                Chem, raw_meta
+                            )
+                            if valence_error:
+                                return None, valence_error
+                            mol = raw_meta
+                        except Exception as exc:
+                            detail = str(exc).strip() or "coordination sanitization failed"
+                            return (
+                                None,
+                                f"coordination SMILES sanitization failed: {detail}",
+                            )
         if mol is None:
             return None, f"invalid SMILES syntax or valence: {clean_smiles!r}"
 
