@@ -19,8 +19,10 @@ from ae.core.schema.config import resolve_visual_domain_profile
 from ae.ingestion.parsers.gemini.artifacts import ArtifactManager
 from ae.ingestion.parsers.gemini.profile_utils import build_stage_fingerprint
 from ae.ingestion.parsers.gemini.schemas import (
+    ChemicalEntity,
     ElementManifestItem,
     ManifestVisual,
+    MolecularParseResult,
     VisualBox,
     VisualDecomposition,
 )
@@ -33,9 +35,14 @@ from ae.ingestion.parsers.gemini.stages.parse_visuals import (
     _COORDINATION_PROMPT_BLOCK,
     _read_prompt,
     compose_parse_prompt,
+    parse_single_visual,
     split_parse_prompt,
 )
 from ae.ingestion.parsers.gemini.stages.rdkit_validation import _render_smiles_to_pil
+from ae.ingestion.parsers.gemini.stages.silent_error_guard import (
+    _molecular_entity_panel,
+    detect_visual_parse_silent_error,
+)
 from ae.ingestion.parsers.gemini.stages.segment_and_crop_visuals_elements import (
     _expand_clip_rect_for_border_touch,
     _initial_element_crop_rect,
@@ -732,3 +739,234 @@ def test_ingestion_yaml_stage03_decompose_gemini_settings() -> None:
     assert dec.model == "gemini-3.8-flash"
     assert dec.temperature == 1.0
     assert dec.thinking_level == "medium"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "C-N coupling",
+        "O-H...O",
+        "M-O bond",
+        "Structure with C-N coupling and O-H...O bond",
+    ],
+)
+def test_silent_guard_ignores_chemical_bonds_as_panel_ranges(description: str) -> None:
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="1", smiles="CCO")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption=None,
+            description=description,
+        )
+        is None
+    )
+
+
+def test_silent_guard_skips_panel_check_for_single_panel_label() -> None:
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="C", smiles="CCO")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption="Figure 3 (A-E)",
+            description="structure in panel C",
+            panel_label="C",
+        )
+        is None
+    )
+
+
+def test_silent_guard_detects_real_missing_panel_with_typographic_dash() -> None:
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label=label, smiles="CCO") for label in ("A", "B", "D", "E")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption="Figure 3 (A\u2013E)",
+            description="",
+        )
+        == "incomplete_molecular_panels"
+    )
+
+
+def test_silent_guard_molecular_entity_panel_labels() -> None:
+    assert _molecular_entity_panel("3A") == "A"
+    assert _molecular_entity_panel("3B") == "B"
+    assert _molecular_entity_panel("3C") == "C"
+    assert _molecular_entity_panel("3D") == "D"
+    assert _molecular_entity_panel("3E") == "E"
+    assert _molecular_entity_panel("Complex A") == "A"
+    assert _molecular_entity_panel("(A)") == "A"
+    # Chemical compound labels are not panel labels.
+    assert _molecular_entity_panel("2a") is None
+    assert _molecular_entity_panel("5f") is None
+
+
+def test_silent_guard_accepts_prefixed_panel_labels_and_detects_gap() -> None:
+    complete = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label=label, smiles="CCO") for label in ("3A", "3B", "3C", "3D", "3E")
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            complete,
+            "molecular_structure",
+            caption="Figure 3 (A\u2013E)",
+            description="",
+        )
+        is None
+    )
+
+    missing_c = MolecularParseResult(
+        status="success",
+        entities=[
+            ChemicalEntity(label=label, smiles="CCO") for label in ("3A", "3B", "3D", "3E")
+        ],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            missing_c,
+            "molecular_structure",
+            caption="Figure 3 (A\u2013E)",
+            description="",
+        )
+        == "incomplete_molecular_panels"
+    )
+
+
+def test_silent_guard_keeps_truncated_smiles_check_with_panel_label() -> None:
+    result = MolecularParseResult(
+        status="success",
+        entities=[ChemicalEntity(label="A", smiles="CCO???")],
+    )
+    assert (
+        detect_visual_parse_silent_error(
+            result,
+            "molecular_structure",
+            caption="Figure 3 (A\u2013E)",
+            description="",
+            panel_label="A",
+        )
+        == "truncated_molecular_smiles"
+    )
+
+
+def test_parse_single_visual_forwards_caption_and_panel_label(monkeypatch) -> None:
+    cfg = _cfg()
+    cfg.execution.silent_error_guard = True
+    cfg.stages.parse_visuals.molecule.validation.validate_rdkit = False
+
+    import ae.ingestion.parsers.gemini.stages.parse_visuals as parse_visuals_mod
+
+    original_guard = parse_visuals_mod.detect_visual_parse_silent_error
+    captured: list[dict[str, object]] = []
+
+    def _spy_guard(result, visual_type, *, caption=None, description=None, panel_label=None):
+        captured.append(
+            {
+                "visual_type": visual_type,
+                "caption": caption,
+                "description": description,
+                "panel_label": panel_label,
+            }
+        )
+        return original_guard(
+            result,
+            visual_type,
+            caption=caption,
+            description=description,
+            panel_label=panel_label,
+        )
+
+    monkeypatch.setattr(parse_visuals_mod, "detect_visual_parse_silent_error", _spy_guard)
+
+    single_panel = ManifestVisual(
+        id="Figure_3_A",
+        type="molecular_structure",
+        pages=[1],
+        description="structure in panel C",
+        panel_label="C",
+    )
+    client = MagicMock()
+    client.generate_structured.return_value = MolecularParseResult(
+        entities=[ChemicalEntity(label="C", smiles="CCO")]
+    )
+    parse_single_visual(client, single_panel, [], "Figure 3 (A-E)", cfg)
+    assert client.generate_structured.call_count == 1
+    assert captured == [
+        {
+            "visual_type": "molecular_structure",
+            "caption": "Figure 3 (A-E)",
+            "description": "structure in panel C",
+            "panel_label": "C",
+        }
+    ]
+
+    # Retry call also receives the forwarded caption and panel_label.
+    captured.clear()
+    multi_panel = ManifestVisual(
+        id="Figure_3",
+        type="molecular_structure",
+        pages=[1],
+        description="Coordination complexes A\u2013E",
+    )
+    incomplete = MolecularParseResult(
+        entities=[ChemicalEntity(label=label, smiles="CCO") for label in ("A", "B", "D")]
+    )
+    client.generate_structured.reset_mock()
+    client.generate_structured.side_effect = [incomplete, incomplete]
+    parse_single_visual(client, multi_panel, [], "Figure 3 (A\u2013E)", cfg)
+    assert client.generate_structured.call_count == 2
+    assert len(captured) == 2
+    assert captured[0]["caption"] == "Figure 3 (A\u2013E)"
+    assert captured[0]["panel_label"] is None
+    assert captured[1]["caption"] == "Figure 3 (A\u2013E)"
+    assert captured[1]["panel_label"] is None
+
+
+def test_parse_single_visual_accepts_molecular_retry_on_partial_improvement() -> None:
+    cfg = _cfg()
+    cfg.execution.silent_error_guard = True
+    cfg.stages.parse_visuals.molecule.validation.validate_rdkit = False
+
+    visual = ManifestVisual(
+        id="Scheme_1",
+        type="molecular_structure",
+        pages=[1],
+        description="Coordination complexes A\u2013E",
+    )
+    initial = MolecularParseResult(
+        entities=[
+            ChemicalEntity(label="A", smiles="CCO"),
+            ChemicalEntity(label="B", smiles="CCO???"),
+        ]
+    )
+    retry = MolecularParseResult(
+        entities=[
+            ChemicalEntity(label="A", smiles="CCO"),
+            ChemicalEntity(label="B", smiles="CCO"),
+            ChemicalEntity(label="C", smiles="CCO"),
+            ChemicalEntity(label="D", smiles="CCO"),
+            ChemicalEntity(label="E", smiles="CCO???"),
+        ]
+    )
+
+    client = MagicMock()
+    client.generate_structured.side_effect = [initial, retry]
+
+    result = parse_single_visual(client, visual, [], "Scheme 1 (A\u2013E)", cfg)
+
+    assert client.generate_structured.call_count == 2
+    assert result is retry

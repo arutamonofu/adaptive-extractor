@@ -355,13 +355,15 @@ def parse_single_visual(
         return MolecularParseResult(status="failed")
 
     if silent_guard:
-        visual_caption = getattr(visual, "caption", None)
+        visual_caption = caption or getattr(visual, "caption", None)
         visual_description = getattr(visual, "description", None)
+        visual_panel_label = getattr(visual, "panel_label", None)
         err_reason = detect_visual_parse_silent_error(
             res,
             visual.type,
             caption=visual_caption,
             description=visual_description,
+            panel_label=visual_panel_label,
         )
         if err_reason:
             base_temp = getattr(stage_cfg, "temperature", None)
@@ -394,17 +396,21 @@ def parse_single_visual(
                     visual.type,
                     caption=visual_caption,
                     description=visual_description,
+                    panel_label=visual_panel_label,
                 )
-                if retry_reason is None:
-                    keep_retry = True
-                    if isinstance(res, MolecularParseResult) and isinstance(
-                        retry_res, MolecularParseResult
-                    ):
-                        keep_retry = _usable_molecular_entity_count(
-                            retry_res
-                        ) >= _usable_molecular_entity_count(res)
-                    if keep_retry:
-                        res = retry_res
+                if isinstance(res, MolecularParseResult) and isinstance(
+                    retry_res, MolecularParseResult
+                ):
+                    res_usable = _usable_molecular_entity_count(res)
+                    retry_usable = _usable_molecular_entity_count(retry_res)
+                    if retry_reason is None:
+                        keep_retry = retry_usable >= res_usable
+                    else:
+                        keep_retry = retry_usable > res_usable
+                else:
+                    keep_retry = retry_reason is None
+                if keep_retry:
+                    res = retry_res
             except Exception as retry_exc:
                 logger.warning(f"Silent-Error Guard retry failed for '{visual.id}': {retry_exc}")
 

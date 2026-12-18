@@ -25,7 +25,18 @@ _TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.DOTALL | re.IGNORECASE)
 _INVIS_CHARS_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
 
 _PANEL_RANGE_RE = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z])\s*[\u2013\u2014\u2212-]\s*([A-Z])(?![A-Za-z0-9])"
+    r"(?:"
+    # Explicit anchor: Figure/Fig./Scheme/Panel(s)/Structure(s)/Complex(es)
+    # with an optional number and optional opening bracket before the range.
+    r"(?i:Figure|Fig\.?|Scheme|Panels?|Structures?|Complexes?)"
+    r"(?:\s+\d+(?:[A-Za-z])?(?:\.\d+)*)?"
+    r"(?:\s*[(\[]\s*|\s+)"
+    r"([A-Z])\s*[\u2013\u2014\u2212-]\s*([A-Z])"
+    r"|"
+    # Unanchored ranges are only accepted with a typographic dash in brackets.
+    r"[(\[]\s*([A-Z])\s*[\u2013\u2014\u2212]\s*([A-Z])\s*[)\]]"
+    r")"
+    r"(?![A-Za-z0-9])"
 )
 
 _BOILERPLATE_HEADING_RE = re.compile(
@@ -379,10 +390,10 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
     labels: set[str] = set()
     for text in (caption or "", description or ""):
         for match in _PANEL_RANGE_RE.finditer(text):
-            start = ord(match.group(1))
-            end = ord(match.group(2))
-            if end < start:
-                start, end = end, start
+            start = ord(match.group(1) or match.group(3))
+            end = ord(match.group(2) or match.group(4))
+            if end <= start:
+                continue
             size = end - start + 1
             if 3 <= size <= 26:
                 labels.update(chr(code) for code in range(start, end + 1))
@@ -390,8 +401,15 @@ def _panel_range_labels(caption: Optional[str], description: Optional[str]) -> s
 
 
 def _molecular_entity_panel(label: Any) -> Optional[str]:
-    match = re.match(r"^\s*\(?([A-Za-z])(?![A-Za-z0-9])", str(label or ""))
-    return match.group(1).upper() if match else None
+    match = re.match(
+        r"^\s*\(?\s*(?:(?i:complex|panel)\s+)?"
+        r"(?:(\d+)([A-Z])|([A-Za-z]))"
+        r"\s*\)?(?![A-Za-z0-9])",
+        str(label or ""),
+    )
+    if not match:
+        return None
+    return (match.group(2) or match.group(3)).upper()
 
 
 def detect_visual_parse_silent_error(
@@ -400,6 +418,7 @@ def detect_visual_parse_silent_error(
     *,
     caption: Optional[str] = None,
     description: Optional[str] = None,
+    panel_label: Optional[str] = None,
 ) -> Optional[str]:
     """Detect silent parsing failures in a Stage 4 visual parse response.
 
@@ -467,15 +486,16 @@ def detect_visual_parse_silent_error(
             smiles = str(getattr(ent, "smiles", "") or "").strip()
             if _has_truncated_smiles(smiles):
                 return "truncated_molecular_smiles"
-        panel_labels = _panel_range_labels(caption, description)
-        if panel_labels and len(entities) < len(panel_labels):
-            present = {
-                panel
-                for ent in entities
-                if (panel := _molecular_entity_panel(getattr(ent, "label", None)))
-                in panel_labels
-            }
-            if panel_labels - present:
-                return "incomplete_molecular_panels"
+        if not (panel_label and str(panel_label).strip()):
+            panel_labels = _panel_range_labels(caption, description)
+            if panel_labels and len(entities) < len(panel_labels):
+                present = {
+                    panel
+                    for ent in entities
+                    if (panel := _molecular_entity_panel(getattr(ent, "label", None)))
+                    in panel_labels
+                }
+                if panel_labels - present:
+                    return "incomplete_molecular_panels"
 
     return None
